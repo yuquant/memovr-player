@@ -1,0 +1,21 @@
+# Local test footage (hundreds of MB to 1GB+)
+*.osv
+*.OSV
+
+# Extracted APK / scratch
+_probe/
+
+# Upstream Pico demo (nested git repo; product code lives in android/)
+third_party/
+
+# Android build
+android/.gradle/
+android/build/
+android/.cxx/
+android/local.properties
+android/.externalNativeBuild/
+android/captures/
+
+# OS junk
+Thumbs.db
+.DS_Store

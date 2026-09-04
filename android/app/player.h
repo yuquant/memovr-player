@@ -1,0 +1,57 @@
+#pragma once
+#include <stdio.h>
+#include <stdlib.h>
+#include <thread>
+#include <memory>
+#include <atomic>
+#include <media/NdkMediaExtractor.h>
+#include <media/NdkMediaCodec.h>
+#include <media/NdkMediaFormat.h>
+#include <android/native_window.h>
+#include "oboe/Oboe.h"
+
+typedef struct MediaFrame_tag {
+    MediaFrame_tag() : pts(0), width(0), height(0), data(nullptr) {}
+    uint64_t pts;
+    int32_t width;
+    int32_t height;
+    uint8_t* data;
+} MediaFrame;
+
+struct VideoSurfaceSync {
+    std::atomic<int> queued[2];
+    std::atomic<bool> drain;
+    VideoSurfaceSync() : drain(false) {
+        queued[0] = 0;
+        queued[1] = 0;
+    }
+};
+
+class CPlayer {
+public:
+    CPlayer();
+    ~CPlayer();
+
+    bool setDataSource(const char* source, int32_t& videoWidth, int32_t& videoHeight);
+    bool setDataSourceFd(int fd, int64_t offset, int64_t length, int32_t& videoWidth, int32_t& videoHeight);
+    bool start(ANativeWindow* leftWin, ANativeWindow* rightWin, VideoSurfaceSync* sync);
+    bool stop();
+
+private:
+    bool openExtractor(int fd, int64_t offset, int64_t length, int32_t& videoWidth, int32_t& videoHeight);
+    void runStereo(ANativeWindow* leftWin, ANativeWindow* rightWin);
+
+    AMediaExtractor* mProbeExtractor;
+    int32_t mFd;
+    int64_t mOffset;
+    int64_t mLength;
+    bool mOwnFd;
+    std::atomic<bool> mStarted;
+    std::atomic<bool> mStop;
+    std::atomic<int64_t> mClockT0Us;
+    std::atomic<bool> mClockOn;
+    VideoSurfaceSync* mSync;
+    int32_t mHevcTrack[2];
+    int32_t mAudioTrack;
+    int mHevcCount;
+};

@@ -1,0 +1,63 @@
+// Copyright (c) 2017-2022 The Khronos Group Inc
+//
+// SPDX-License-Identifier: Apache-2.0
+
+#pragma once
+
+#include "player.h"
+#include <android/native_window.h>
+
+struct Cube {
+    XrPosef Pose;
+    XrVector3f Scale;
+};
+
+struct IGraphicsPlugin {
+    virtual ~IGraphicsPlugin() = default;
+
+    virtual std::vector<std::string> GetInstanceExtensions() const = 0;
+
+    virtual void InitializeDevice(XrInstance instance, XrSystemId systemId) = 0;
+
+    virtual int64_t SelectColorSwapchainFormat(const std::vector<int64_t>& runtimeFormats) const = 0;
+
+    virtual const XrBaseInStructure* GetGraphicsBinding() const = 0;
+
+    virtual std::vector<XrSwapchainImageBaseHeader*> AllocateSwapchainImageStructs(
+        uint32_t capacity, const XrSwapchainCreateInfo& swapchainCreateInfo) = 0;
+
+    virtual void RenderView(const XrCompositionLayerProjectionView& layerView, const XrSwapchainImageBaseHeader* swapchainImage,
+                            int64_t swapchainFormat, const std::vector<Cube>& cubes) = 0;
+
+    virtual void RenderView(const XrCompositionLayerProjectionView& layerView, const XrSwapchainImageBaseHeader* swapchainImage,
+                            int64_t swapchainFormat, const std::shared_ptr<MediaFrame>& frame, const int32_t eye) {};
+
+    virtual void UploadStereoFrames(const std::shared_ptr<MediaFrame>& left,
+                                    const std::shared_ptr<MediaFrame>& right) {}
+
+    virtual bool CreateVideoSurfaces(int width, int height) { return false; }
+    virtual ANativeWindow* GetVideoWindow(int eye) { return nullptr; }
+    virtual void UpdateVideoTextures() {}
+    virtual void EndVideoFrame() {}
+    virtual VideoSurfaceSync* GetVideoSync() { return nullptr; }
+
+    virtual void SetVideoWidthHeight(int32_t videoWidth, int32_t videoHeight) {};
+
+    struct controllerInputAction {
+        float x = 0.f;
+        float y = 0.f;
+        int hand = 0;
+        bool aPressed = false;
+        bool bPressed = false;
+        bool xPressed = false;
+        bool yPressed = false;
+    };
+    virtual void SetInputAction(int hand /*0-left, 1-right*/, controllerInputAction &input) {};
+
+    virtual uint32_t GetSupportedSwapchainSampleCount(const XrViewConfigurationView& view) {
+        return view.recommendedSwapchainSampleCount;
+    }
+};
+
+std::shared_ptr<IGraphicsPlugin> CreateGraphicsPlugin(const std::shared_ptr<struct Options>& options,
+                                                      std::shared_ptr<struct IPlatformPlugin> platformPlugin);
