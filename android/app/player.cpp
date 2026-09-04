@@ -202,6 +202,8 @@ void CPlayer::runStereo(ANativeWindow* leftWin, ANativeWindow* rightWin) {
 
     ssize_t pendingIdx[2] = {-1, -1};
     int64_t pendingPts[2] = {0, 0};
+    // 50fps frame is 20ms; 20ms slack can pair frame N with N+1.
+    constexpr int64_t kPairSlackUs = 4000;
 
     auto dropPending = [&](int eye) {
         if (eye < 0 || eye > 1 || pendingIdx[eye] < 0 || !codecs[eye]) return;
@@ -209,10 +211,8 @@ void CPlayer::runStereo(ANativeWindow* leftWin, ANativeWindow* rightWin) {
         pendingIdx[eye] = -1;
     };
 
-    auto pullEye = [&](int eye) {
+    auto pullEye = [&](int eye, bool keepPending) {
         if (eye < 0 || eye > 1 || !codecs[eye]) return;
-        const int other = 1 - eye;
-        const bool dual = codecs[0] && codecs[1];
         for (int n = 0; n < 8; n++) {
             AMediaCodecBufferInfo info{};
             ssize_t outIdx = AMediaCodec_dequeueOutputBuffer(codecs[eye], &info, 0);
@@ -221,9 +221,7 @@ void CPlayer::runStereo(ANativeWindow* leftWin, ANativeWindow* rightWin) {
                 AMediaCodec_releaseOutputBuffer(codecs[eye], outIdx, false);
                 continue;
             }
-            // Already holding a frame that isn't behind the other eye: keep it.
-            if (dual && pendingIdx[eye] >= 0 && pendingIdx[other] >= 0 &&
-                pendingPts[eye] >= pendingPts[other] - 20000) {
+            if (keepPending && pendingIdx[eye] >= 0) {
                 AMediaCodec_releaseOutputBuffer(codecs[eye], outIdx, false);
                 continue;
             }
@@ -235,24 +233,40 @@ void CPlayer::runStereo(ANativeWindow* leftWin, ANativeWindow* rightWin) {
         }
     };
 
-    auto presentPaired = [&]() {
-        pullEye(0);
-        pullEye(1);
+    auto havePairedFrame = [&]() {
+        if (!codecs[0] || !codecs[1] || pendingIdx[0] < 0 || pendingIdx[1] < 0) return false;
+        int64_t d = pendingPts[0] - pendingPts[1];
+        return d <= kPairSlackUs && d >= -kPairSlackUs;
+    };
 
+    auto presentPaired = [&]() {
         const bool dual = codecs[0] && codecs[1];
-        if (dual) {
-            if (pendingIdx[0] < 0 || pendingIdx[1] < 0) return;
-            int64_t d = pendingPts[0] - pendingPts[1];
-            if (d > 20000) {
-                dropPending(1);
-                pullEye(1);
-            } else if (d < -20000) {
-                dropPending(0);
-                pullEye(0);
+        if (dual && havePairedFrame()) {
+            pullEye(0, true);
+            pullEye(1, true);
+        } else {
+            pullEye(0, false);
+            pullEye(1, false);
+            if (dual) {
+                for (int i = 0; i < 12; i++) {
+                    if (pendingIdx[0] < 0 || pendingIdx[1] < 0) break;
+                    int64_t d = pendingPts[0] - pendingPts[1];
+                    if (d <= kPairSlackUs && d >= -kPairSlackUs) break;
+                    if (d > 0) {
+                        dropPending(1);
+                        pullEye(1, false);
+                    } else {
+                        dropPending(0);
+                        pullEye(0, false);
+                    }
+                }
             }
-            if (pendingIdx[0] < 0 || pendingIdx[1] < 0) return;
-            d = pendingPts[0] - pendingPts[1];
-            if (d > 20000 || d < -20000) return;
+        }
+
+        if (dual) {
+            if (!havePairedFrame()) return;
+            // Pico draws left then right; do not push N+1 until both eyes sampled N.
+            if (mSync && mSync->inStereoRender.load() && mClockOn.load()) return;
 
             const int64_t pairPts = (pendingPts[0] < pendingPts[1]) ? pendingPts[1] : pendingPts[0];
             if (!mClockOn.load()) {
@@ -269,6 +283,7 @@ void CPlayer::runStereo(ANativeWindow* leftWin, ANativeWindow* rightWin) {
 
         const int eye = codecs[0] ? 0 : 1;
         if (pendingIdx[eye] < 0) return;
+        if (mSync && mSync->inStereoRender.load() && mClockOn.load()) return;
         if (!mClockOn.load()) {
             mClockT0Us = NowUs() - pendingPts[eye];
             mClockOn = true;
@@ -303,7 +318,10 @@ void CPlayer::runStereo(ANativeWindow* leftWin, ANativeWindow* rightWin) {
             if (codecs[0]) AMediaCodec_flush(codecs[0]);
             if (codecs[1]) AMediaCodec_flush(codecs[1]);
             if (audioCodec) AMediaCodec_flush(audioCodec);
-            if (mSync) mSync->drain = true;
+            if (mSync) {
+                mSync->drain = false;
+                mSync->inStereoRender = false;
+            }
             AMediaExtractor_seekTo(ex, 0, AMEDIAEXTRACTOR_SEEK_CLOSEST_SYNC);
             mClockOn = false;
             continue;

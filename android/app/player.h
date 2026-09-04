@@ -21,7 +21,8 @@ typedef struct MediaFrame_tag {
 struct VideoSurfaceSync {
     std::atomic<int> queued[2];
     std::atomic<bool> drain;
-    VideoSurfaceSync() : drain(false) {
+    std::atomic<bool> inStereoRender;
+    VideoSurfaceSync() : drain(false), inStereoRender(false) {
         queued[0] = 0;
         queued[1] = 0;
     }

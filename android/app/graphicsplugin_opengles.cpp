@@ -439,6 +439,7 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
         m_sync.queued[0] = 0;
         m_sync.queued[1] = 0;
         m_sync.drain = false;
+        m_sync.inStereoRender = false;
         return m_videoReady;
     }
 
@@ -450,16 +451,9 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
     VideoSurfaceSync* GetVideoSync() override { return &m_sync; }
 
     void DrainSurfacesIfNeeded(JNIEnv* env) {
-        if (!m_sync.drain.load()) return;
-        for (int i = 0; i < 2; i++) {
-            if (!m_stObj[i] || !m_stUpdate) continue;
-            for (int n = 0; n < 8; n++) {
-                glBindTexture(GL_TEXTURE_EXTERNAL_OES, m_oesTex[i]);
-                env->CallVoidMethod(m_stObj[i], m_stUpdate);
-                if (env->ExceptionCheck()) env->ExceptionClear();
-            }
-            m_sync.queued[i] = 0;
-        }
+        (void)env;
+        // Do not updateTexImage both OES textures here — Adreno can invalidate
+        // the first eye. Per-eye update happens in RenderView.
         m_sync.drain = false;
     }
 
@@ -478,9 +472,10 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
     void UpdateVideoTextures() override {
         JNIEnv* env = GetJniEnv();
         if (env) DrainSurfacesIfNeeded(env);
+        m_sync.inStereoRender = true;
     }
 
-    void EndVideoFrame() override {}
+    void EndVideoFrame() override { m_sync.inStereoRender = false; }
 
     void ReleaseVideoSurfaces() {
         JNIEnv* env = GetJniEnv();
