@@ -38,6 +38,13 @@ public:
     bool start(ANativeWindow* leftWin, ANativeWindow* rightWin, VideoSurfaceSync* sync);
     bool stop();
 
+    int64_t getDurationUs() const { return mDurationUs.load(); }
+    int64_t getPositionUs() const { return mPositionUs.load(); }
+    float getVolume() const { return mVolume.load(); }
+    void setVolume(float v);
+    void seekToUs(int64_t us);
+    void seekRelativeUs(int64_t deltaUs);
+
 private:
     bool openExtractor(int fd, int64_t offset, int64_t length, int32_t& videoWidth, int32_t& videoHeight);
     void runStereo(ANativeWindow* leftWin, ANativeWindow* rightWin);
@@ -51,6 +58,10 @@ private:
     std::atomic<bool> mStop;
     std::atomic<int64_t> mClockT0Us;
     std::atomic<bool> mClockOn;
+    std::atomic<int64_t> mDurationUs;
+    std::atomic<int64_t> mPositionUs;
+    std::atomic<int64_t> mSeekTargetUs;
+    std::atomic<float> mVolume;
     VideoSurfaceSync* mSync;
     int32_t mHevcTrack[2];
     int32_t mAudioTrack;

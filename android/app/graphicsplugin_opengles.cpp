@@ -15,10 +15,44 @@
 #include <GLES2/gl2ext.h>
 #include <android/native_window_jni.h>
 #include <cstring>
+#include <cmath>
+#include <algorithm>
+#include <chrono>
 #include <common/xr_linear.h>
 
 namespace {
 constexpr float DarkSlateGray[] = {0.01f, 0.01f, 0.01f, 1.0f};
+
+// Head-locked HUD in NDC-ish space after perspective divide (x,y ≈ tan(angle)/tan(fov)).
+// Placed in the lower-middle of the view (not near the chin/FOV edge).
+constexpr float kHudProgressL = -0.70f;
+constexpr float kHudProgressR = 0.50f;
+constexpr float kHudProgressB = -0.42f;
+constexpr float kHudProgressT = -0.30f;
+constexpr float kHudVolumeL = 0.58f;
+constexpr float kHudVolumeR = 0.70f;
+constexpr float kHudVolumeB = -0.42f;
+constexpr float kHudVolumeT = -0.02f;
+constexpr int64_t kSeekStepUs = 10 * 1000000LL;
+constexpr float kHudShowSeconds = 4.0f;
+
+XrVector3f QuatRotate(const XrQuaternionf& q, const XrVector3f& v) {
+    const XrVector3f u{q.x, q.y, q.z};
+    const float s = q.w;
+    const XrVector3f cross1{u.y * v.z - u.z * v.y, u.z * v.x - u.x * v.z, u.x * v.y - u.y * v.x};
+    const XrVector3f cross2{u.y * cross1.z - u.z * cross1.y, u.z * cross1.x - u.x * cross1.z,
+                            u.x * cross1.y - u.y * cross1.x};
+    return XrVector3f{v.x + 2.f * (s * cross1.x + cross2.x), v.y + 2.f * (s * cross1.y + cross2.y),
+                      v.z + 2.f * (s * cross1.z + cross2.z)};
+}
+
+XrQuaternionf QuatConjugate(const XrQuaternionf& q) {
+    return XrQuaternionf{-q.x, -q.y, -q.z, q.w};
+}
+
+XrVector3f VecSub(const XrVector3f& a, const XrVector3f& b) {
+    return XrVector3f{a.x - b.x, a.y - b.y, a.z - b.z};
+}
 
 static const char* s_vertexShader = R"_(
     #version 300 es
@@ -710,10 +744,85 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
             glDisable(GL_SCISSOR_TEST);
         }
 
+        DrawPlaybackHud(layerView);
+
         glBindVertexArray(0);
         glUseProgram(0);
         glBindFramebuffer(GL_FRAMEBUFFER, 0);
     }
+
+    void FillScreenRect(const XrCompositionLayerProjectionView& layerView, float ndcL, float ndcR, float ndcB, float ndcT,
+                        float r, float g, float b) {
+        const int ox = layerView.subImage.imageRect.offset.x;
+        const int oy = layerView.subImage.imageRect.offset.y;
+        const int w = layerView.subImage.imageRect.extent.width;
+        const int h = layerView.subImage.imageRect.extent.height;
+        auto toPx = [&](float ndcX, float ndcY, int& px, int& py) {
+            px = ox + (int)std::lround((ndcX * 0.5f + 0.5f) * (float)w);
+            py = oy + (int)std::lround((ndcY * 0.5f + 0.5f) * (float)h);
+        };
+        int x0, y0, x1, y1;
+        toPx(ndcL, ndcB, x0, y0);
+        toPx(ndcR, ndcT, x1, y1);
+        if (x1 < x0) std::swap(x0, x1);
+        if (y1 < y0) std::swap(y0, y1);
+        x0 = std::max(ox, x0);
+        y0 = std::max(oy, y0);
+        x1 = std::min(ox + w, x1);
+        y1 = std::min(oy + h, y1);
+        if (x1 <= x0 || y1 <= y0) return;
+        glEnable(GL_SCISSOR_TEST);
+        glScissor(x0, y0, x1 - x0, y1 - y0);
+        glClearColor(r, g, b, 1.f);
+        glClear(GL_COLOR_BUFFER_BIT);
+        glDisable(GL_SCISSOR_TEST);
+    }
+
+    void ShowPlaybackHud(float seconds = kHudShowSeconds) {
+        m_hudVisibleUntil = std::chrono::steady_clock::now() +
+                            std::chrono::milliseconds((int)(seconds * 1000.f));
+    }
+
+    bool IsPlaybackHudVisible() const {
+        if (m_triggerHeld) return true;
+        return std::chrono::steady_clock::now() < m_hudVisibleUntil;
+    }
+
+    void DrawPlaybackHud(const XrCompositionLayerProjectionView& layerView) {
+        if (!m_player || !IsPlaybackHudVisible()) return;
+        const int64_t dur = m_player->getDurationUs();
+        const int64_t pos = m_player->getPositionUs();
+        float progress = 0.f;
+        if (dur > 0) {
+            progress = std::max(0.f, std::min(1.f, (float)((double)pos / (double)dur)));
+        }
+        const float vol = std::max(0.f, std::min(1.f, m_player->getVolume()));
+
+        // Progress track + fill
+        FillScreenRect(layerView, kHudProgressL, kHudProgressR, kHudProgressB, kHudProgressT, 0.08f, 0.08f, 0.1f);
+        const float fillR = kHudProgressL + (kHudProgressR - kHudProgressL) * progress;
+        if (fillR > kHudProgressL + 0.002f) {
+            FillScreenRect(layerView, kHudProgressL, fillR, kHudProgressB, kHudProgressT, 0.85f, 0.85f, 0.9f);
+        }
+        // Hover / aim highlight on progress
+        if (m_hudHoverProgress) {
+            const float cx = kHudProgressL + (kHudProgressR - kHudProgressL) * m_hudHoverT;
+            FillScreenRect(layerView, cx - 0.008f, cx + 0.008f, kHudProgressB - 0.01f, kHudProgressT + 0.01f, 1.f, 0.55f,
+                           0.2f);
+        }
+
+        // Volume track + fill (bottom → top)
+        FillScreenRect(layerView, kHudVolumeL, kHudVolumeR, kHudVolumeB, kHudVolumeT, 0.08f, 0.08f, 0.1f);
+        const float volT = kHudVolumeB + (kHudVolumeT - kHudVolumeB) * vol;
+        if (volT > kHudVolumeB + 0.002f) {
+            FillScreenRect(layerView, kHudVolumeL, kHudVolumeR, kHudVolumeB, volT, 0.35f, 0.75f, 1.f);
+        }
+        if (m_hudHoverVolume) {
+            const float cy = kHudVolumeB + (kHudVolumeT - kHudVolumeB) * m_hudHoverT;
+            FillScreenRect(layerView, kHudVolumeL - 0.01f, kHudVolumeR + 0.01f, cy - 0.01f, cy + 0.01f, 1.f, 0.55f, 0.2f);
+        }
+    }
+
     //------------------------------------------------------------------
     #define PI 3.1415926535
     #define RADIAN(x) ((x) * PI / 180)
@@ -804,6 +913,91 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
         Log::Write(Log::Level::Info, Fmt("fisheye mesh verts=%d idx=%d", m_vertexCount, (int)m_indices.size()));
     }
 
+    bool ProjectAimToHud(const XrPosef& viewPose, const XrFovf& fov, const XrPosef& aimPose, float& outX, float& outY) {
+        const XrVector3f aimFwd = QuatRotate(aimPose.orientation, XrVector3f{0.f, 0.f, -1.f});
+        const XrVector3f toAim = VecSub(aimPose.position, viewPose.position);
+        // Prefer aim ray from controller through a plane ~1.5m ahead in view forward.
+        const XrVector3f viewFwd = QuatRotate(viewPose.orientation, XrVector3f{0.f, 0.f, -1.f});
+        const float planeDist = 1.5f;
+        const float denom = aimFwd.x * viewFwd.x + aimFwd.y * viewFwd.y + aimFwd.z * viewFwd.z;
+        XrVector3f hitWorld;
+        if (fabsf(denom) > 1e-4f) {
+            // Plane through (viewPos + viewFwd * planeDist), normal = viewFwd
+            const XrVector3f planePoint{viewPose.position.x + viewFwd.x * planeDist,
+                                        viewPose.position.y + viewFwd.y * planeDist,
+                                        viewPose.position.z + viewFwd.z * planeDist};
+            const XrVector3f w = VecSub(planePoint, aimPose.position);
+            const float t = (w.x * viewFwd.x + w.y * viewFwd.y + w.z * viewFwd.z) / denom;
+            if (t <= 0.05f) return false;
+            hitWorld = XrVector3f{aimPose.position.x + aimFwd.x * t, aimPose.position.y + aimFwd.y * t,
+                                  aimPose.position.z + aimFwd.z * t};
+        } else {
+            (void)toAim;
+            return false;
+        }
+
+        const XrVector3f local = QuatRotate(QuatConjugate(viewPose.orientation), VecSub(hitWorld, viewPose.position));
+        if (local.z > -0.05f) return false;
+        const float nx = -local.x / local.z;
+        const float ny = -local.y / local.z;
+        const float tanL = tanf(fabsf(fov.angleLeft));
+        const float tanR = tanf(fabsf(fov.angleRight));
+        const float tanD = tanf(fabsf(fov.angleDown));
+        const float tanU = tanf(fabsf(fov.angleUp));
+        // Map to [-1,1] where -1 = left/down edge of fov
+        outX = (nx + tanL) / (tanL + tanR) * 2.f - 1.f;
+        outY = (ny + tanD) / (tanD + tanU) * 2.f - 1.f;
+        return true;
+    }
+
+    void SetPlayer(CPlayer* player) override { m_player = player; }
+
+    void UpdateHudInteraction(const XrPosef& viewPose, const XrFovf& fov, const XrPosef* aimPose, const bool* aimValid,
+                              int aimCount) override {
+        m_hudHoverProgress = false;
+        m_hudHoverVolume = false;
+        m_triggerHeld = m_triggerHeldThisFrame;
+        m_triggerHeldThisFrame = false;
+
+        if (!m_player || !aimPose || !aimValid || aimCount <= 0) return;
+        if (!IsPlaybackHudVisible()) {
+            m_triggerPressedPending = false;
+            return;
+        }
+
+        bool pressed = m_triggerPressedPending;
+        m_triggerPressedPending = false;
+
+        for (int i = 0; i < aimCount; i++) {
+            if (!aimValid[i]) continue;
+            float hx = 0.f, hy = 0.f;
+            if (!ProjectAimToHud(viewPose, fov, aimPose[i], hx, hy)) continue;
+
+            if (hx >= kHudProgressL && hx <= kHudProgressR && hy >= kHudProgressB && hy <= kHudProgressT) {
+                const float t = (hx - kHudProgressL) / (kHudProgressR - kHudProgressL);
+                m_hudHoverProgress = true;
+                m_hudHoverT = std::max(0.f, std::min(1.f, t));
+                if (pressed) {
+                    const int64_t dur = m_player->getDurationUs();
+                    if (dur > 0) {
+                        m_player->seekToUs((int64_t)((double)dur * (double)m_hudHoverT));
+                    }
+                    ShowPlaybackHud();
+                    pressed = false;
+                }
+            } else if (hx >= kHudVolumeL && hx <= kHudVolumeR && hy >= kHudVolumeB && hy <= kHudVolumeT) {
+                const float t = (hy - kHudVolumeB) / (kHudVolumeT - kHudVolumeB);
+                m_hudHoverVolume = true;
+                m_hudHoverT = std::max(0.f, std::min(1.f, t));
+                if (pressed) {
+                    m_player->setVolume(m_hudHoverT);
+                    ShowPlaybackHud();
+                    pressed = false;
+                }
+            }
+        }
+    }
+
     void LogColorState() {
         static const char* kNames[] = {"raw", "dlogm-linear", "dlogm-rec709", "dlogm-rec1886", "cinema-rec709", "limited-only"};
         const int mode = std::max(0, std::min(m_colorMode, 5));
@@ -813,6 +1007,43 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
     }
 
     void SetInputAction(int hand /*0-left, 1-right*/, controllerInputAction &input) override {
+        const float dx = input.x - m_lastInput[hand].x;
+        const float dy = input.y - m_lastInput[hand].y;
+        
+        if (m_player) {
+            const float kDeadzone = 0.5f;
+            if (hand == 0 && input.x < -kDeadzone && m_lastInput[hand].x >= -kDeadzone) {
+                if (m_stickSeekArmed[hand]) {
+                    m_player->seekRelativeUs(-kSeekStepUs);
+                    ShowPlaybackHud();
+                    m_stickSeekArmed[hand] = false;
+                }
+            } else if (hand == 1 && input.x > kDeadzone && m_lastInput[hand].x <= kDeadzone) {
+                if (m_stickSeekArmed[hand]) {
+                    m_player->seekRelativeUs(kSeekStepUs);
+                    ShowPlaybackHud();
+                    m_stickSeekArmed[hand] = false;
+                }
+            }
+            if (fabsf(input.x) < 0.2f) {
+                m_stickSeekArmed[hand] = true;
+            }
+
+            const bool hudWasVisible = IsPlaybackHudVisible();
+            if (input.triggerValue > 0.55f) {
+                m_triggerHeldThisFrame = true;
+                ShowPlaybackHud(0.4f);
+            }
+            if (input.triggerPressed) {
+                ShowPlaybackHud();
+                if (hudWasVisible) {
+                    m_triggerPressedPending = true;
+                }
+            }
+        }
+
+        m_lastInput[hand] = input;
+
         if (input.aPressed) {
             m_colorMode = (m_colorMode + 1) % 6;
             LogColorState();
@@ -863,6 +1094,17 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
 #endif
 
     std::list<std::vector<XrSwapchainImageOpenGLESKHR>> m_swapchainImageBuffers;
+    CPlayer* m_player{nullptr};
+    bool m_triggerPressedPending{false};
+    bool m_triggerHeld{false};
+    bool m_triggerHeldThisFrame{false};
+    bool m_stickSeekArmed[2]{true, true};
+    bool m_hudHoverProgress{false};
+    bool m_hudHoverVolume{false};
+    float m_hudHoverT{0.f};
+    std::chrono::steady_clock::time_point m_hudVisibleUntil{};
+    controllerInputAction m_lastInput[2];
+
     GLuint m_swapchainFramebuffer{0};
     GLuint m_program{0};
     GLint m_modelViewProjectionUniformLocation{0};

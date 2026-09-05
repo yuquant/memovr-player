@@ -330,6 +330,7 @@ struct OpenXrProgram : IOpenXrProgram {
         XrAction joystickAction{XR_NULL_HANDLE};
         XrAction triggerAction{XR_NULL_HANDLE};
         XrAction triggerTouchAction{XR_NULL_HANDLE};
+        XrAction triggerValueAction{XR_NULL_HANDLE};
         XrAction gripClickAction{XR_NULL_HANDLE};
         XrAction gripValueAction{XR_NULL_HANDLE};
         XrAction AAction{XR_NULL_HANDLE};
@@ -338,6 +339,8 @@ struct OpenXrProgram : IOpenXrProgram {
         XrAction YAction{XR_NULL_HANDLE};
         XrAction menuAction{XR_NULL_HANDLE};
     };
+
+    bool m_triggerWasDown[Side::COUNT]{};
 
     void InitializeActions() {
         // Create an action set.
@@ -378,6 +381,13 @@ struct OpenXrProgram : IOpenXrProgram {
             actionInfo.countSubactionPaths = uint32_t(m_input.handSubactionPath.size());
             actionInfo.subactionPaths = m_input.handSubactionPath.data();
             CHECK_XRCMD(xrCreateAction(m_input.actionSet, &actionInfo, &m_input.vibrateAction));
+
+            actionInfo.actionType = XR_ACTION_TYPE_FLOAT_INPUT;
+            strcpy_s(actionInfo.actionName, "trigger_value");
+            strcpy_s(actionInfo.localizedActionName, "Trigger Value");
+            actionInfo.countSubactionPaths = uint32_t(m_input.handSubactionPath.size());
+            actionInfo.subactionPaths = m_input.handSubactionPath.data();
+            CHECK_XRCMD(xrCreateAction(m_input.actionSet, &actionInfo, &m_input.triggerAction));
 
             actionInfo.actionType = XR_ACTION_TYPE_BOOLEAN_INPUT;
             strcpy_s(actionInfo.actionName, "joystickclick");
@@ -546,8 +556,10 @@ struct OpenXrProgram : IOpenXrProgram {
 
                                                             {m_input.menuAction, menuPath[Side::LEFT]},
                                                             {m_input.menuAction, menuPath[Side::RIGHT]},
-                                                            {m_input.vibrateAction, hapticPath[Side::LEFT]},
-                                                            {m_input.vibrateAction, hapticPath[Side::RIGHT]} }};
+                                                        {m_input.vibrateAction, hapticPath[Side::LEFT]},
+                                                        {m_input.vibrateAction, hapticPath[Side::RIGHT]},
+                                                        {m_input.triggerAction, triggerValuePath[Side::LEFT]},
+                                                        {m_input.triggerAction, triggerValuePath[Side::RIGHT]} }};
 
             XrInteractionProfileSuggestedBinding suggestedBindings{XR_TYPE_INTERACTION_PROFILE_SUGGESTED_BINDING};
             suggestedBindings.interactionProfile = picoMixedRealityInteractionProfilePath;
@@ -988,6 +1000,19 @@ struct OpenXrProgram : IOpenXrProgram {
                 }
             }
 
+            getInfo.action = m_input.triggerAction;
+            XrActionStateFloat trigValState{XR_TYPE_ACTION_STATE_FLOAT};
+            CHECK_XRCMD(xrGetActionStateFloat(m_session, &getInfo, &trigValState));
+            if (trigValState.isActive == XR_TRUE) {
+                input.triggerValue = trigValState.currentState;
+                const bool down = trigValState.currentState > 0.7f;
+                if (down && !m_triggerWasDown[hand]) {
+                    input.triggerPressed = true;
+                    Log::Write(Log::Level::Error, Fmt("pico keyevent trigger pressed %d", hand));
+                }
+                m_triggerWasDown[hand] = down;
+            }
+
             m_graphicsPlugin->SetInputAction(hand, input);
         }
     }
@@ -1050,6 +1075,31 @@ struct OpenXrProgram : IOpenXrProgram {
         CHECK(viewCountOutput == m_swapchains.size());
 
         projectionLayerViews.resize(viewCountOutput);
+
+        // HUD aim hit-test against head-locked progress/volume bars.
+        {
+            XrPosef aimPose[Side::COUNT]{};
+            bool aimValid[Side::COUNT]{false, false};
+            for (auto hand : {Side::LEFT, Side::RIGHT}) {
+                XrSpaceLocation loc{XR_TYPE_SPACE_LOCATION};
+                const XrResult lr = xrLocateSpace(m_input.aimSpace[hand], m_appSpace, predictedDisplayTime, &loc);
+                if (XR_SUCCEEDED(lr) &&
+                    (loc.locationFlags & XR_SPACE_LOCATION_POSITION_VALID_BIT) != 0 &&
+                    (loc.locationFlags & XR_SPACE_LOCATION_ORIENTATION_VALID_BIT) != 0) {
+                    aimPose[hand] = loc.pose;
+                    aimValid[hand] = true;
+                }
+            }
+            XrPosef hudView = m_views[0].pose;
+            XrFovf hudFov = m_views[0].fov;
+            if (viewCountOutput > 1) {
+                hudView.position.x = (m_views[0].pose.position.x + m_views[1].pose.position.x) * 0.5f;
+                hudView.position.y = (m_views[0].pose.position.y + m_views[1].pose.position.y) * 0.5f;
+                hudView.position.z = (m_views[0].pose.position.z + m_views[1].pose.position.z) * 0.5f;
+                hudView.orientation = m_views[0].pose.orientation;
+            }
+            m_graphicsPlugin->UpdateHudInteraction(hudView, hudFov, aimPose, aimValid, Side::COUNT);
+        }
 
         m_graphicsPlugin->UpdateVideoTextures();
 
@@ -1118,6 +1168,7 @@ struct OpenXrProgram : IOpenXrProgram {
         }
         ANativeWindow* leftWin = m_graphicsPlugin->GetVideoWindow(0);
         ANativeWindow* rightWin = m_graphicsPlugin->GetVideoWindow(1);
+        m_graphicsPlugin->SetPlayer(m_player);
         m_player->start(leftWin, rightWin, m_graphicsPlugin->GetVideoSync());
         Log::Write(Log::Level::Error, Fmt("m_videoWidth:%d, m_videoHeight:%d", m_videoWidth, m_videoHeight));
         return true;

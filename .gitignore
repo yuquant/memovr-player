@@ -2,6 +2,10 @@
 *.osv
 *.OSV
 
+# APK releases
+releases/
+*.apk
+
 # Extracted APK / scratch
 _probe/
 

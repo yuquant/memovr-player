@@ -43,6 +43,12 @@ struct IGraphicsPlugin {
 
     virtual void SetVideoWidthHeight(int32_t videoWidth, int32_t videoHeight) {};
 
+    virtual void SetPlayer(CPlayer* player) {}
+
+    // Head/view used for HUD hit-test (call once per frame before draw).
+    virtual void UpdateHudInteraction(const XrPosef& viewPose, const XrFovf& fov,
+                                      const XrPosef* aimPose, const bool* aimValid, int aimCount) {}
+
     struct controllerInputAction {
         float x = 0.f;
         float y = 0.f;
@@ -51,6 +57,8 @@ struct IGraphicsPlugin {
         bool bPressed = false;
         bool xPressed = false;
         bool yPressed = false;
+        bool triggerPressed = false;
+        float triggerValue = 0.f;
     };
     virtual void SetInputAction(int hand /*0-left, 1-right*/, controllerInputAction &input) {};
 

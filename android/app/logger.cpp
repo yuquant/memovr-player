@@ -54,6 +54,8 @@ void Write(Level severity, const std::string& msg) {
 #if defined(ANDROID)
     if (severity == Level::Error)
         ALOGE("%s", out.str().c_str());
+    else if (severity == Level::Info || severity == Level::Warning)
+        __android_log_print(ANDROID_LOG_INFO, "player", "%s", out.str().c_str());
     else
         ALOGV("%s", out.str().c_str());
 #endif

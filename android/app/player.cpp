@@ -23,6 +23,10 @@ CPlayer::CPlayer()
       mStop(false),
       mClockT0Us(0),
       mClockOn(false),
+      mDurationUs(0),
+      mPositionUs(0),
+      mSeekTargetUs(-1),
+      mVolume(1.0f),
       mSync(nullptr),
       mAudioTrack(-1),
       mHevcCount(0) {
@@ -72,6 +76,7 @@ bool CPlayer::openExtractor(int fd, int64_t offset, int64_t length, int32_t& vid
 
     mHevcCount = 0;
     mAudioTrack = -1;
+    mDurationUs = 0;
     videoWidth = videoHeight = 0;
     size_t n = AMediaExtractor_getTrackCount(mProbeExtractor);
     Log::Write(Log::Level::Info, Fmt("extractor tracks=%zu", n));
@@ -85,15 +90,42 @@ bool CPlayer::openExtractor(int fd, int64_t offset, int64_t length, int32_t& vid
             if (mHevcCount == 0) {
                 AMediaFormat_getInt32(format, AMEDIAFORMAT_KEY_WIDTH, &videoWidth);
                 AMediaFormat_getInt32(format, AMEDIAFORMAT_KEY_HEIGHT, &videoHeight);
+                int64_t dur = 0;
+                if (AMediaFormat_getInt64(format, AMEDIAFORMAT_KEY_DURATION, &dur) && dur > 0) {
+                    mDurationUs = dur;
+                }
             }
             mHevcCount++;
         } else if (mime && strstr(mime, "audio/") && mAudioTrack < 0) {
             mAudioTrack = (int32_t)i;
+            if (mDurationUs.load() <= 0) {
+                int64_t dur = 0;
+                if (AMediaFormat_getInt64(format, AMEDIAFORMAT_KEY_DURATION, &dur) && dur > 0) {
+                    mDurationUs = dur;
+                }
+            }
         }
         AMediaFormat_delete(format);
     }
-    Log::Write(Log::Level::Info, Fmt("hevcCount=%d tracks=%d,%d audio=%d", mHevcCount, mHevcTrack[0], mHevcTrack[1], mAudioTrack));
+    Log::Write(Log::Level::Info, Fmt("hevcCount=%d tracks=%d,%d audio=%d durationUs=%lld", mHevcCount, mHevcTrack[0], mHevcTrack[1], mAudioTrack, (long long)mDurationUs.load()));
     return mHevcCount > 0;
+}
+
+void CPlayer::setVolume(float v) {
+    if (v < 0.f) v = 0.f;
+    if (v > 1.f) v = 1.f;
+    mVolume.store(v);
+}
+
+void CPlayer::seekToUs(int64_t us) {
+    if (us < 0) us = 0;
+    const int64_t dur = mDurationUs.load();
+    if (dur > 0 && us > dur) us = dur;
+    mSeekTargetUs.store(us);
+}
+
+void CPlayer::seekRelativeUs(int64_t deltaUs) {
+    seekToUs(mPositionUs.load() + deltaUs);
 }
 
 bool CPlayer::start(ANativeWindow* leftWin, ANativeWindow* rightWin, VideoSurfaceSync* sync) {
@@ -211,25 +243,34 @@ void CPlayer::runStereo(ANativeWindow* leftWin, ANativeWindow* rightWin) {
         pendingIdx[eye] = -1;
     };
 
-    auto pullEye = [&](int eye, bool keepPending) {
+    auto pullEye = [&](int eye) {
         if (eye < 0 || eye > 1 || !codecs[eye]) return;
-        for (int n = 0; n < 8; n++) {
+        while (pendingIdx[eye] < 0) {
             AMediaCodecBufferInfo info{};
             ssize_t outIdx = AMediaCodec_dequeueOutputBuffer(codecs[eye], &info, 0);
-            if (outIdx < 0) break;
+            if (outIdx < 0) {
+                if (outIdx == AMEDIACODEC_INFO_OUTPUT_BUFFERS_CHANGED) {
+                    Log::Write(Log::Level::Info, Fmt("eye %d buffers changed", eye));
+                    continue;
+                } else if (outIdx == AMEDIACODEC_INFO_OUTPUT_FORMAT_CHANGED) {
+                    Log::Write(Log::Level::Info, Fmt("eye %d format changed", eye));
+                    continue;
+                } else if (outIdx == AMEDIACODEC_INFO_TRY_AGAIN_LATER) {
+                    break;
+                }
+                break;
+            }
+            if (info.flags & AMEDIACODEC_BUFFER_FLAG_END_OF_STREAM) {
+                Log::Write(Log::Level::Info, Fmt("eye %d EOS in output buffer", eye));
+                break;
+            }
             if (info.flags & AMEDIACODEC_BUFFER_FLAG_CODEC_CONFIG) {
                 AMediaCodec_releaseOutputBuffer(codecs[eye], outIdx, false);
                 continue;
             }
-            if (keepPending && pendingIdx[eye] >= 0) {
-                AMediaCodec_releaseOutputBuffer(codecs[eye], outIdx, false);
-                continue;
-            }
-            if (pendingIdx[eye] >= 0) {
-                AMediaCodec_releaseOutputBuffer(codecs[eye], pendingIdx[eye], false);
-            }
             pendingIdx[eye] = outIdx;
             pendingPts[eye] = info.presentationTimeUs;
+            break;
         }
     };
 
@@ -242,22 +283,22 @@ void CPlayer::runStereo(ANativeWindow* leftWin, ANativeWindow* rightWin) {
     auto presentPaired = [&]() {
         const bool dual = codecs[0] && codecs[1];
         if (dual && havePairedFrame()) {
-            pullEye(0, true);
-            pullEye(1, true);
+            // Already paired! Just wait for render.
         } else {
-            pullEye(0, false);
-            pullEye(1, false);
+            pullEye(0);
+            pullEye(1);
             if (dual) {
                 for (int i = 0; i < 12; i++) {
                     if (pendingIdx[0] < 0 || pendingIdx[1] < 0) break;
                     int64_t d = pendingPts[0] - pendingPts[1];
-                    if (d <= kPairSlackUs && d >= -kPairSlackUs) break;
+                    int64_t slack = mClockOn.load() ? kPairSlackUs : 60000;
+                    if (d <= slack && d >= -slack) break;
                     if (d > 0) {
                         dropPending(1);
-                        pullEye(1, false);
+                        pullEye(1);
                     } else {
                         dropPending(0);
-                        pullEye(0, false);
+                        pullEye(0);
                     }
                 }
             }
@@ -272,12 +313,24 @@ void CPlayer::runStereo(ANativeWindow* leftWin, ANativeWindow* rightWin) {
             if (!mClockOn.load()) {
                 mClockT0Us = NowUs() - pairPts;
                 mClockOn = true;
+                Log::Write(Log::Level::Info, Fmt("stereo clock on. pairPts=%lld", (long long)pairPts));
             }
             const int64_t late = (NowUs() - mClockT0Us.load()) - pairPts;
             if (late < -8000) return;
+            
+            // Drop heavily late frames on sync check
+            if (late > 80000) {
+                dropPending(0);
+                dropPending(1);
+                mPositionUs = pairPts;
+                mClockT0Us = NowUs() - pairPts; // reset clock T0 to recover smoothly
+                return;
+            }
+
             AMediaCodec_releaseOutputBuffer(codecs[0], pendingIdx[0], true);
             AMediaCodec_releaseOutputBuffer(codecs[1], pendingIdx[1], true);
             pendingIdx[0] = pendingIdx[1] = -1;
+            mPositionUs = pairPts;
             return;
         }
 
@@ -287,45 +340,119 @@ void CPlayer::runStereo(ANativeWindow* leftWin, ANativeWindow* rightWin) {
         if (!mClockOn.load()) {
             mClockT0Us = NowUs() - pendingPts[eye];
             mClockOn = true;
+            Log::Write(Log::Level::Info, Fmt("mono clock on. eye=%d pts=%lld", eye, (long long)pendingPts[eye]));
         }
         const int64_t late = (NowUs() - mClockT0Us.load()) - pendingPts[eye];
         if (late < -8000) return;
+        
+        // Drop heavily late frames
+        if (late > 80000) {
+            dropPending(eye);
+            mPositionUs = pendingPts[eye];
+            mClockT0Us = NowUs() - pendingPts[eye]; // reset clock T0
+            return;
+        }
+
         AMediaCodec_releaseOutputBuffer(codecs[eye], pendingIdx[eye], true);
+        mPositionUs = pendingPts[eye];
         pendingIdx[eye] = -1;
     };
 
+    bool fedSample = false;
+    int64_t eosSinceUs = 0;
+
+    int stallRecoverCount = 0;
+    auto applySeek = [&](int64_t targetUs) {
+        dropPending(0);
+        dropPending(1);
+        if (codecs[0]) AMediaCodec_flush(codecs[0]);
+        if (codecs[1]) AMediaCodec_flush(codecs[1]);
+        if (audioCodec) AMediaCodec_flush(audioCodec);
+        if (mSync) {
+            mSync->drain = false;
+            mSync->inStereoRender = false;
+        }
+        AMediaExtractor_seekTo(ex, targetUs, AMEDIAEXTRACTOR_SEEK_CLOSEST_SYNC);
+        mClockOn = false;
+        mPositionUs = targetUs;
+        fedSample = false;
+        eosSinceUs = 0;
+        stallRecoverCount = 0; // reset stall counter
+        Log::Write(Log::Level::Info, Fmt("seek to %lld us", (long long)targetUs));
+        // clear internal queue states manually since MediaCodec_flush doesn't clear our custom pending buffer refs if they were somehow missed
+        pendingIdx[0] = -1;
+        pendingIdx[1] = -1;
+    };
+
+    applySeek(0);
+    // Don't redefine fedSample here, it is set inside applySeek
+
     while (!mStop) {
+        const int64_t seekTarget = mSeekTargetUs.exchange(-1);
+        if (seekTarget >= 0) {
+            applySeek(seekTarget);
+            continue;
+        }
+
         presentPaired();
+
+        if (mClockOn.load() && mPositionUs.load() > 0 && fedSample && stallRecoverCount < 5) {
+            const int64_t diff = NowUs() - mClockT0Us.load() - mPositionUs.load();
+            if (diff > 5000000) {
+                // If it's been 5 seconds stuck, force a re-seek to unstuck MediaCodec
+                Log::Write(Log::Level::Info, Fmt("Stall detected, auto recover %d. pos=%lld diff=%lld", stallRecoverCount, (long long)mPositionUs.load(), (long long)diff));
+                stallRecoverCount++;
+                applySeek(mPositionUs.load());
+                continue;
+            }
+        }
 
         if (audioCodec && audioStream) {
             AMediaCodecBufferInfo ainfo{};
             ssize_t aout = AMediaCodec_dequeueOutputBuffer(audioCodec, &ainfo, 0);
             if (aout >= 0) {
-                uint8_t* data = AMediaCodec_getOutputBuffer(audioCodec, aout, nullptr);
-                uint32_t samples = audioCh > 0 ? (uint32_t)(ainfo.size / (audioCh * 2)) : 0;
-                if (data && samples) {
-                    audioStream->write(data, (int32_t)samples, 0);
+                if (!mClockOn.load()) {
+                    AMediaCodec_releaseOutputBuffer(audioCodec, aout, false);
+                } else {
+                    uint8_t* data = AMediaCodec_getOutputBuffer(audioCodec, aout, nullptr);
+                    uint32_t samples = audioCh > 0 ? (uint32_t)(ainfo.size / (audioCh * 2)) : 0;
+                    if (data && samples) {
+                        const float vol = mVolume.load();
+                        if (vol < 0.999f) {
+                            int16_t* pcm = reinterpret_cast<int16_t*>(data);
+                            const size_t n = (size_t)samples * (size_t)std::max(audioCh, 1);
+                            for (size_t i = 0; i < n; i++) {
+                                pcm[i] = (int16_t)(pcm[i] * vol);
+                            }
+                        }
+                        audioStream->write(data, (int32_t)samples, 0);
+                    }
+                    AMediaCodec_releaseOutputBuffer(audioCodec, aout, false);
                 }
-                AMediaCodec_releaseOutputBuffer(audioCodec, aout, false);
             }
         }
 
         int32_t index = AMediaExtractor_getSampleTrackIndex(ex);
         int64_t pts = AMediaExtractor_getSampleTime(ex);
         if (index < 0) {
-            dropPending(0);
-            dropPending(1);
-            if (codecs[0]) AMediaCodec_flush(codecs[0]);
-            if (codecs[1]) AMediaCodec_flush(codecs[1]);
-            if (audioCodec) AMediaCodec_flush(audioCodec);
-            if (mSync) {
-                mSync->drain = false;
-                mSync->inStereoRender = false;
+            // Check if we hit EOF/EOS
+            if (!fedSample) {
+                // If we haven't fed a single sample after a seek/start, just wait.
+                // Sometimes extractor returns -1 transiently.
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                continue;
             }
-            AMediaExtractor_seekTo(ex, 0, AMEDIAEXTRACTOR_SEEK_CLOSEST_SYNC);
-            mClockOn = false;
+            if (eosSinceUs == 0) eosSinceUs = NowUs();
+            if (NowUs() - eosSinceUs < 800000) { // give it more time before declaring EOS
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                continue;
+            }
+            Log::Write(Log::Level::Info, Fmt("EOS detected, auto seeking to 0. pos=%lld dur=%lld fedSample=%d", 
+                                             (long long)mPositionUs.load(), (long long)mDurationUs.load(), fedSample));
+            applySeek(0);
             continue;
         }
+        eosSinceUs = 0;
 
         AMediaCodec* target = nullptr;
         if (index == mHevcTrack[0]) {
@@ -345,9 +472,13 @@ void CPlayer::runStereo(ANativeWindow* leftWin, ANativeWindow* rightWin) {
             size_t cap = 0;
             uint8_t* buf = AMediaCodec_getInputBuffer(target, inIdx, &cap);
             ssize_t sz = AMediaExtractor_readSampleData(ex, buf, cap);
-            if (sz < 0) sz = 0;
+            if (sz < 0) {
+                // Should not happen if index >= 0, but if it does, don't crash
+                sz = 0;
+            }
             AMediaCodec_queueInputBuffer(target, inIdx, 0, sz, pts, 0);
             AMediaExtractor_advance(ex);
+            fedSample = true;
         } else {
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
         }
