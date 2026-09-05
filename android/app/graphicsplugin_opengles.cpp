@@ -892,6 +892,7 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
         }
 
         DrawPlaybackHud(layerView, vp);
+        DrawRays(layerView, vp);
 
         glBindVertexArray(0);
         glUseProgram(0);
@@ -932,7 +933,11 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
         glDisable(GL_BLEND);
     }
 
-    void ShowPlaybackHud(float seconds = kHudShowSeconds) {
+    void HidePlaybackHud() {
+        m_hudVisibleUntil = std::chrono::steady_clock::time_point{};
+    }
+
+    void ShowPlaybackHud(float seconds = kHudShowSeconds, bool forceOverride = false) {
         if (!IsPlaybackHudVisible()) {
             XrVector3f fwd = QuatRotate(m_lastViewPose.orientation, XrVector3f{0.f, 0.f, -1.f});
             XrVector3f pos = m_lastViewPose.position;
@@ -943,13 +948,58 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
             XrMatrix4x4f_CreateTranslationRotationScale(&m_hudModelMatrix, &hudPos, &m_lastViewPose.orientation, &scale);
             m_hudMatrixValid = true;
         }
-        m_hudVisibleUntil = std::chrono::steady_clock::now() +
-                            std::chrono::milliseconds((int)(seconds * 1000.f));
+        auto newTime = std::chrono::steady_clock::now() + std::chrono::milliseconds((int)(seconds * 1000.f));
+        if (forceOverride || newTime > m_hudVisibleUntil) {
+            m_hudVisibleUntil = newTime;
+        }
     }
 
     bool IsPlaybackHudVisible() const {
         if (m_triggerHeld) return true;
         return std::chrono::steady_clock::now() < m_hudVisibleUntil;
+    }
+
+    void DrawRays(const XrCompositionLayerProjectionView& layerView, const XrMatrix4x4f& vp) {
+        if (!IsPlaybackHudVisible()) return;
+        
+        for (int i = 0; i < 2; i++) {
+            if (!m_lastAimValid[i]) continue;
+            
+            // Build base model matrix at controller pose
+            XrMatrix4x4f baseModel;
+            XrVector3f scaleOne = {1.f, 1.f, 1.f};
+            XrMatrix4x4f_CreateTranslationRotationScale(&baseModel, &m_lastAimPoses[i].position, &m_lastAimPoses[i].orientation, &scaleOne);
+            
+            // Map UI quad (x, y in [-1, 1], z=0) to a ray pointing along -Z
+            XrMatrix4x4f rotX;
+            XrMatrix4x4f_CreateRotation(&rotX, 90.f, 0.f, 0.f); 
+            XrMatrix4x4f trans;
+            XrMatrix4x4f_CreateTranslation(&trans, 0.f, -1.0f, 0.f); 
+            XrMatrix4x4f localScale;
+            XrMatrix4x4f_CreateScale(&localScale, 0.002f, 2.0f / 2.0f, 1.0f); // 2mm width, 2m length
+
+            XrMatrix4x4f localM, tempM;
+            XrMatrix4x4f_Multiply(&tempM, &trans, &localScale);
+            XrMatrix4x4f_Multiply(&localM, &rotX, &tempM);
+
+            XrMatrix4x4f model;
+            XrMatrix4x4f_Multiply(&model, &baseModel, &localM);
+            
+            XrMatrix4x4f mvp;
+            XrMatrix4x4f_Multiply(&mvp, &vp, &model);
+            
+            // Draw a white/gray ray
+            DrawUIElement(layerView, mvp, -1.0f, 1.0f, -1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 0.5f, 0);
+            
+            // Draw a cross quad (rotate 90 degrees around Z)
+            XrMatrix4x4f rotZ;
+            XrMatrix4x4f_CreateRotation(&rotZ, 0.f, 0.f, 90.f);
+            XrMatrix4x4f localM2;
+            XrMatrix4x4f_Multiply(&localM2, &localM, &rotZ);
+            XrMatrix4x4f_Multiply(&model, &baseModel, &localM2);
+            XrMatrix4x4f_Multiply(&mvp, &vp, &model);
+            DrawUIElement(layerView, mvp, -1.0f, 1.0f, -1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 0.5f, 0);
+        }
     }
 
     void DrawPlaybackHud(const XrCompositionLayerProjectionView& layerView, const XrMatrix4x4f& vp) {
@@ -1123,8 +1173,8 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
         XrVector3f localHit = QuatRotate(QuatConjugate(m_hudPose.orientation), VecSub(hitWorld, m_hudPose.position));
         
         // Since scale is 1.5, x and y are in meters. Map to [-1, 1]
-        outX = localHit.x / (1.5f * 0.5f);
-        outY = localHit.y / (1.5f * 0.5f);
+        outX = localHit.x / 1.5f;
+        outY = localHit.y / 1.5f;
         
         return (outX >= -1.0f && outX <= 1.0f && outY >= -1.0f && outY <= 1.0f);
     }
@@ -1140,6 +1190,15 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
         m_triggerHeld = m_triggerHeldThisFrame;
         m_triggerHeldThisFrame = false;
 
+        for (int i = 0; i < 2; i++) {
+            if (i < aimCount && aimValid[i]) {
+                m_lastAimPoses[i] = aimPose[i];
+                m_lastAimValid[i] = true;
+            } else {
+                m_lastAimValid[i] = false;
+            }
+        }
+
         if (!m_player || !aimPose || !aimValid || aimCount <= 0) return;
         if (!IsPlaybackHudVisible()) {
             m_triggerPressedPending = false;
@@ -1149,15 +1208,34 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
         bool pressed = m_triggerPressedPending;
         m_triggerPressedPending = false;
 
+        bool anyHit = false;
+        
         for (int i = 0; i < aimCount; i++) {
             if (!aimValid[i]) continue;
             float hx = 0.f, hy = 0.f;
             if (!ProjectAimToWorldHud(aimPose[i], hx, hy)) continue;
 
-            // Expand hit area slightly vertically so it's easier to grab
             const float pB = -0.37f;
             const float pT = -0.35f;
-            if (hx >= kHudProgressL && hx <= kHudProgressR && hy >= (pB - 0.05f) && hy <= (pT + 0.05f)) {
+            const float tB = -0.45f;
+            const float tT = -0.39f;
+
+            bool hitPlayPause = false;
+            // Check Play/Pause hover first (highest priority)
+            if (hx >= -0.06f && hx <= 0.06f && hy >= tB && hy <= (tT + 0.02f)) {
+                hitPlayPause = true;
+                anyHit = true;
+                m_hudHoverPlayPause = true;
+                if (pressed) {
+                    m_player->togglePause();
+                    ShowPlaybackHud();
+                    pressed = false;
+                }
+            }
+
+            // Expand hit area slightly vertically so it's easier to grab, but do not overlap play/pause
+            if (!hitPlayPause && hx >= kHudProgressL && hx <= kHudProgressR && hy >= (pB - 0.04f) && hy <= (pT + 0.04f)) {
+                anyHit = true;
                 const float t = (hx - kHudProgressL) / (kHudProgressR - kHudProgressL);
                 m_hudHoverProgress = true;
                 m_hudHoverT = std::max(0.f, std::min(1.f, t));
@@ -1170,18 +1248,11 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
                     pressed = false;
                 }
             }
-            
-            // Check Play/Pause hover
-            const float tB = -0.45f;
-            const float tT = -0.39f;
-            if (hx >= -0.06f && hx <= 0.06f && hy >= tB && hy <= tT) {
-                m_hudHoverPlayPause = true;
-                if (pressed) {
-                    m_player->togglePause();
-                    ShowPlaybackHud();
-                    pressed = false;
-                }
-            }
+        }
+
+        // If user clicked but hit nothing, hide the HUD
+        if (pressed && !anyHit) {
+            HidePlaybackHud();
         }
     }
 
@@ -1279,7 +1350,7 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
                 m_pendingSeekTargetUs = -1;
             }
             m_seekingHand = -1;
-            ShowPlaybackHud(); // 恢复正常的 HUD 消失倒计时
+            ShowPlaybackHud(kHudShowSeconds, true); // 恢复正常的 HUD 消失倒计时（强制覆盖 100s）
         }
 
         // 图像调整逻辑：只有当前未在进行快进/快退时才允许调整图像，且彻底屏蔽了 X 轴引起的图像调整
@@ -1339,6 +1410,8 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
     bool m_hudMatrixValid{false};
     XrPosef m_lastViewPose{};
     XrPosef m_hudPose{};
+    XrPosef m_lastAimPoses[2]{};
+    bool m_lastAimValid[2]{false};
     GLint m_modelViewProjectionUniformLocation{0};
     GLint m_videoTexLocation{0};
     GLint m_texMatrixLocation{0};
