@@ -25,14 +25,10 @@ constexpr float DarkSlateGray[] = {0.01f, 0.01f, 0.01f, 1.0f};
 
 // Head-locked HUD in NDC-ish space after perspective divide (x,y ≈ tan(angle)/tan(fov)).
 // Placed in the lower-middle of the view (not near the chin/FOV edge).
-constexpr float kHudProgressL = -0.70f;
-constexpr float kHudProgressR = 0.50f;
-constexpr float kHudProgressB = -0.42f;
-constexpr float kHudProgressT = -0.30f;
-constexpr float kHudVolumeL = 0.58f;
-constexpr float kHudVolumeR = 0.70f;
-constexpr float kHudVolumeB = -0.42f;
-constexpr float kHudVolumeT = -0.02f;
+constexpr float kHudProgressL = -0.55f;
+constexpr float kHudProgressR = 0.55f;
+constexpr float kHudProgressB = -0.38f;
+constexpr float kHudProgressT = -0.36f;
 constexpr int64_t kSeekStepUs = 10 * 1000000LL;
 constexpr float kHudShowSeconds = 4.0f;
 
@@ -54,7 +50,134 @@ XrVector3f VecSub(const XrVector3f& a, const XrVector3f& b) {
     return XrVector3f{a.x - b.x, a.y - b.y, a.z - b.z};
 }
 
+static const char* s_uiVertexShader = R"_(
+    #version 300 es
+    uniform mat4 uMVP;
+    out vec2 vPos;
+    void main() {
+        float x = -1.0 + float((gl_VertexID & 1) << 2);
+        float y = -1.0 + float((gl_VertexID & 2) << 1);
+        vPos = vec2(x, y);
+        gl_Position = uMVP * vec4(x, y, 0.0, 1.0);
+    }
+)_";
+
+static const char* s_uiFragmentShader = R"_(
+    #version 300 es
+    precision highp float;
+    in vec2 vPos;
+    uniform vec4 uColor;
+    uniform vec4 uRect; // L, R, B, T
+    uniform float uRadius; // radius
+    uniform float uAspect; // screen aspect
+    uniform int uMode; // 0=Rect, 1=Play, 2=Pause, 3=Time
+    uniform int uTimeSec; 
+    uniform int uTimeFmt; // 0=MM:SS, 1=HH:MM:SS
+    layout(location = 0) out vec4 outColor;
+    
+    // 3x5 font for 0-9 and colon
+    // const int font[11] = int[](0x75557, 0x26227, 0x71747, 0x71717, 0x55711, 0x74717, 0x74757, 0x71244, 0x75757, 0x75717, 0x02020);
+
+    // Distance to line segment
+    float dSeg(vec2 p, vec2 a, vec2 b) {
+        vec2 pa = p - a, ba = b - a;
+        float h = clamp(dot(pa, ba)/dot(ba, ba), 0.0, 1.0);
+        return length(pa - ba * h);
+    }
+
+    void main() {
+        if (vPos.x < uRect.x || vPos.x > uRect.y || vPos.y < uRect.z || vPos.y > uRect.w) discard;
+        vec2 center = vec2((uRect.x + uRect.y) * 0.5, (uRect.z + uRect.w) * 0.5);
+        vec2 halfSize = vec2((uRect.y - uRect.x) * 0.5, (uRect.w - uRect.z) * 0.5);
+        vec2 p = vPos - center;
+        p.x *= uAspect;
+        halfSize.x *= uAspect;
+        
+        if (uMode == 0) {
+            // Rect
+            float d = length(max(abs(p) - (halfSize - uRadius), 0.0)) - uRadius;
+            if (d > 0.0) discard;
+            float alpha = smoothstep(0.002, -0.002, d);
+            outColor = vec4(uColor.rgb, uColor.a * alpha);
+        } else if (uMode == 1) {
+            // Play (Triangle pointing right)
+            float hw = halfSize.x;
+            float hh = halfSize.y;
+            float slope = hh / (1.5 * hw);
+            float max_y = slope * (hw - p.x);
+            if (p.x < -hw * 0.7 || p.x > hw || abs(p.y) > max_y) discard;
+            outColor = uColor;
+        } else if (uMode == 2) {
+            // Pause (Two vertical bars)
+            float barW = halfSize.x * 0.35;
+            if (abs(p.y) > halfSize.y * 0.8) discard;
+            if (abs(p.x) < barW * 0.5 || abs(p.x) > halfSize.x * 0.7) discard;
+            outColor = uColor;
+        } else if (uMode == 3) {
+            // 7-Segment Digital Time
+            vec2 uv = (vPos - vec2(uRect.x, uRect.z)) / vec2(uRect.y - uRect.x, uRect.w - uRect.z);
+            int chars = (uTimeFmt == 1) ? 8 : 5;
+            float totalW = float(chars * 3 + (chars - 1)); // 3 units per char, 1 unit space
+            vec2 px = uv * vec2(totalW, 5.0);
+            
+            int charIdx = int(px.x / 4.0);
+            float localX = px.x - float(charIdx * 4);
+            if (localX > 3.0) discard; // space between chars
+            if (charIdx >= chars) discard;
+            
+            int c = 0;
+            if (uTimeFmt == 1) {
+                // HH:MM:SS
+                if (charIdx == 0) c = (uTimeSec / 36000) % 10;
+                else if (charIdx == 1) c = (uTimeSec / 3600) % 10;
+                else if (charIdx == 2) c = 10; // colon
+                else if (charIdx == 3) c = (uTimeSec / 600) % 6;
+                else if (charIdx == 4) c = (uTimeSec / 60) % 10;
+                else if (charIdx == 5) c = 10;
+                else if (charIdx == 6) c = (uTimeSec / 10) % 6;
+                else if (charIdx == 7) c = uTimeSec % 10;
+            } else {
+                // MM:SS
+                if (charIdx == 0) c = (uTimeSec / 600) % 10;
+                else if (charIdx == 1) c = (uTimeSec / 60) % 10;
+                else if (charIdx == 2) c = 10; // colon
+                else if (charIdx == 3) c = (uTimeSec / 10) % 6;
+                else if (charIdx == 4) c = uTimeSec % 10;
+            }
+            
+            float d = 100.0;
+            vec2 cp = vec2(localX, px.y);
+            
+            if (c == 10) {
+                // colon
+                d = min(d, length(cp - vec2(1.5, 1.5)));
+                d = min(d, length(cp - vec2(1.5, 3.5)));
+            } else {
+                // 7-segment bitmask: 0x3F=0, 0x06=1, 0x5B=2, 0x4F=3, 0x66=4, 0x6D=5, 0x7D=6, 0x07=7, 0x7F=8, 0x6F=9
+                int[] segs = int[](0x3F, 0x06, 0x5B, 0x4F, 0x66, 0x6D, 0x7D, 0x07, 0x7F, 0x6F);
+                int mask = segs[c];
+                
+                // Y goes down in our logic if (0,0) is bottom, but uv y=0 is bottom
+                // So Y=5 is top, Y=0 is bottom
+                if ((mask & 1) != 0) d = min(d, dSeg(cp, vec2(0.5, 4.5), vec2(2.5, 4.5))); // A (Top)
+                if ((mask & 2) != 0) d = min(d, dSeg(cp, vec2(2.5, 2.75), vec2(2.5, 4.25))); // B (TR)
+                if ((mask & 4) != 0) d = min(d, dSeg(cp, vec2(2.5, 0.75), vec2(2.5, 2.25))); // C (BR)
+                if ((mask & 8) != 0) d = min(d, dSeg(cp, vec2(0.5, 0.5), vec2(2.5, 0.5))); // D (Bot)
+                if ((mask & 16) != 0) d = min(d, dSeg(cp, vec2(0.5, 0.75), vec2(0.5, 2.25))); // E (BL)
+                if ((mask & 32) != 0) d = min(d, dSeg(cp, vec2(0.5, 2.75), vec2(0.5, 4.25))); // F (TL)
+                if ((mask & 64) != 0) d = min(d, dSeg(cp, vec2(0.5, 2.5), vec2(2.5, 2.5))); // G (Mid)
+            }
+            
+            float thickness = 0.22;
+            float alpha = smoothstep(thickness, thickness - 0.12, d);
+            if (alpha < 0.01) discard;
+            outColor = vec4(uColor.rgb, uColor.a * alpha);
+        }
+    }
+)_";
+
 static const char* s_vertexShader = R"_(
+
     #version 300 es
     layout(location = 0) in vec3 aPosition;
     layout(location = 1) in vec2 aTexCoord;
@@ -322,6 +445,30 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
 
         glDeleteShader(vertexShader_v2);
         glDeleteShader(fragmentShader_v2);
+
+        GLuint uiVert = glCreateShader(GL_VERTEX_SHADER);
+        glShaderSource(uiVert, 1, &s_uiVertexShader, nullptr);
+        glCompileShader(uiVert);
+        CheckShader(uiVert);
+        GLuint uiFrag = glCreateShader(GL_FRAGMENT_SHADER);
+        glShaderSource(uiFrag, 1, &s_uiFragmentShader, nullptr);
+        glCompileShader(uiFrag);
+        CheckShader(uiFrag);
+        m_uiProgram = glCreateProgram();
+        glAttachShader(m_uiProgram, uiVert);
+        glAttachShader(m_uiProgram, uiFrag);
+        glLinkProgram(m_uiProgram);
+        CheckProgram(m_uiProgram);
+        m_uiColorLoc = glGetUniformLocation(m_uiProgram, "uColor");
+        m_uiRectLoc = glGetUniformLocation(m_uiProgram, "uRect");
+        m_uiRadiusLoc = glGetUniformLocation(m_uiProgram, "uRadius");
+        m_uiAspectLoc = glGetUniformLocation(m_uiProgram, "uAspect");
+        m_uiModeLoc = glGetUniformLocation(m_uiProgram, "uMode");
+        m_uiTimeSecLoc = glGetUniformLocation(m_uiProgram, "uTimeSec");
+        m_uiTimeFmtLoc = glGetUniformLocation(m_uiProgram, "uTimeFmt");
+        m_uiMVPLoc = glGetUniformLocation(m_uiProgram, "uMVP");
+        glDeleteShader(uiVert);
+        glDeleteShader(uiFrag);
 
         GLuint apos = (GLuint) glGetAttribLocation(m_program, "aPosition");
         GLuint atex = (GLuint) glGetAttribLocation(m_program, "aTexCoord");
@@ -744,41 +891,58 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
             glDisable(GL_SCISSOR_TEST);
         }
 
-        DrawPlaybackHud(layerView);
+        DrawPlaybackHud(layerView, vp);
 
         glBindVertexArray(0);
         glUseProgram(0);
         glBindFramebuffer(GL_FRAMEBUFFER, 0);
     }
 
-    void FillScreenRect(const XrCompositionLayerProjectionView& layerView, float ndcL, float ndcR, float ndcB, float ndcT,
-                        float r, float g, float b) {
+    void DrawUIElement(const XrCompositionLayerProjectionView& layerView, const XrMatrix4x4f& mvp, float ndcL, float ndcR, float ndcB, float ndcT,
+                       float r, float g, float b, float a = 1.0f,
+                       int mode = 0, int timeSec = 0, int timeFmt = 0) {
+        if (!m_uiProgram) return;
         const int ox = layerView.subImage.imageRect.offset.x;
         const int oy = layerView.subImage.imageRect.offset.y;
         const int w = layerView.subImage.imageRect.extent.width;
         const int h = layerView.subImage.imageRect.extent.height;
-        auto toPx = [&](float ndcX, float ndcY, int& px, int& py) {
-            px = ox + (int)std::lround((ndcX * 0.5f + 0.5f) * (float)w);
-            py = oy + (int)std::lround((ndcY * 0.5f + 0.5f) * (float)h);
-        };
-        int x0, y0, x1, y1;
-        toPx(ndcL, ndcB, x0, y0);
-        toPx(ndcR, ndcT, x1, y1);
-        if (x1 < x0) std::swap(x0, x1);
-        if (y1 < y0) std::swap(y0, y1);
-        x0 = std::max(ox, x0);
-        y0 = std::max(oy, y0);
-        x1 = std::min(ox + w, x1);
-        y1 = std::min(oy + h, y1);
-        if (x1 <= x0 || y1 <= y0) return;
-        glEnable(GL_SCISSOR_TEST);
-        glScissor(x0, y0, x1 - x0, y1 - y0);
-        glClearColor(r, g, b, 1.f);
-        glClear(GL_COLOR_BUFFER_BIT);
-        glDisable(GL_SCISSOR_TEST);
+
+        glViewport(ox, oy, w, h);
+        glUseProgram(m_uiProgram);
+        glEnable(GL_BLEND);
+        glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+        glDisable(GL_CULL_FACE);
+        glDisable(GL_DEPTH_TEST);
+        
+        glUniformMatrix4fv(m_uiMVPLoc, 1, GL_FALSE, reinterpret_cast<const GLfloat*>(&mvp));
+        glUniform4f(m_uiColorLoc, r, g, b, a);
+        glUniform4f(m_uiRectLoc, ndcL, ndcR, ndcB, ndcT);
+        float height = ndcT - ndcB;
+        float radius = std::min(0.015f, height * 0.5f);
+        glUniform1f(m_uiRadiusLoc, radius);
+        float aspect = (float)w / (float)h;
+        glUniform1f(m_uiAspectLoc, aspect);
+        
+        glUniform1i(m_uiModeLoc, mode);
+        glUniform1i(m_uiTimeSecLoc, timeSec);
+        glUniform1i(m_uiTimeFmtLoc, timeFmt);
+
+        glBindVertexArray(0);
+        glDrawArrays(GL_TRIANGLES, 0, 3);
+        glDisable(GL_BLEND);
     }
 
     void ShowPlaybackHud(float seconds = kHudShowSeconds) {
+        if (!IsPlaybackHudVisible()) {
+            XrVector3f fwd = QuatRotate(m_lastViewPose.orientation, XrVector3f{0.f, 0.f, -1.f});
+            XrVector3f pos = m_lastViewPose.position;
+            XrVector3f hudPos = {pos.x + fwd.x * 1.5f, pos.y + fwd.y * 1.5f, pos.z + fwd.z * 1.5f};
+            XrVector3f scale = {1.5f, 1.5f, 1.0f}; 
+            m_hudPose.position = hudPos;
+            m_hudPose.orientation = m_lastViewPose.orientation;
+            XrMatrix4x4f_CreateTranslationRotationScale(&m_hudModelMatrix, &hudPos, &m_lastViewPose.orientation, &scale);
+            m_hudMatrixValid = true;
+        }
         m_hudVisibleUntil = std::chrono::steady_clock::now() +
                             std::chrono::milliseconds((int)(seconds * 1000.f));
     }
@@ -788,38 +952,65 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
         return std::chrono::steady_clock::now() < m_hudVisibleUntil;
     }
 
-    void DrawPlaybackHud(const XrCompositionLayerProjectionView& layerView) {
-        if (!m_player || !IsPlaybackHudVisible()) return;
+    void DrawPlaybackHud(const XrCompositionLayerProjectionView& layerView, const XrMatrix4x4f& vp) {
+        if (!m_player || !IsPlaybackHudVisible() || !m_hudMatrixValid) return;
+        
+        XrMatrix4x4f hudMvp;
+        XrMatrix4x4f_Multiply(&hudMvp, &vp, &m_hudModelMatrix);
+
         const int64_t dur = m_player->getDurationUs();
-        const int64_t pos = m_player->getPositionUs();
+        
+        // 如果正在摇杆快进/快退，显示目标进度；否则显示当前播放进度
+        const int64_t pos = m_pendingSeekTargetUs >= 0 ? m_pendingSeekTargetUs : m_player->getPositionUs();
+        
         float progress = 0.f;
         if (dur > 0) {
             progress = std::max(0.f, std::min(1.f, (float)((double)pos / (double)dur)));
         }
-        const float vol = std::max(0.f, std::min(1.f, m_player->getVolume()));
+
+        const float pB = -0.37f;
+        const float pT = -0.35f;
 
         // Progress track + fill
-        FillScreenRect(layerView, kHudProgressL, kHudProgressR, kHudProgressB, kHudProgressT, 0.08f, 0.08f, 0.1f);
+        DrawUIElement(layerView, hudMvp, kHudProgressL, kHudProgressR, pB, pT, 0.08f, 0.08f, 0.1f, 0.7f, 0);
         const float fillR = kHudProgressL + (kHudProgressR - kHudProgressL) * progress;
         if (fillR > kHudProgressL + 0.002f) {
-            FillScreenRect(layerView, kHudProgressL, fillR, kHudProgressB, kHudProgressT, 0.85f, 0.85f, 0.9f);
+            // 如果是正在调整的预跳转进度，显示为不同的颜色（比如偏黄色），提示用户
+            if (m_pendingSeekTargetUs >= 0) {
+                DrawUIElement(layerView, hudMvp, kHudProgressL, fillR, pB, pT, 1.0f, 0.8f, 0.2f, 0.9f, 0);
+            } else {
+                DrawUIElement(layerView, hudMvp, kHudProgressL, fillR, pB, pT, 0.85f, 0.85f, 0.9f, 0.9f, 0);
+            }
         }
         // Hover / aim highlight on progress
         if (m_hudHoverProgress) {
             const float cx = kHudProgressL + (kHudProgressR - kHudProgressL) * m_hudHoverT;
-            FillScreenRect(layerView, cx - 0.008f, cx + 0.008f, kHudProgressB - 0.01f, kHudProgressT + 0.01f, 1.f, 0.55f,
-                           0.2f);
+            DrawUIElement(layerView, hudMvp, cx - 0.005f, cx + 0.005f, pB - 0.005f, pT + 0.005f, 1.f, 0.55f,
+                           0.2f, 1.0f, 0);
         }
 
-        // Volume track + fill (bottom → top)
-        FillScreenRect(layerView, kHudVolumeL, kHudVolumeR, kHudVolumeB, kHudVolumeT, 0.08f, 0.08f, 0.1f);
-        const float volT = kHudVolumeB + (kHudVolumeT - kHudVolumeB) * vol;
-        if (volT > kHudVolumeB + 0.002f) {
-            FillScreenRect(layerView, kHudVolumeL, kHudVolumeR, kHudVolumeB, volT, 0.35f, 0.75f, 1.f);
-        }
-        if (m_hudHoverVolume) {
-            const float cy = kHudVolumeB + (kHudVolumeT - kHudVolumeB) * m_hudHoverT;
-            FillScreenRect(layerView, kHudVolumeL - 0.01f, kHudVolumeR + 0.01f, cy - 0.01f, cy + 0.01f, 1.f, 0.55f, 0.2f);
+        // Text Time and Play/Pause button
+        const float tB = -0.42f;
+        const float tT = -0.39f;
+        
+        int secPos = (int)(pos / 1000000);
+        int secDur = (int)(dur / 1000000);
+        int timeFmt = (secDur >= 3600) ? 1 : 0; // 1 for HH:MM:SS, 0 for MM:SS
+        
+        // Left time
+        DrawUIElement(layerView, hudMvp, kHudProgressL, kHudProgressL + 0.10f, tB, tT, 0.9f, 0.9f, 0.9f, 0.9f, 3, secPos, timeFmt);
+        
+        // Right time
+        DrawUIElement(layerView, hudMvp, kHudProgressR - 0.10f, kHudProgressR, tB, tT, 0.9f, 0.9f, 0.9f, 0.9f, 3, secDur, timeFmt);
+        
+        // Play / Pause button
+        bool isPaused = m_player->isPaused();
+        int btnMode = isPaused ? 1 : 2; 
+        DrawUIElement(layerView, hudMvp, -0.025f, 0.025f, -0.43f, -0.38f, 0.9f, 0.9f, 0.9f, 0.9f, btnMode);
+        
+        if (m_hudHoverPlayPause) {
+            // Hover highlight for button
+            DrawUIElement(layerView, hudMvp, -0.04f, 0.04f, -0.44f, -0.37f, 1.0f, 1.0f, 1.0f, 0.2f, 0);
         }
     }
 
@@ -913,48 +1104,38 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
         Log::Write(Log::Level::Info, Fmt("fisheye mesh verts=%d idx=%d", m_vertexCount, (int)m_indices.size()));
     }
 
-    bool ProjectAimToHud(const XrPosef& viewPose, const XrFovf& fov, const XrPosef& aimPose, float& outX, float& outY) {
+    bool ProjectAimToWorldHud(const XrPosef& aimPose, float& outX, float& outY) {
+        if (!m_hudMatrixValid) return false;
+        
         const XrVector3f aimFwd = QuatRotate(aimPose.orientation, XrVector3f{0.f, 0.f, -1.f});
-        const XrVector3f toAim = VecSub(aimPose.position, viewPose.position);
-        // Prefer aim ray from controller through a plane ~1.5m ahead in view forward.
-        const XrVector3f viewFwd = QuatRotate(viewPose.orientation, XrVector3f{0.f, 0.f, -1.f});
-        const float planeDist = 1.5f;
-        const float denom = aimFwd.x * viewFwd.x + aimFwd.y * viewFwd.y + aimFwd.z * viewFwd.z;
-        XrVector3f hitWorld;
-        if (fabsf(denom) > 1e-4f) {
-            // Plane through (viewPos + viewFwd * planeDist), normal = viewFwd
-            const XrVector3f planePoint{viewPose.position.x + viewFwd.x * planeDist,
-                                        viewPose.position.y + viewFwd.y * planeDist,
-                                        viewPose.position.z + viewFwd.z * planeDist};
-            const XrVector3f w = VecSub(planePoint, aimPose.position);
-            const float t = (w.x * viewFwd.x + w.y * viewFwd.y + w.z * viewFwd.z) / denom;
-            if (t <= 0.05f) return false;
-            hitWorld = XrVector3f{aimPose.position.x + aimFwd.x * t, aimPose.position.y + aimFwd.y * t,
-                                  aimPose.position.z + aimFwd.z * t};
-        } else {
-            (void)toAim;
-            return false;
-        }
-
-        const XrVector3f local = QuatRotate(QuatConjugate(viewPose.orientation), VecSub(hitWorld, viewPose.position));
-        if (local.z > -0.05f) return false;
-        const float nx = -local.x / local.z;
-        const float ny = -local.y / local.z;
-        const float tanL = tanf(fabsf(fov.angleLeft));
-        const float tanR = tanf(fabsf(fov.angleRight));
-        const float tanD = tanf(fabsf(fov.angleDown));
-        const float tanU = tanf(fabsf(fov.angleUp));
-        // Map to [-1,1] where -1 = left/down edge of fov
-        outX = (nx + tanL) / (tanL + tanR) * 2.f - 1.f;
-        outY = (ny + tanD) / (tanD + tanU) * 2.f - 1.f;
-        return true;
+        const XrVector3f planeNormal = QuatRotate(m_hudPose.orientation, XrVector3f{0.f, 0.f, -1.f});
+        const float denom = aimFwd.x * planeNormal.x + aimFwd.y * planeNormal.y + aimFwd.z * planeNormal.z;
+        
+        if (fabsf(denom) < 1e-4f) return false;
+        
+        const XrVector3f w = VecSub(m_hudPose.position, aimPose.position);
+        const float t = (w.x * planeNormal.x + w.y * planeNormal.y + w.z * planeNormal.z) / denom;
+        if (t <= 0.05f || t > 5.0f) return false; // Hit is behind or too far
+        
+        XrVector3f hitWorld = {aimPose.position.x + aimFwd.x * t, aimPose.position.y + aimFwd.y * t, aimPose.position.z + aimFwd.z * t};
+        
+        // Convert to local space of the HUD quad
+        XrVector3f localHit = QuatRotate(QuatConjugate(m_hudPose.orientation), VecSub(hitWorld, m_hudPose.position));
+        
+        // Since scale is 1.5, x and y are in meters. Map to [-1, 1]
+        outX = localHit.x / (1.5f * 0.5f);
+        outY = localHit.y / (1.5f * 0.5f);
+        
+        return (outX >= -1.0f && outX <= 1.0f && outY >= -1.0f && outY <= 1.0f);
     }
 
     void SetPlayer(CPlayer* player) override { m_player = player; }
 
     void UpdateHudInteraction(const XrPosef& viewPose, const XrFovf& fov, const XrPosef* aimPose, const bool* aimValid,
                               int aimCount) override {
+        m_lastViewPose = viewPose;
         m_hudHoverProgress = false;
+        m_hudHoverPlayPause = false;
         m_hudHoverVolume = false;
         m_triggerHeld = m_triggerHeldThisFrame;
         m_triggerHeldThisFrame = false;
@@ -971,9 +1152,12 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
         for (int i = 0; i < aimCount; i++) {
             if (!aimValid[i]) continue;
             float hx = 0.f, hy = 0.f;
-            if (!ProjectAimToHud(viewPose, fov, aimPose[i], hx, hy)) continue;
+            if (!ProjectAimToWorldHud(aimPose[i], hx, hy)) continue;
 
-            if (hx >= kHudProgressL && hx <= kHudProgressR && hy >= kHudProgressB && hy <= kHudProgressT) {
+            // Expand hit area slightly vertically so it's easier to grab
+            const float pB = -0.37f;
+            const float pT = -0.35f;
+            if (hx >= kHudProgressL && hx <= kHudProgressR && hy >= (pB - 0.05f) && hy <= (pT + 0.05f)) {
                 const float t = (hx - kHudProgressL) / (kHudProgressR - kHudProgressL);
                 m_hudHoverProgress = true;
                 m_hudHoverT = std::max(0.f, std::min(1.f, t));
@@ -985,12 +1169,15 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
                     ShowPlaybackHud();
                     pressed = false;
                 }
-            } else if (hx >= kHudVolumeL && hx <= kHudVolumeR && hy >= kHudVolumeB && hy <= kHudVolumeT) {
-                const float t = (hy - kHudVolumeB) / (kHudVolumeT - kHudVolumeB);
-                m_hudHoverVolume = true;
-                m_hudHoverT = std::max(0.f, std::min(1.f, t));
+            }
+            
+            // Check Play/Pause hover
+            const float tB = -0.45f;
+            const float tT = -0.39f;
+            if (hx >= -0.06f && hx <= 0.06f && hy >= tB && hy <= tT) {
+                m_hudHoverPlayPause = true;
                 if (pressed) {
-                    m_player->setVolume(m_hudHoverT);
+                    m_player->togglePause();
                     ShowPlaybackHud();
                     pressed = false;
                 }
@@ -1011,24 +1198,6 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
         const float dy = input.y - m_lastInput[hand].y;
         
         if (m_player) {
-            const float kDeadzone = 0.5f;
-            if (hand == 0 && input.x < -kDeadzone && m_lastInput[hand].x >= -kDeadzone) {
-                if (m_stickSeekArmed[hand]) {
-                    m_player->seekRelativeUs(-kSeekStepUs);
-                    ShowPlaybackHud();
-                    m_stickSeekArmed[hand] = false;
-                }
-            } else if (hand == 1 && input.x > kDeadzone && m_lastInput[hand].x <= kDeadzone) {
-                if (m_stickSeekArmed[hand]) {
-                    m_player->seekRelativeUs(kSeekStepUs);
-                    ShowPlaybackHud();
-                    m_stickSeekArmed[hand] = false;
-                }
-            }
-            if (fabsf(input.x) < 0.2f) {
-                m_stickSeekArmed[hand] = true;
-            }
-
             const bool hudWasVisible = IsPlaybackHudVisible();
             if (input.triggerValue > 0.55f) {
                 m_triggerHeldThisFrame = true;
@@ -1065,26 +1234,71 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
             Log::Write(Log::Level::Error, Fmt("color patch %s", m_showModePatch ? "on" : "off"));
         }
 
-        auto dead = [](float v) {
-            const float dz = 0.18f;
-            return (fabsf(v) < dz) ? 0.f : v;
-        };
-        const float sx = dead(input.x);
-        const float sy = dead(input.y);
-        if (input.hand == 1) {
-            m_exposure = std::max(0.2f, std::min(3.0f, m_exposure + sy * 0.006f));
-            m_contrast = std::max(0.4f, std::min(2.5f, m_contrast + sx * 0.006f));
-        } else if (m_options->VideoMode == "190-FISHEYE" || m_options->VideoMode == "360") {
-            m_gamma = std::max(0.4f, std::min(2.2f, m_gamma + sy * -0.004f));
-            m_saturation = std::max(0.5f, std::min(2.0f, m_saturation + sx * 0.006f));
-        } else {
-            m_disdance += input.y * (-0.01f);
-            if (m_disdance > -0.1f) {
-                m_disdance = -0.1f;
+        // ==========================
+        // 摇杆控制逻辑 (连续快进/快退 & 图像调整)
+        // ==========================
+        auto now = std::chrono::steady_clock::now();
+        const float kDeadzoneX = 0.5f;
+        const float kDeadzoneY = 0.25f;
+
+        // 如果我们在进行快进/快退 (优先权高于其他图像调节)
+        if (fabsf(input.x) > kDeadzoneX && (m_seekingHand == -1 || m_seekingHand == hand)) {
+            // 开始或继续连续快进/快退
+            if (m_seekingHand == -1) {
+                m_seekingHand = hand;
+                m_pendingSeekTargetUs = m_player->getPositionUs();
+                m_lastSeekTickTime = now;
+                ShowPlaybackHud(100.f); // 持续显示 HUD
+            } else {
+                float dt = std::chrono::duration<float>(now - m_lastSeekTickTime).count();
+                // 限制 dt，防止偶发的卡顿导致单次累加过大
+                if (dt > 0.5f) dt = 0.5f; 
+                
+                // 动态速度: 当摇杆拨到底(1.0)时，速度更快
+                float speedFactor = (fabsf(input.x) - kDeadzoneX) / (1.0f - kDeadzoneX); 
+                if (speedFactor < 0.f) speedFactor = 0.f;
+                if (speedFactor > 1.f) speedFactor = 1.f;
+                
+                // 基础速度 30 秒/秒，最高 180 秒/秒
+                float speedUs = 30000000.f + speedFactor * 150000000.f; 
+                float delta = (input.x > 0 ? 1.f : -1.f) * speedUs * dt;
+                
+                m_pendingSeekTargetUs += (int64_t)delta;
+                if (m_pendingSeekTargetUs < 0) m_pendingSeekTargetUs = 0;
+                if (m_player->getDurationUs() > 0 && m_pendingSeekTargetUs > m_player->getDurationUs()) {
+                    m_pendingSeekTargetUs = m_player->getDurationUs();
+                }
+                
+                m_lastSeekTickTime = now;
+                ShowPlaybackHud(100.f);
             }
-            float ratio = m_scale.x / m_scale.y;
-            m_scale.x += input.x * 0.01f * ratio;
-            m_scale.y += input.x * 0.01f;
+        } else if (m_seekingHand == hand && fabsf(input.x) < 0.2f) {
+            // 停止连续快进/快退，执行实际的跳转
+            if (m_pendingSeekTargetUs >= 0) {
+                m_player->seekToUs(m_pendingSeekTargetUs);
+                m_pendingSeekTargetUs = -1;
+            }
+            m_seekingHand = -1;
+            ShowPlaybackHud(); // 恢复正常的 HUD 消失倒计时
+        }
+
+        // 图像调整逻辑：只有当前未在进行快进/快退时才允许调整图像，且彻底屏蔽了 X 轴引起的图像调整
+        if (m_seekingHand == -1) {
+            float sy = (fabsf(input.y) < kDeadzoneY) ? 0.f : input.y;
+            
+            if (input.hand == 1) {
+                // 右摇杆上下：调节曝光
+                m_exposure = std::max(0.2f, std::min(3.0f, m_exposure + sy * 0.006f));
+            } else if (m_options->VideoMode == "190-FISHEYE" || m_options->VideoMode == "360") {
+                // 左摇杆上下 (特殊模式)：调节伽马
+                m_gamma = std::max(0.4f, std::min(2.2f, m_gamma + sy * -0.004f));
+            } else {
+                // 左摇杆上下 (普通模式)：调节距离
+                m_disdance += sy * (-0.01f);
+                if (m_disdance > -0.1f) {
+                    m_disdance = -0.1f;
+                }
+            }
         }
     };
 
@@ -1098,15 +1312,33 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
     bool m_triggerPressedPending{false};
     bool m_triggerHeld{false};
     bool m_triggerHeldThisFrame{false};
-    bool m_stickSeekArmed[2]{true, true};
     bool m_hudHoverProgress{false};
+    bool m_hudHoverPlayPause{false};
     bool m_hudHoverVolume{false};
     float m_hudHoverT{0.f};
     std::chrono::steady_clock::time_point m_hudVisibleUntil{};
     controllerInputAction m_lastInput[2];
 
+    int64_t m_pendingSeekTargetUs{-1};
+    std::chrono::steady_clock::time_point m_lastSeekTickTime{};
+    int m_seekingHand{-1};
+
     GLuint m_swapchainFramebuffer{0};
     GLuint m_program{0};
+    GLuint m_uiProgram{0};
+    GLint m_uiColorLoc{-1};
+    GLint m_uiRectLoc{-1};
+    GLint m_uiRadiusLoc{-1};
+    GLint m_uiAspectLoc{-1};
+    GLint m_uiModeLoc{-1};
+    GLint m_uiTimeSecLoc{-1};
+    GLint m_uiTimeFmtLoc{-1};
+    GLint m_uiMVPLoc{-1};
+
+    XrMatrix4x4f m_hudModelMatrix;
+    bool m_hudMatrixValid{false};
+    XrPosef m_lastViewPose{};
+    XrPosef m_hudPose{};
     GLint m_modelViewProjectionUniformLocation{0};
     GLint m_videoTexLocation{0};
     GLint m_texMatrixLocation{0};

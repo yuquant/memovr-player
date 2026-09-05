@@ -26,6 +26,7 @@ CPlayer::CPlayer()
       mDurationUs(0),
       mPositionUs(0),
       mSeekTargetUs(-1),
+      mPaused(false),
       mVolume(1.0f),
       mSync(nullptr),
       mAudioTrack(-1),
@@ -126,6 +127,15 @@ void CPlayer::seekToUs(int64_t us) {
 
 void CPlayer::seekRelativeUs(int64_t deltaUs) {
     seekToUs(mPositionUs.load() + deltaUs);
+}
+
+void CPlayer::togglePause() {
+    mPaused.store(!mPaused.load());
+    if (!mPaused.load()) {
+        if (mClockOn.load()) {
+            mClockT0Us.store(NowUs() - mPositionUs.load());
+        }
+    }
 }
 
 bool CPlayer::start(ANativeWindow* leftWin, ANativeWindow* rightWin, VideoSurfaceSync* sync) {
@@ -391,6 +401,14 @@ void CPlayer::runStereo(ANativeWindow* leftWin, ANativeWindow* rightWin) {
         const int64_t seekTarget = mSeekTargetUs.exchange(-1);
         if (seekTarget >= 0) {
             applySeek(seekTarget);
+            continue;
+        }
+
+        if (mPaused.load()) {
+            if (mClockOn.load()) {
+                mClockT0Us.store(NowUs() - mPositionUs.load()); // keep clock ticking at current pos
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
             continue;
         }
 

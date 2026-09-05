@@ -41,6 +41,9 @@ public:
     int64_t getDurationUs() const { return mDurationUs.load(); }
     int64_t getPositionUs() const { return mPositionUs.load(); }
     float getVolume() const { return mVolume.load(); }
+    bool isPaused() const { return mPaused.load(); }
+    void togglePause();
+
     void setVolume(float v);
     void seekToUs(int64_t us);
     void seekRelativeUs(int64_t deltaUs);
@@ -61,6 +64,7 @@ private:
     std::atomic<int64_t> mDurationUs;
     std::atomic<int64_t> mPositionUs;
     std::atomic<int64_t> mSeekTargetUs;
+    std::atomic<bool> mPaused;
     std::atomic<float> mVolume;
     VideoSurfaceSync* mSync;
     int32_t mHevcTrack[2];
