@@ -9,6 +9,7 @@
 #include "platformplugin.h"
 #include "graphicsplugin.h"
 #include "openxr_program.h"
+#include <chrono>
 
 void ShowHelp() {
     Log::Write(Log::Level::Info, "adb shell setprop debug.xr.graphicsPlugin OpenGLES|Vulkan");
@@ -34,6 +35,35 @@ struct AndroidAppState {
     ANativeWindow* NativeWindow = nullptr;
     bool Resumed = false;
 };
+
+static void CallExitToLauncher(ANativeActivity* activity) {
+    if (!activity || !activity->vm || !activity->clazz) return;
+    JNIEnv* env = nullptr;
+    bool attached = false;
+    if (activity->vm->GetEnv(reinterpret_cast<void**>(&env), JNI_VERSION_1_6) != JNI_OK) {
+        if (activity->vm->AttachCurrentThread(&env, nullptr) != JNI_OK || !env) return;
+        attached = true;
+    }
+    jclass cls = env->GetObjectClass(activity->clazz);
+    if (cls) {
+        jmethodID mid = env->GetMethodID(cls, "exitToLauncher", "()V");
+        if (mid) {
+            env->CallVoidMethod(activity->clazz, mid);
+            if (env->ExceptionCheck()) {
+                env->ExceptionClear();
+            }
+            Log::Write(Log::Level::Info, "exitToLauncher invoked");
+        } else {
+            Log::Write(Log::Level::Error, "exitToLauncher method not found");
+            env->ExceptionClear();
+            ANativeActivity_finish(activity);
+        }
+        env->DeleteLocalRef(cls);
+    }
+    if (attached) {
+        activity->vm->DetachCurrentThread();
+    }
+}
 
 /**
  * Process the next main command.
@@ -159,6 +189,8 @@ void android_main(struct android_app* app) {
         program->CreateSwapchains();
         program->StartPlayer();
         
+        bool activityFinishRequested = false;
+        auto exitSince = std::chrono::steady_clock::time_point{};
         while (app->destroyRequested == 0) {
             // Read all pending events.
             for (;;) {
@@ -179,8 +211,23 @@ void android_main(struct android_app* app) {
 
             program->PollEvents(&exitRenderLoop, &requestRestart);
 
-            if (exitRenderLoop && !requestRestart) {
-                ANativeActivity_finish(app->activity);
+            if (exitRenderLoop && !requestRestart && !activityFinishRequested) {
+                program->RequestExitPlayback();
+                CallExitToLauncher(app->activity);
+                activityFinishRequested = true;
+                exitSince = std::chrono::steady_clock::now();
+            }
+
+            if (activityFinishRequested) {
+                const auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::steady_clock::now() - exitSince).count();
+                if (elapsedMs > 2000 && app->destroyRequested == 0) {
+                    // Last resort if Activity did not destroy itself.
+                    Log::Write(Log::Level::Error, "force finish after exit timeout");
+                    ANativeActivity_finish(app->activity);
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(50));
+                continue;
             }
 
             if (!program->IsSessionRunning()) {

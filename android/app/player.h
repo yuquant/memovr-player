@@ -66,6 +66,7 @@ private:
     std::atomic<int64_t> mSeekTargetUs;
     std::atomic<bool> mPaused;
     std::atomic<float> mVolume;
+    std::atomic<oboe::AudioStream*> mActiveAudioStream{nullptr};
     VideoSurfaceSync* mSync;
     int32_t mHevcTrack[2];
     int32_t mAudioTrack;

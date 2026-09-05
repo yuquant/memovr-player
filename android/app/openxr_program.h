@@ -37,6 +37,9 @@ struct IOpenXrProgram {
     virtual void RenderFrame() = 0;
 
     virtual bool StartPlayer() = 0;
+
+    // Stop playback and request leaving VR (B button / back).
+    virtual void RequestExitPlayback() = 0;
 };
 
 struct Swapchain {

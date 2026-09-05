@@ -95,6 +95,12 @@ struct OpenXrProgram : IOpenXrProgram {
         : m_options(*options), m_platformPlugin(platformPlugin), m_graphicsPlugin(graphicsPlugin) {}
 
     ~OpenXrProgram() override {
+        if (m_player) {
+            m_player->stop();
+            delete m_player;
+            m_player = nullptr;
+        }
+
         if (m_input.actionSet != XR_NULL_HANDLE) {
             for (auto hand : {Side::LEFT, Side::RIGHT}) {
                 xrDestroySpace(m_input.handSpace[hand]);
@@ -771,6 +777,11 @@ struct OpenXrProgram : IOpenXrProgram {
                 }
             }
         }
+
+        if (m_requestExit) {
+            *exitRenderLoop = true;
+            *requestRestart = false;
+        }
     }
 
     void HandleSessionStateChangedEvent(const XrEventDataSessionStateChanged& stateChangedEvent, bool* exitRenderLoop,
@@ -974,6 +985,9 @@ struct OpenXrProgram : IOpenXrProgram {
             if ((BValue.isActive == XR_TRUE) && (BValue.changedSinceLastSync == XR_TRUE)) {
                 if(BValue.currentState == XR_TRUE) {
                     Log::Write(Log::Level::Error, Fmt("pico keyevent B button pressed %d", hand));
+                    if (hand == Side::RIGHT) {
+                        RequestExitPlayback();
+                    }
                     input.bPressed = true;
                 }
             }
@@ -1174,6 +1188,17 @@ struct OpenXrProgram : IOpenXrProgram {
         return true;
     }
 
+    void RequestExitPlayback() override {
+        if (m_player) {
+            m_player->stop();
+        }
+        m_requestExit = true;
+        if (m_session != XR_NULL_HANDLE && m_sessionRunning) {
+            xrRequestExitSession(m_session);
+        }
+        m_sessionRunning = false;
+    }
+
    private:
     Options m_options;
     std::shared_ptr<IPlatformPlugin> m_platformPlugin;
@@ -1192,6 +1217,7 @@ struct OpenXrProgram : IOpenXrProgram {
     // Application's current lifecycle state according to the runtime
     XrSessionState m_sessionState{XR_SESSION_STATE_UNKNOWN};
     bool m_sessionRunning{false};
+    bool m_requestExit{false};
 
     XrEventDataBuffer m_eventDataBuffer;
     InputState m_input;

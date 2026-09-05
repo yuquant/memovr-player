@@ -25,6 +25,21 @@ public class VrActivity extends NativeActivity {
         super.onCreate(savedInstanceState);
     }
 
+    @Override
+    public void onBackPressed() {
+        exitToLauncher();
+    }
+
+    /** Called from native / B button: leave VR and return to file list. */
+    public void exitToLauncher() {
+        runOnUiThread(() -> {
+            Intent intent = new Intent(this, LauncherActivity.class);
+            intent.addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+            startActivity(intent);
+            finish();
+        });
+    }
+
     public String getVideoPath() {
         return videoPath != null ? videoPath : "";
     }
@@ -33,4 +48,3 @@ public class VrActivity extends NativeActivity {
         return videoFd;
     }
 }
-

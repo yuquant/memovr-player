@@ -154,6 +154,12 @@ bool CPlayer::start(ANativeWindow* leftWin, ANativeWindow* rightWin, VideoSurfac
 
 bool CPlayer::stop() {
     mStop = true;
+    oboe::AudioStream* audio = mActiveAudioStream.exchange(nullptr);
+    if (audio) {
+        audio->pause();
+        audio->flush();
+        audio->stop();
+    }
     return true;
 }
 
@@ -199,6 +205,7 @@ void CPlayer::runStereo(ANativeWindow* leftWin, ANativeWindow* rightWin) {
         b.setChannelCount(oboe::ChannelCount(audioCh));
         b.setSampleRate(audioRate);
         if (b.openStream(audioStream) == oboe::Result::OK) {
+            mActiveAudioStream.store(audioStream.get());
             audioStream->start();
         }
     }
@@ -514,6 +521,7 @@ void CPlayer::runStereo(ANativeWindow* leftWin, ANativeWindow* rightWin) {
         AMediaCodec_delete(audioCodec);
     }
     if (audioStream) {
+        mActiveAudioStream.store(nullptr);
         audioStream->stop();
         audioStream->close();
     }

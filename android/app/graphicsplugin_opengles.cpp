@@ -1288,7 +1288,7 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
             m_colorMode = (m_colorMode + 1) % 6;
             LogColorState();
         }
-        if (input.bPressed) {
+        if (input.bPressed && hand == 0) { // 左手柄 B 键 (实际上左手柄是 Y 键位置，通常没有 B 键，但保留重置逻辑以防万一)
             m_exposure = 1.0f;
             m_contrast = 1.15f;
             m_gamma = 1.0f;

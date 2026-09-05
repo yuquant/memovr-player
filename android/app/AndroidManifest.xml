@@ -72,8 +72,7 @@
             android:configChanges="screenSize|screenLayout|orientation|keyboardHidden|keyboard|navigation|uiMode|density"
             android:resizeableActivity="false">
             <meta-data android:name="android.app.lib_name" android:value="player" />
+            <meta-data android:name="pvr.app.type" android:value="vr" />
         </activity>
-
-        <meta-data android:name="pvr.app.type" android:value="vr" />
     </application>
 </manifest>
