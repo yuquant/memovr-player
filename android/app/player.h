@@ -1,6 +1,7 @@
 #pragma once
 #include <stdio.h>
 #include <stdlib.h>
+#include <string>
 #include <thread>
 #include <memory>
 #include <atomic>
@@ -50,9 +51,12 @@ public:
 
 private:
     bool openExtractor(int fd, int64_t offset, int64_t length, int32_t& videoWidth, int32_t& videoHeight);
+    bool openExtractorUrl(const char* url, int32_t& videoWidth, int32_t& videoHeight);
+    bool scanTracks(int32_t& videoWidth, int32_t& videoHeight);
     void runStereo(ANativeWindow* leftWin, ANativeWindow* rightWin);
 
     AMediaExtractor* mProbeExtractor;
+    std::string mUrl;
     int32_t mFd;
     int64_t mOffset;
     int64_t mLength;

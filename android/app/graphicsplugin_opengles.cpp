@@ -70,9 +70,9 @@ static const char* s_uiFragmentShader = R"_(
     uniform vec4 uRect; // L, R, B, T
     uniform float uRadius; // radius
     uniform float uAspect; // screen aspect
-    uniform int uMode; // 0=Rect, 1=Play, 2=Pause, 3=Time
+    uniform int uMode; // 0=Rect, 1=Play, 2=Pause, 3=Time, 4=Speed MB/s
     uniform int uTimeSec; 
-    uniform int uTimeFmt; // 0=MM:SS, 1=HH:MM:SS
+    uniform int uTimeFmt; // 0=MM:SS, 1=HH:MM:SS, 2=speed (uTimeSec = MB/s * 10)
     layout(location = 0) out vec4 outColor;
     
     // 3x5 font for 0-9 and colon
@@ -168,6 +168,91 @@ static const char* s_uiFragmentShader = R"_(
                 if ((mask & 64) != 0) d = min(d, dSeg(cp, vec2(0.5, 2.5), vec2(2.5, 2.5))); // G (Mid)
             }
             
+            float thickness = 0.22;
+            float alpha = smoothstep(thickness, thickness - 0.12, d);
+            if (alpha < 0.01) discard;
+            outColor = vec4(uColor.rgb, uColor.a * alpha);
+        } else if (uMode == 4) {
+            // Buffer speed: "12.3 MB/s"  (uTimeSec = MB/s * 10)
+            vec2 uv = (vPos - vec2(uRect.x, uRect.z)) / vec2(uRect.y - uRect.x, uRect.w - uRect.z);
+            int v = clamp(uTimeSec, 0, 9999);
+            // Layout: [d][d][.][d][ ][M][B][/][s]  or [d][.][d][ ][M][B][/][s]
+            bool twoInt = v >= 100;
+            int chars = twoInt ? 9 : 8;
+            float totalW = float(chars * 3 + (chars - 1));
+            vec2 px = uv * vec2(totalW, 5.0);
+            int charIdx = int(px.x / 4.0);
+            float localX = px.x - float(charIdx * 4);
+            if (localX > 3.0) discard;
+            if (charIdx >= chars) discard;
+
+            int c = 0; // 0-9 digit, 10=dot, 11=M, 12=B, 13=/, 14=s, 15=space(skip)
+            if (twoInt) {
+                if (charIdx == 0) c = (v / 100) % 10;
+                else if (charIdx == 1) c = (v / 10) % 10;
+                else if (charIdx == 2) c = 10;
+                else if (charIdx == 3) c = v % 10;
+                else if (charIdx == 4) c = 15;
+                else if (charIdx == 5) c = 11;
+                else if (charIdx == 6) c = 12;
+                else if (charIdx == 7) c = 13;
+                else c = 14;
+            } else {
+                if (charIdx == 0) c = (v / 10) % 10;
+                else if (charIdx == 1) c = 10;
+                else if (charIdx == 2) c = v % 10;
+                else if (charIdx == 3) c = 15;
+                else if (charIdx == 4) c = 11;
+                else if (charIdx == 5) c = 12;
+                else if (charIdx == 6) c = 13;
+                else c = 14;
+            }
+            if (c == 15) discard;
+
+            float d = 100.0;
+            vec2 cp = vec2(localX, px.y);
+            if (c == 10) {
+                d = length(cp - vec2(1.5, 0.6));
+            } else if (c <= 9) {
+                int[] segs = int[](0x3F, 0x06, 0x5B, 0x4F, 0x66, 0x6D, 0x7D, 0x07, 0x7F, 0x6F);
+                int mask = segs[c];
+                if ((mask & 1) != 0) d = min(d, dSeg(cp, vec2(0.5, 4.5), vec2(2.5, 4.5)));
+                if ((mask & 2) != 0) d = min(d, dSeg(cp, vec2(2.5, 2.75), vec2(2.5, 4.25)));
+                if ((mask & 4) != 0) d = min(d, dSeg(cp, vec2(2.5, 0.75), vec2(2.5, 2.25)));
+                if ((mask & 8) != 0) d = min(d, dSeg(cp, vec2(0.5, 0.5), vec2(2.5, 0.5)));
+                if ((mask & 16) != 0) d = min(d, dSeg(cp, vec2(0.5, 0.75), vec2(0.5, 2.25)));
+                if ((mask & 32) != 0) d = min(d, dSeg(cp, vec2(0.5, 2.75), vec2(0.5, 4.25)));
+                if ((mask & 64) != 0) d = min(d, dSeg(cp, vec2(0.5, 2.5), vec2(2.5, 2.5)));
+            } else if (c == 11) {
+                // M
+                d = min(d, dSeg(cp, vec2(0.4, 0.5), vec2(0.4, 4.5)));
+                d = min(d, dSeg(cp, vec2(2.6, 0.5), vec2(2.6, 4.5)));
+                d = min(d, dSeg(cp, vec2(0.4, 4.5), vec2(1.5, 2.4)));
+                d = min(d, dSeg(cp, vec2(2.6, 4.5), vec2(1.5, 2.4)));
+            } else if (c == 12) {
+                // B (approx 8)
+                int mask = 0x7F;
+                if ((mask & 1) != 0) d = min(d, dSeg(cp, vec2(0.5, 4.5), vec2(2.5, 4.5)));
+                if ((mask & 2) != 0) d = min(d, dSeg(cp, vec2(2.5, 2.75), vec2(2.5, 4.25)));
+                if ((mask & 4) != 0) d = min(d, dSeg(cp, vec2(2.5, 0.75), vec2(2.5, 2.25)));
+                if ((mask & 8) != 0) d = min(d, dSeg(cp, vec2(0.5, 0.5), vec2(2.5, 0.5)));
+                if ((mask & 16) != 0) d = min(d, dSeg(cp, vec2(0.5, 0.75), vec2(0.5, 2.25)));
+                if ((mask & 32) != 0) d = min(d, dSeg(cp, vec2(0.5, 2.75), vec2(0.5, 4.25)));
+                if ((mask & 64) != 0) d = min(d, dSeg(cp, vec2(0.5, 2.5), vec2(2.5, 2.5)));
+            } else if (c == 13) {
+                // /
+                d = min(d, dSeg(cp, vec2(0.6, 0.5), vec2(2.4, 4.5)));
+            } else if (c == 14) {
+                // s (approx 5)
+                int mask = 0x6D;
+                if ((mask & 1) != 0) d = min(d, dSeg(cp, vec2(0.5, 4.5), vec2(2.5, 4.5)));
+                if ((mask & 8) != 0) d = min(d, dSeg(cp, vec2(0.5, 0.5), vec2(2.5, 0.5)));
+                if ((mask & 16) != 0) d = min(d, dSeg(cp, vec2(0.5, 0.75), vec2(0.5, 2.25)));
+                if ((mask & 32) != 0) d = min(d, dSeg(cp, vec2(0.5, 2.75), vec2(0.5, 4.25)));
+                if ((mask & 64) != 0) d = min(d, dSeg(cp, vec2(0.5, 2.5), vec2(2.5, 2.5)));
+                if ((mask & 2) != 0) d = min(d, dSeg(cp, vec2(2.5, 2.75), vec2(2.5, 4.25)));
+                if ((mask & 4) != 0) d = min(d, dSeg(cp, vec2(2.5, 0.75), vec2(2.5, 2.25)));
+            }
             float thickness = 0.22;
             float alpha = smoothstep(thickness, thickness - 0.12, d);
             if (alpha < 0.01) discard;
@@ -892,6 +977,7 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
         }
 
         DrawPlaybackHud(layerView, vp);
+        DrawBufferSpeedOverlay(layerView, vp);
         DrawRays(layerView, vp);
 
         glBindVertexArray(0);
@@ -1062,6 +1148,58 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
             // Hover highlight for button
             DrawUIElement(layerView, hudMvp, -0.04f, 0.04f, -0.44f, -0.37f, 1.0f, 1.0f, 1.0f, 0.2f, 0);
         }
+    }
+
+    bool QueryBuffering(float& outMBps) {
+        outMBps = 0.f;
+        if (!m_options || !m_options->Activity) return false;
+        JNIEnv* env = GetJniEnv();
+        if (!env) return false;
+        if (!m_bufIsBufferingMid || !m_bufSpeedMid) {
+            jclass cls = env->GetObjectClass(m_options->Activity);
+            if (!cls) return false;
+            m_bufIsBufferingMid = env->GetMethodID(cls, "isBuffering", "()Z");
+            m_bufSpeedMid = env->GetMethodID(cls, "getBufferSpeedMBps", "()F");
+            env->DeleteLocalRef(cls);
+            if (!m_bufIsBufferingMid || !m_bufSpeedMid) return false;
+        }
+        jboolean buffering = env->CallBooleanMethod(m_options->Activity, m_bufIsBufferingMid);
+        if (env->ExceptionCheck()) {
+            env->ExceptionClear();
+            return false;
+        }
+        if (!buffering) return false;
+        outMBps = env->CallFloatMethod(m_options->Activity, m_bufSpeedMid);
+        if (env->ExceptionCheck()) {
+            env->ExceptionClear();
+            return false;
+        }
+        return true;
+    }
+
+    void DrawBufferSpeedOverlay(const XrCompositionLayerProjectionView& layerView, const XrMatrix4x4f& vp) {
+        float mbps = 0.f;
+        if (!QueryBuffering(mbps)) return;
+
+        // Head-locked panel slightly below view center
+        XrVector3f fwd = QuatRotate(m_lastViewPose.orientation, XrVector3f{0.f, 0.f, -1.f});
+        XrVector3f down = QuatRotate(m_lastViewPose.orientation, XrVector3f{0.f, -1.f, 0.f});
+        XrVector3f pos = m_lastViewPose.position;
+        XrVector3f hudPos = {
+            pos.x + fwd.x * 1.6f + down.x * 0.22f,
+            pos.y + fwd.y * 1.6f + down.y * 0.22f,
+            pos.z + fwd.z * 1.6f + down.z * 0.22f};
+        XrVector3f scale = {0.3f, 0.3f, 1.0f};
+        XrMatrix4x4f model;
+        XrMatrix4x4f_CreateTranslationRotationScale(&model, &hudPos, &m_lastViewPose.orientation, &scale);
+        XrMatrix4x4f mvp;
+        XrMatrix4x4f_Multiply(&mvp, &vp, &model);
+
+        int speedX10 = (int)std::lround(std::max(0.f, mbps) * 10.f);
+        if (speedX10 > 9999) speedX10 = 9999;
+
+        // No backdrop — text only, ~1/4 previous visual size (scale 1.2→0.3)
+        DrawUIElement(layerView, mvp, -0.26f, 0.26f, -0.045f, 0.045f, 1.0f, 0.85f, 0.25f, 0.95f, 4, speedX10, 2);
     }
 
     //------------------------------------------------------------------
@@ -1405,6 +1543,8 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
     GLint m_uiTimeSecLoc{-1};
     GLint m_uiTimeFmtLoc{-1};
     GLint m_uiMVPLoc{-1};
+    jmethodID m_bufIsBufferingMid{nullptr};
+    jmethodID m_bufSpeedMid{nullptr};
 
     XrMatrix4x4f m_hudModelMatrix;
     bool m_hudMatrixValid{false};

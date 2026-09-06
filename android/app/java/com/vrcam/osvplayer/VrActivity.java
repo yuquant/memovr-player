@@ -33,6 +33,8 @@ public class VrActivity extends NativeActivity {
     /** Called from native / B button: leave VR and return to file list. */
     public void exitToLauncher() {
         runOnUiThread(() -> {
+            SmbStreamingSession.releaseCurrent();
+            videoFd = -1;
             Intent intent = new Intent(this, LauncherActivity.class);
             intent.addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_SINGLE_TOP);
             startActivity(intent);
@@ -46,5 +48,15 @@ public class VrActivity extends NativeActivity {
 
     public int getVideoFd() {
         return videoFd;
+    }
+
+    /** Native HUD: SMB stream buffering. */
+    public boolean isBuffering() {
+        return SmbStreamingSession.isBuffering();
+    }
+
+    /** Native HUD: current SMB fetch speed in MB/s. */
+    public float getBufferSpeedMBps() {
+        return SmbStreamingSession.getSpeedMBps();
     }
 }

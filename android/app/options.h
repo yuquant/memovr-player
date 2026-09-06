@@ -20,6 +20,7 @@ struct Options {
     std::string VideoFileName;
     int VideoFd{-1};
     JavaVM* Vm{nullptr};
+    jobject Activity{nullptr};
 
     struct {
         XrFormFactor FormFactor{XR_FORM_FACTOR_HEAD_MOUNTED_DISPLAY};

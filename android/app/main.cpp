@@ -154,6 +154,7 @@ void android_main(struct android_app* app) {
             options->VideoFd = Env->CallIntMethod(app->activity->clazz, getFd);
         }
         options->Vm = app->activity->vm;
+        options->Activity = Env->NewGlobalRef(app->activity->clazz);
         Log::Write(Log::Level::Info, Fmt("video path=%s fd=%d", options->VideoFileName.c_str(), options->VideoFd));
 
         std::shared_ptr<PlatformData> data = std::make_shared<PlatformData>();

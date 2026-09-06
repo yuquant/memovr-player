@@ -6,6 +6,7 @@
 #include <fcntl.h>
 #include <chrono>
 #include <cstring>
+#include <string>
 
 static int64_t NowUs() {
     return std::chrono::duration_cast<std::chrono::microseconds>(
@@ -35,6 +36,10 @@ CPlayer::CPlayer()
     mHevcTrack[1] = -1;
 }
 
+static bool IsHttpUrl(const char* source) {
+    return source && (strncmp(source, "http://", 7) == 0 || strncmp(source, "https://", 8) == 0);
+}
+
 CPlayer::~CPlayer() {
     stop();
     std::this_thread::sleep_for(std::chrono::milliseconds(50));
@@ -46,8 +51,13 @@ CPlayer::~CPlayer() {
 }
 
 bool CPlayer::setDataSource(const char* source, int32_t& videoWidth, int32_t& videoHeight) {
+    if (!source || !source[0]) return false;
+    if (IsHttpUrl(source)) {
+        return openExtractorUrl(source, videoWidth, videoHeight);
+    }
     struct stat st {};
-    if (!source || stat(source, &st) < 0) return false;
+    if (stat(source, &st) < 0) return false;
+    mUrl.clear();
     if (mFd >= 0 && mOwnFd) close(mFd);
     mFd = open(source, O_RDONLY);
     mOwnFd = true;
@@ -56,6 +66,7 @@ bool CPlayer::setDataSource(const char* source, int32_t& videoWidth, int32_t& vi
 }
 
 bool CPlayer::setDataSourceFd(int fd, int64_t offset, int64_t length, int32_t& videoWidth, int32_t& videoHeight) {
+    mUrl.clear();
     mFd = dup(fd);
     mOwnFd = true;
     if (mFd < 0) {
@@ -69,12 +80,33 @@ bool CPlayer::setDataSourceFd(int fd, int64_t offset, int64_t length, int32_t& v
     return openExtractor(mFd, offset, length, videoWidth, videoHeight);
 }
 
+bool CPlayer::openExtractorUrl(const char* url, int32_t& videoWidth, int32_t& videoHeight) {
+    mUrl = url ? url : "";
+    if (mFd >= 0 && mOwnFd) {
+        close(mFd);
+        mFd = -1;
+    }
+    mOwnFd = false;
+    mOffset = 0;
+    mLength = -1;
+    if (!mProbeExtractor) mProbeExtractor = AMediaExtractor_new();
+    Log::Write(Log::Level::Info, Fmt("open osv from url=%s", mUrl.c_str()));
+    if (AMediaExtractor_setDataSource(mProbeExtractor, mUrl.c_str()) != AMEDIA_OK) {
+        Log::Write(Log::Level::Error, "AMediaExtractor_setDataSource(url) failed");
+        return false;
+    }
+    return scanTracks(videoWidth, videoHeight);
+}
+
 bool CPlayer::openExtractor(int fd, int64_t offset, int64_t length, int32_t& videoWidth, int32_t& videoHeight) {
     mOffset = offset;
     mLength = length;
     if (!mProbeExtractor) mProbeExtractor = AMediaExtractor_new();
     if (AMediaExtractor_setDataSourceFd(mProbeExtractor, fd, offset, length) != AMEDIA_OK) return false;
+    return scanTracks(videoWidth, videoHeight);
+}
 
+bool CPlayer::scanTracks(int32_t& videoWidth, int32_t& videoHeight) {
     mHevcCount = 0;
     mAudioTrack = -1;
     mDurationUs = 0;
@@ -173,8 +205,14 @@ void CPlayer::runStereo(ANativeWindow* leftWin, ANativeWindow* rightWin) {
     if (mHevcCount == 1) hevcToEye[0] = 0;
 
     AMediaExtractor* ex = AMediaExtractor_new();
-    if (AMediaExtractor_setDataSourceFd(ex, mFd, mOffset, mLength) != AMEDIA_OK) {
-        Log::Write(Log::Level::Error, "stereo extractor failed");
+    media_status_t openSt = AMEDIA_ERROR_UNKNOWN;
+    if (!mUrl.empty()) {
+        openSt = AMediaExtractor_setDataSource(ex, mUrl.c_str());
+    } else {
+        openSt = AMediaExtractor_setDataSourceFd(ex, mFd, mOffset, mLength);
+    }
+    if (openSt != AMEDIA_OK) {
+        Log::Write(Log::Level::Error, Fmt("stereo extractor failed status=%d url=%s", openSt, mUrl.c_str()));
         if (leftWin) ANativeWindow_release(leftWin);
         if (rightWin) ANativeWindow_release(rightWin);
         return;
