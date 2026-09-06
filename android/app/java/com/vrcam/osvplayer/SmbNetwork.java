@@ -212,6 +212,7 @@ public final class SmbNetwork {
             @Override
             public Socket createSocket() throws IOException {
                 Socket s = new Socket();
+                tuneSocket(s);
                 prepareLanSocket(s);
                 return s;
             }
@@ -234,6 +235,7 @@ public final class SmbNetwork {
             public Socket createSocket(String host, int port, InetAddress localAddr, int localPort)
                     throws IOException {
                 Socket s = new Socket();
+                tuneSocket(s);
                 Network wifi = WIFI.get();
                 if (wifi != null) {
                     try {
@@ -253,6 +255,17 @@ public final class SmbNetwork {
             public Socket createSocket(InetAddress host, int port, InetAddress localAddr, int localPort)
                     throws IOException {
                 return createSocket(host.getHostAddress(), port, localAddr, localPort);
+            }
+
+            private void tuneSocket(Socket s) {
+                try {
+                    s.setTcpNoDelay(true);
+                    s.setReceiveBufferSize(2 * 1024 * 1024);
+                    s.setSendBufferSize(512 * 1024);
+                    s.setKeepAlive(true);
+                } catch (Exception e) {
+                    Log.w(TAG, "tuneSocket: " + e.getMessage());
+                }
             }
         };
     }

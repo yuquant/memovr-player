@@ -16,20 +16,20 @@ import java.io.RandomAccessFile;
 import java.util.BitSet;
 
 /**
- * Instant SMB play: seekable fd via {@link StorageManager#openProxyFileDescriptor}.
- * Missing ranges are fetched from SMB (blocks = brief buffer pause when network is slow).
- * Filled blocks stay in a local cache; when complete, next open can use a normal file path.
+ * Instant SMB play via {@link StorageManager#openProxyFileDescriptor}.
+ * Cache blocks follow negotiated SMB max read (about 1–4MB) for higher LAN throughput.
  */
 public final class SmbStreamingSession {
     private static final String TAG = "OsvSmbStream";
-    private static final int BLOCK = 256 * 1024;
-    private static final int PREFETCH_BLOCKS = 48; // ~12MB
+    /** Prefetch blocks ahead (~24–96MB depending on block size). */
+    private static final int PREFETCH_BLOCKS = 24;
 
     private static SmbStreamingSession sCurrent;
 
     private final LocalRangeProxy.ContentSource source;
     private final RandomAccessFile cache;
     private final BitSet filled;
+    private final int blockSize;
     private final int blockCount;
     private final long size;
     private final Object lock = new Object();
@@ -43,14 +43,14 @@ public final class SmbStreamingSession {
     private volatile long lastReadOffset;
 
     private SmbStreamingSession(LocalRangeProxy.ContentSource source, File cacheFile,
-                                long size, SmbPlayCache playCache) throws IOException {
+                                long size, SmbPlayCache playCache, int blockSize) throws IOException {
         this.source = source;
         this.cacheFile = cacheFile;
         this.size = size;
         this.playCache = playCache;
+        this.blockSize = blockSize;
         File parent = cacheFile.getParentFile();
         if (parent != null && !parent.exists()) parent.mkdirs();
-        // Drop .ok if we are rebuilding a sparse stream cache
         File ok = playCache.okMarker(cacheFile);
         if (ok.exists() && (!cacheFile.exists() || cacheFile.length() != size)) {
             //noinspection ResultOfMethodCallIgnored
@@ -60,7 +60,7 @@ public final class SmbStreamingSession {
         if (this.cache.length() != size) {
             this.cache.setLength(size);
         }
-        this.blockCount = (int) ((size + BLOCK - 1) / BLOCK);
+        this.blockCount = (int) ((size + blockSize - 1L) / blockSize);
         this.filled = new BitSet(blockCount);
         if (playCache.okMarker(cacheFile).exists() && cacheFile.length() == size) {
             filled.set(0, blockCount);
@@ -75,7 +75,7 @@ public final class SmbStreamingSession {
     private static final java.util.concurrent.atomic.AtomicBoolean sBuffering =
             new java.util.concurrent.atomic.AtomicBoolean(false);
     private static final java.util.concurrent.atomic.AtomicInteger sSpeedX100 =
-            new java.util.concurrent.atomic.AtomicInteger(0); // MB/s * 100
+            new java.util.concurrent.atomic.AtomicInteger(0);
     private static volatile long sWindowStartNs;
     private static volatile long sWindowBytes;
     private static volatile long sLastFetchNs;
@@ -83,7 +83,6 @@ public final class SmbStreamingSession {
     public static boolean isBuffering() {
         if (!sBuffering.get()) return false;
         long age = System.nanoTime() - sLastFetchNs;
-        // Hide quickly once player is no longer blocked on network reads
         if (age < 400_000_000L) return true;
         sBuffering.set(false);
         return false;
@@ -99,7 +98,6 @@ public final class SmbStreamingSession {
         sLastFetchNs = now;
         sBuffering.set(true);
         if (sWindowStartNs == 0 || now - sWindowStartNs > 500_000_000L) {
-            // new 0.5s window
             if (sWindowStartNs > 0 && now > sWindowStartNs) {
                 double sec = (now - sWindowStartNs) / 1e9;
                 if (sec > 0.05) {
@@ -141,8 +139,16 @@ public final class SmbStreamingSession {
             src.close();
             throw new IOException("SMB 文件大小未知");
         }
+        // Local cache block ≈ negotiated max read, clamped to 1–4MB
+        int negotiated = SmbRepository.get().getMaxReadSize();
+        int blockSize = negotiated;
+        if (blockSize < 1024 * 1024) blockSize = 1024 * 1024;
+        if (blockSize > 4 * 1024 * 1024) blockSize = 4 * 1024 * 1024;
+        blockSize = (blockSize / (256 * 1024)) * (256 * 1024);
+        if (blockSize < 1024 * 1024) blockSize = 1024 * 1024;
+
         File cacheFile = playCache.resolve(entry);
-        SmbStreamingSession session = new SmbStreamingSession(src, cacheFile, size, playCache);
+        SmbStreamingSession session = new SmbStreamingSession(src, cacheFile, size, playCache, blockSize);
         try {
             StorageManager sm = context.getSystemService(StorageManager.class);
             if (sm == null) throw new IOException("StorageManager 不可用");
@@ -155,7 +161,8 @@ public final class SmbStreamingSession {
             int fd = dup.detachFd();
             sCurrent = session;
             session.schedulePrefetch(0);
-            Log.i(TAG, "streaming " + entry.path + " size=" + size);
+            Log.i(TAG, "streaming " + entry.path + " size=" + size
+                    + " block=" + blockSize + " prefetchBlocks=" + PREFETCH_BLOCKS);
             return fd;
         } catch (Exception e) {
             session.release();
@@ -176,18 +183,19 @@ public final class SmbStreamingSession {
             long offset = Math.max(0, fromOffset);
             int did = 0;
             while (!closed && did < PREFETCH_BLOCKS && offset < size) {
-                int bi = (int) (offset / BLOCK);
+                int bi = (int) (offset / blockSize);
                 if (bi >= blockCount) break;
                 boolean need;
                 synchronized (lock) {
                     need = !filled.get(bi);
                 }
-                if (need) ensureBlock(bi, false);
-                offset = (long) (bi + 1) * BLOCK;
+                if (need) ensureBlock(bi, true);
+                offset = (long) (bi + 1) * blockSize;
                 did++;
             }
             if (closed) return;
-            long next = Math.max(lastReadOffset, fromOffset) + (long) PREFETCH_BLOCKS * BLOCK / 2;
+            long ahead = lastReadOffset + (long) PREFETCH_BLOCKS * blockSize / 2;
+            long next = Math.max(ahead, fromOffset + (long) PREFETCH_BLOCKS * blockSize / 2);
             if (next < size) {
                 final long cont = next;
                 boolean needMore;
@@ -195,7 +203,8 @@ public final class SmbStreamingSession {
                     needMore = filled.cardinality() < blockCount;
                 }
                 if (needMore) {
-                    prefetchHandler.postDelayed(() -> prefetchFrom(cont), 20);
+                    // Continue immediately — no artificial delay between batches
+                    prefetchHandler.post(() -> prefetchFrom(cont));
                 }
             } else {
                 maybeMarkComplete();
@@ -205,13 +214,13 @@ public final class SmbStreamingSession {
         }
     }
 
-    private void ensureBlock(int blockIndex, boolean playerWait) throws IOException {
+    private void ensureBlock(int blockIndex, boolean countSpeed) throws IOException {
         synchronized (lock) {
             if (closed) throw new IOException("closed");
             if (filled.get(blockIndex)) return;
         }
-        long offset = (long) blockIndex * BLOCK;
-        int len = (int) Math.min(BLOCK, size - offset);
+        long offset = (long) blockIndex * blockSize;
+        int len = (int) Math.min(blockSize, size - offset);
         byte[] buf = new byte[len];
         int got = 0;
         while (got < len) {
@@ -219,13 +228,13 @@ public final class SmbStreamingSession {
             if (n <= 0) throw new IOException("SMB EOF at " + (offset + got));
             got += n;
         }
+        if (countSpeed) noteNetworkFetch(len);
         synchronized (lock) {
             if (closed) return;
             cache.seek(offset);
             cache.write(buf, 0, len);
             filled.set(blockIndex);
         }
-        if (playerWait) noteNetworkFetch(len);
         maybeMarkComplete();
     }
 
@@ -241,8 +250,8 @@ public final class SmbStreamingSession {
     private void ensureRange(long offset, int length) throws IOException {
         if (length <= 0 || offset >= size) return;
         long end = Math.min(size, offset + length);
-        int first = (int) (offset / BLOCK);
-        int last = (int) ((end - 1) / BLOCK);
+        int first = (int) (offset / blockSize);
+        int last = (int) ((end - 1) / blockSize);
         for (int i = first; i <= last; i++) {
             ensureBlock(i, true);
         }
@@ -310,6 +319,7 @@ public final class SmbStreamingSession {
             prefetchThread.quitSafely();
         } catch (Exception ignored) {
         }
-        Log.i(TAG, "session released filled=" + filled.cardinality() + "/" + blockCount);
+        Log.i(TAG, "session released filled=" + filled.cardinality() + "/" + blockCount
+                + " block=" + blockSize);
     }
 }
