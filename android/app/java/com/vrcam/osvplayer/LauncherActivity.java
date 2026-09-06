@@ -210,6 +210,7 @@ public class LauncherActivity extends Activity {
         } else {
             SmbNetwork.clearProcessBind(this);
         }
+        saveBrowseState();
         reload();
     }
 
@@ -226,6 +227,54 @@ public class LauncherActivity extends Activity {
 
     private SharedPreferences getPrefs() {
         return getSharedPreferences("osv_launcher", MODE_PRIVATE);
+    }
+
+    /** Persist current browse location for next launch. */
+    private void saveBrowseState() {
+        getPrefs().edit()
+                .putInt("browse_mode", mMode)
+                .putString("browse_local_dir",
+                        mLocalDir != null ? mLocalDir.getAbsolutePath() : "")
+                .putString("browse_smb_host", mSmbHost != null ? mSmbHost : "")
+                .putString("browse_smb_path", mSmbPath != null ? mSmbPath : "")
+                .apply();
+    }
+
+    /**
+     * Restore last browse location. Invalid local path → storage root;
+     * SMB host/path kept for reload to validate (falls back on list failure).
+     */
+    private void restoreBrowseState() {
+        SharedPreferences sp = getPrefs();
+        int mode = sp.getInt("browse_mode", MODE_LOCAL);
+        String local = sp.getString("browse_local_dir", "");
+        String host = sp.getString("browse_smb_host", "");
+        String path = sp.getString("browse_smb_path", "");
+
+        File storageRoot = Environment.getExternalStorageDirectory();
+        mLocalDir = storageRoot;
+        if (local != null && !local.isEmpty()) {
+            File f = new File(local);
+            if (f.isDirectory() && f.exists()
+                    && f.getAbsolutePath().startsWith(storageRoot.getAbsolutePath())) {
+                mLocalDir = f;
+            }
+        }
+
+        mSmbHost = null;
+        mSmbPath = "";
+        if (mode == MODE_SMB && host != null && !host.trim().isEmpty()) {
+            mSmbHost = host.trim();
+            mSmbPath = path != null ? path : "";
+        }
+
+        mMode = (mode == MODE_SMB) ? MODE_SMB : MODE_LOCAL;
+        styleTab(mTabLocal, mMode == MODE_LOCAL);
+        styleTab(mTabSmb, mMode == MODE_SMB);
+        mAddHostBtn.setVisibility(mMode == MODE_SMB && mSmbHost == null ? View.VISIBLE : View.GONE);
+        if (mMode == MODE_SMB) {
+            SmbNetwork.bindProcessToWifi(this);
+        }
     }
 
     private boolean needStoragePermission() {
@@ -247,6 +296,7 @@ public class LauncherActivity extends Activity {
             playUri(mPendingUri);
             return;
         }
+        restoreBrowseState();
         reload();
     }
 
@@ -262,6 +312,7 @@ public class LauncherActivity extends Activity {
                 mLocalDir = root;
                 mStatus.setText("已在存储根目录");
             }
+            saveBrowseState();
             reload();
             return;
         }
@@ -275,6 +326,7 @@ public class LauncherActivity extends Activity {
             SmbRepository.get().disconnect();
             mSmbHost = null;
             mAddHostBtn.setVisibility(View.VISIBLE);
+            saveBrowseState();
             reload();
             return;
         }
@@ -282,11 +334,13 @@ public class LauncherActivity extends Activity {
         if (p.relative.isEmpty()) {
             // leave share → share list
             mSmbPath = "";
+            saveBrowseState();
             reload();
             return;
         }
         int idx = p.relative.lastIndexOf('/');
         mSmbPath = idx < 0 ? p.share : (p.share + "/" + p.relative.substring(0, idx));
+        saveBrowseState();
         reload();
     }
 
@@ -325,6 +379,7 @@ public class LauncherActivity extends Activity {
     }
 
     private void exitApp() {
+        saveBrowseState();
         try {
             SmbStreamingSession.releaseCurrent();
         } catch (Exception ignored) {
@@ -357,7 +412,14 @@ public class LauncherActivity extends Activity {
     }
 
     @Override
+    protected void onPause() {
+        saveBrowseState();
+        super.onPause();
+    }
+
+    @Override
     protected void onDestroy() {
+        saveBrowseState();
         if (isFinishing()) {
             try {
                 SmbStreamingSession.releaseCurrent();
@@ -440,6 +502,7 @@ public class LauncherActivity extends Activity {
                 mSmbPath = "";
                 runOnUiThread(() -> {
                     mAddHostBtn.setVisibility(View.GONE);
+                    saveBrowseState();
                     showEntries(shares, String.format(Locale.CHINA,
                             "%s · %d 个共享", host, shares.size()));
                     mPathView.setText("smb://" + host);
@@ -465,11 +528,15 @@ public class LauncherActivity extends Activity {
     }
 
     private void loadLocal() {
-        if (mLocalDir == null || !mLocalDir.exists()) {
+        if (mLocalDir == null || !mLocalDir.exists() || !mLocalDir.isDirectory()) {
             mLocalDir = Environment.getExternalStorageDirectory();
+            saveBrowseState();
+            mStatus.setText("上次目录不可用，已回到存储根目录");
         }
         mPathView.setText(mLocalDir.getAbsolutePath());
-        mStatus.setText("正在列出本地文件夹…");
+        if (mStatus.getText() == null || !mStatus.getText().toString().contains("不可用")) {
+            mStatus.setText("正在列出本地文件夹…");
+        }
         final File dir = mLocalDir;
         mIo.execute(() -> {
             List<BrowserEntry> entries = listLocal(dir);
@@ -521,6 +588,13 @@ public class LauncherActivity extends Activity {
                     runOnUiThread(() -> {
                         mStatus.setText("列出共享失败: " + e.getMessage());
                         mFileList.removeAllViews();
+                        // Host unreachable / gone → SMB root (scan list)
+                        mSmbHost = null;
+                        mSmbPath = "";
+                        mAddHostBtn.setVisibility(View.VISIBLE);
+                        saveBrowseState();
+                        mStatus.setText("上次位置不可用，已回到主机列表");
+                        scanSmbHosts();
                     });
                 }
             });
@@ -543,8 +617,21 @@ public class LauncherActivity extends Activity {
                         "SMB %d 项（仅文件夹与 .osv）", entries.size())));
             } catch (Exception e) {
                 runOnUiThread(() -> {
-                    mStatus.setText("列出失败: " + e.getMessage());
-                    mFileList.removeAllViews();
+                    // Path missing → try host share list; if that also fails, root
+                    android.util.Log.w("OsvSmb", "list failed, fallback: " + e.getMessage());
+                    if (mSmbPath != null && !mSmbPath.isEmpty()) {
+                        mSmbPath = "";
+                        saveBrowseState();
+                        mStatus.setText("上次目录不可用，已回到共享列表");
+                        reload();
+                    } else {
+                        mSmbHost = null;
+                        mSmbPath = "";
+                        mAddHostBtn.setVisibility(View.VISIBLE);
+                        saveBrowseState();
+                        mStatus.setText("上次位置不可用，已回到主机列表");
+                        scanSmbHosts();
+                    }
                 });
             }
         });
@@ -762,6 +849,7 @@ public class LauncherActivity extends Activity {
                 openSmbHost(entry.path);
             } else if (entry.kind == BrowserEntry.Kind.SHARE) {
                 mSmbPath = entry.path;
+                saveBrowseState();
                 reload();
             } else if (entry.isDir()) {
                 if (entry.smb) {
@@ -769,6 +857,7 @@ public class LauncherActivity extends Activity {
                 } else {
                     mLocalDir = new File(entry.path);
                 }
+                saveBrowseState();
                 reload();
             } else {
                 playEntry(entry);
