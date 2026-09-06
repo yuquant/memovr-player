@@ -8,10 +8,17 @@ import com.hierynomus.msfscc.fileinformation.FileIdBothDirectoryInformation;
 import com.hierynomus.mssmb2.SMB2CreateDisposition;
 import com.hierynomus.mssmb2.SMB2ShareAccess;
 import com.hierynomus.smbj.SMBClient;
+import com.hierynomus.smbj.SmbConfig;
 import com.hierynomus.smbj.auth.AuthenticationContext;
 import com.hierynomus.smbj.connection.Connection;
 import com.hierynomus.smbj.session.Session;
 import com.hierynomus.smbj.share.DiskShare;
+
+import java.util.concurrent.TimeUnit;
+import com.rapid7.client.dcerpc.mssrvs.ServerService;
+import com.rapid7.client.dcerpc.mssrvs.dto.NetShareInfo1;
+import com.rapid7.client.dcerpc.transport.RPCTransport;
+import com.rapid7.client.dcerpc.transport.SMBTransportFactories;
 
 import java.io.IOException;
 import java.util.ArrayList;
@@ -50,7 +57,13 @@ public final class SmbRepository {
             this.username = username != null ? username.trim() : "";
             String dom = domain != null ? domain.trim() : "";
             char[] pass = password != null ? password.toCharArray() : new char[0];
-            client = new SMBClient();
+            // Force sockets onto Wi‑Fi so Clash TUN does not blackhole LAN SMB
+            SmbConfig config = SmbConfig.builder()
+                    .withSocketFactory(SmbNetwork.lanSocketFactory(8000))
+                    .withTimeout(30, TimeUnit.SECONDS)
+                    .withSoTimeout(30, TimeUnit.SECONDS)
+                    .build();
+            client = new SMBClient(config);
             connection = client.connect(this.host);
             AuthenticationContext auth = new AuthenticationContext(this.username, pass, dom);
             session = connection.authenticate(auth);
@@ -120,6 +133,48 @@ public final class SmbRepository {
         }
     }
 
+    /**
+     * List disk shares on the connected host (hides IPC$/ADMIN$/print$).
+     * Uses open-source dcerpc SRVSVC NetShareEnum.
+     */
+    public List<BrowserEntry> listShares() throws IOException {
+        synchronized (lock) {
+            ensureSession();
+            List<BrowserEntry> out = new ArrayList<>();
+            try {
+                RPCTransport transport = SMBTransportFactories.SRVSVC.getTransport(session);
+                ServerService serverService = new ServerService(transport);
+                for (NetShareInfo1 info : serverService.getShares1()) {
+                    String name = info.getNetName();
+                    if (name == null || name.isEmpty()) continue;
+                    // Skip Windows admin / special shares: IPC$, ADMIN$, C$, D$, E$, ...
+                    if (name.endsWith("$")) continue;
+                    // STYPE_DISKTREE = 0; ignore printers/devices (low 16 bits)
+                    int type = (int) (info.getType() & 0xFFFF);
+                    if (type != 0) continue;
+                    out.add(new BrowserEntry(BrowserEntry.Kind.SHARE, name, name, 0, 0, true));
+                }
+            } catch (Exception e) {
+                Log.w(TAG, "listShares RPC failed: " + e.getMessage());
+                // Fallback: try a few common names if RPC unavailable
+                for (String name : new String[]{"vr_cam_player", "share", "public", "videos", "media", "Users", "Shared"}) {
+                    try {
+                        DiskShare s = (DiskShare) session.connectShare(name);
+                        s.close();
+                        out.add(new BrowserEntry(BrowserEntry.Kind.SHARE, name, name, 0, 0, true));
+                    } catch (Exception ignored) {
+                    }
+                }
+                if (out.isEmpty()) {
+                    throw new IOException("无法枚举共享: " + e.getMessage());
+                }
+            }
+            Collections.sort(out, (a, b) -> a.name.compareToIgnoreCase(b.name));
+            Log.i(TAG, "shares=" + out.size());
+            return out;
+        }
+    }
+
     public List<BrowserEntry> list(String shareName, String path) throws IOException {
         DiskShare share = openShare(shareName);
         String dir = normalizeDir(path);
@@ -142,10 +197,7 @@ public final class SmbRepository {
                         f.getEndOfFile(), f.getLastWriteTime() != null ? f.getLastWriteTime().toEpochMillis() : 0, true));
             }
         }
-        Collections.sort(out, (a, b) -> {
-            if (a.isDir() != b.isDir()) return a.isDir() ? -1 : 1;
-            return a.name.compareToIgnoreCase(b.name);
-        });
+        Collections.sort(out, (a, b) -> Long.compare(b.mtime, a.mtime));
         return out;
     }
 

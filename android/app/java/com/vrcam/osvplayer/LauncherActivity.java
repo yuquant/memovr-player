@@ -42,21 +42,21 @@ public class LauncherActivity extends Activity {
     private LinearLayout mFileList;
     private TextView mStatus;
     private TextView mPathView;
-    private LinearLayout mSmbForm;
     private Button mTabLocal;
     private Button mTabSmb;
-    private EditText mHost;
-    private EditText mShare;
-    private EditText mUser;
-    private EditText mPass;
+    private Button mAddHostBtn;
 
     private int mMode = MODE_LOCAL;
     private File mLocalDir;
-    private String mSmbPath = ""; // share or share/sub
+    /** null = host scan list; set after opening a host */
+    private String mSmbHost;
+    /** share or share/sub when inside a share; empty = share list for current host */
+    private String mSmbPath = "";
     private Uri mPendingUri;
     private ThumbnailCache mThumbs;
     private SmbPlayCache mSmbCache;
     private final ExecutorService mIo = Executors.newSingleThreadExecutor();
+    private volatile boolean mScanning;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -107,10 +107,6 @@ public class LauncherActivity extends Activity {
         mStatus.setText("正在准备…");
         root.addView(mStatus);
 
-        mSmbForm = buildSmbForm();
-        mSmbForm.setVisibility(View.GONE);
-        root.addView(mSmbForm);
-
         LinearLayout pathRow = new LinearLayout(this);
         pathRow.setOrientation(LinearLayout.HORIZONTAL);
         pathRow.setGravity(Gravity.CENTER_VERTICAL);
@@ -134,6 +130,14 @@ public class LauncherActivity extends Activity {
         refresh.setLayoutParams(rLp);
         refresh.setOnClickListener(v -> reload());
         pathRow.addView(refresh);
+
+        mAddHostBtn = makeButton("添加", 0xFF3C4043);
+        LinearLayout.LayoutParams aLp = new LinearLayout.LayoutParams(dp(96), dp(44));
+        aLp.leftMargin = dp(8);
+        mAddHostBtn.setLayoutParams(aLp);
+        mAddHostBtn.setVisibility(View.GONE);
+        mAddHostBtn.setOnClickListener(v -> promptAddHost());
+        pathRow.addView(mAddHostBtn);
         root.addView(pathRow);
 
         ScrollView scroll = new ScrollView(this);
@@ -157,34 +161,6 @@ public class LauncherActivity extends Activity {
         } else {
             onReady();
         }
-    }
-
-    private LinearLayout buildSmbForm() {
-        SharedPreferences sp = getPrefs();
-        LinearLayout form = new LinearLayout(this);
-        form.setOrientation(LinearLayout.VERTICAL);
-        form.setPadding(0, 0, 0, dp(8));
-
-        mHost = makeEdit(sp.getString("smb_host", "192.168.3.20"), "主机 IP");
-        mShare = makeEdit(sp.getString("smb_share", "vr_cam_player"), "共享名");
-        mUser = makeEdit(sp.getString("smb_user", "yuyoujiutian"), "用户名");
-        mPass = makeEdit(sp.getString("smb_pass", "yuyoujiutian1"), "密码");
-        mPass.setInputType(android.text.InputType.TYPE_CLASS_TEXT
-                | android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD);
-
-        form.addView(mHost);
-        form.addView(mShare);
-        form.addView(mUser);
-        form.addView(mPass);
-
-        Button connect = makeButton("连接 SMB", 0xFF1A73E8);
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(48));
-        lp.topMargin = dp(8);
-        connect.setLayoutParams(lp);
-        connect.setOnClickListener(v -> connectSmb());
-        form.addView(connect);
-        return form;
     }
 
     private EditText makeEdit(String value, String hint) {
@@ -226,7 +202,13 @@ public class LauncherActivity extends Activity {
         mMode = mode;
         styleTab(mTabLocal, mode == MODE_LOCAL);
         styleTab(mTabSmb, mode == MODE_SMB);
-        mSmbForm.setVisibility(mode == MODE_SMB ? View.VISIBLE : View.GONE);
+        mAddHostBtn.setVisibility(mode == MODE_SMB && mSmbHost == null ? View.VISIBLE : View.GONE);
+        if (mode == MODE_SMB) {
+            // Avoid VPN default route so LAN SMB is reachable
+            SmbNetwork.bindProcessToWifi(this);
+        } else {
+            SmbNetwork.clearProcessBind(this);
+        }
         reload();
     }
 
@@ -279,51 +261,113 @@ public class LauncherActivity extends Activity {
                 mStatus.setText("已在存储根目录");
             }
             reload();
-        } else {
-            if (mSmbPath == null || mSmbPath.isEmpty()) {
-                mStatus.setText("已在共享根目录");
-                return;
-            }
-            SmbRepository.Parsed p = SmbRepository.parse(mSmbPath);
-            if (p.relative.isEmpty()) {
-                mStatus.setText("已在共享根目录");
-                return;
-            }
-            int idx = p.relative.lastIndexOf('/');
-            mSmbPath = idx < 0 ? p.share : (p.share + "/" + p.relative.substring(0, idx));
+            return;
+        }
+        // SMB navigation
+        if (mSmbHost == null) {
+            mStatus.setText("已在局域网主机列表");
+            return;
+        }
+        if (mSmbPath == null || mSmbPath.isEmpty()) {
+            // leave host → back to scan list
+            SmbRepository.get().disconnect();
+            mSmbHost = null;
+            mAddHostBtn.setVisibility(View.VISIBLE);
             reload();
+            return;
+        }
+        SmbRepository.Parsed p = SmbRepository.parse(mSmbPath);
+        if (p.relative.isEmpty()) {
+            // leave share → share list
+            mSmbPath = "";
+            reload();
+            return;
+        }
+        int idx = p.relative.lastIndexOf('/');
+        mSmbPath = idx < 0 ? p.share : (p.share + "/" + p.relative.substring(0, idx));
+        reload();
+    }
+
+    private void promptAddHost() {
+        EditText hostEdit = makeEdit("", "主机 IP，如 192.168.3.20");
+        android.app.AlertDialog dialog = new android.app.AlertDialog.Builder(this)
+                .setTitle("手动添加 SMB 主机")
+                .setView(hostEdit)
+                .setPositiveButton("打开", (d, w) -> {
+                    String host = hostEdit.getText().toString().trim();
+                    if (!host.isEmpty()) openSmbHost(host);
+                })
+                .setNegativeButton("取消", null)
+                .create();
+        dialog.show();
+    }
+
+    private void promptCredentials(String host, Runnable onSaved) {
+        SharedPreferences sp = getPrefs();
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        int pad = dp(16);
+        box.setPadding(pad, pad, pad, 0);
+        EditText user = makeEdit(SmbCredentials.user(sp, host), "用户名");
+        EditText pass = makeEdit(SmbCredentials.pass(sp, host), "密码");
+        pass.setInputType(android.text.InputType.TYPE_CLASS_TEXT
+                | android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD);
+        TextView tip = new TextView(this);
+        tip.setText("首次连接需登录，账号将自动保存到本机");
+        tip.setTextColor(0xFF9AA0A6);
+        tip.setTextSize(13);
+        tip.setPadding(0, 0, 0, dp(8));
+        box.addView(tip);
+        box.addView(user);
+        box.addView(pass);
+        new android.app.AlertDialog.Builder(this)
+                .setTitle("连接 " + host)
+                .setView(box)
+                .setPositiveButton("连接", (d, w) -> {
+                    SmbCredentials.save(sp, host,
+                            user.getText().toString().trim(),
+                            pass.getText().toString());
+                    if (onSaved != null) onSaved.run();
+                })
+                .setNegativeButton("取消", null)
+                .show();
+    }
+
+    private void openSmbHost(String host) {
+        SharedPreferences sp = getPrefs();
+        Runnable connect = () -> connectAndShowShares(host);
+        if (!SmbCredentials.has(sp, host)) {
+            promptCredentials(host, connect);
+        } else {
+            connect.run();
         }
     }
 
-    private void connectSmb() {
-        final String host = mHost.getText().toString().trim();
-        final String share = mShare.getText().toString().trim();
-        final String user = mUser.getText().toString().trim();
-        final String pass = mPass.getText().toString();
-        if (host.isEmpty() || share.isEmpty()) {
-            Toast.makeText(this, "请填写主机和共享名", Toast.LENGTH_SHORT).show();
-            return;
-        }
-        getPrefs().edit()
-                .putString("smb_host", host)
-                .putString("smb_share", share)
-                .putString("smb_user", user)
-                .putString("smb_pass", pass)
-                .apply();
-        mStatus.setText("正在连接 SMB…");
+    private void connectAndShowShares(String host) {
+        SharedPreferences sp = getPrefs();
+        final String user = SmbCredentials.user(sp, host);
+        final String pass = SmbCredentials.pass(sp, host);
+        mStatus.setText("正在连接 " + host + " …");
         mIo.execute(() -> {
             try {
+                SmbNetwork.bindProcessToWifi(this);
                 SmbRepository.get().connect(host, user, pass, "");
-                SmbRepository.get().openShare(share);
-                mSmbPath = share;
+                List<BrowserEntry> shares = SmbRepository.get().listShares();
+                mSmbHost = host;
+                mSmbPath = "";
                 runOnUiThread(() -> {
-                    mStatus.setText("已连接 " + host + "/" + share);
-                    reload();
+                    mAddHostBtn.setVisibility(View.GONE);
+                    showEntries(shares, String.format(Locale.CHINA,
+                            "%s · %d 个共享", host, shares.size()));
+                    mPathView.setText("smb://" + host);
                 });
             } catch (Exception e) {
+                android.util.Log.e("OsvSmb", "connect failed", e);
                 runOnUiThread(() -> {
                     mStatus.setText("连接失败: " + e.getMessage());
-                    Toast.makeText(this, "SMB 连接失败", Toast.LENGTH_LONG).show();
+                    Toast.makeText(this, "连接失败，请检查账号或重新输入", Toast.LENGTH_LONG).show();
+                    // Allow re-entering credentials
+                    promptCredentials(host, () -> connectAndShowShares(host));
                 });
             }
         });
@@ -367,25 +411,49 @@ public class LauncherActivity extends Activity {
                         child.length(), child.lastModified(), false));
             }
         }
-        Collections.sort(out, (a, b) -> {
-            if (a.isDir() != b.isDir()) return a.isDir() ? -1 : 1;
-            return a.name.compareToIgnoreCase(b.name);
-        });
+        Collections.sort(out, (a, b) -> Long.compare(b.mtime, a.mtime));
         return out;
     }
 
     private void loadSmb() {
-        if (!SmbRepository.get().isConnected()) {
-            mPathView.setText("未连接");
-            mStatus.setText("填写账号后点「连接 SMB」");
-            mFileList.removeAllViews();
+        if (mSmbHost == null) {
+            scanSmbHosts();
+            return;
+        }
+        if (mSmbPath == null || mSmbPath.isEmpty()) {
+            // Re-list shares for current host
+            if (!SmbRepository.get().isConnected()
+                    || !mSmbHost.equals(SmbRepository.get().getHost())) {
+                openSmbHost(mSmbHost);
+                return;
+            }
+            mPathView.setText("smb://" + mSmbHost);
+            mStatus.setText("正在列出共享…");
+            mIo.execute(() -> {
+                try {
+                    List<BrowserEntry> shares = SmbRepository.get().listShares();
+                    runOnUiThread(() -> showEntries(shares, String.format(Locale.CHINA,
+                            "%s · %d 个共享", mSmbHost, shares.size())));
+                } catch (Exception e) {
+                    runOnUiThread(() -> {
+                        mStatus.setText("列出共享失败: " + e.getMessage());
+                        mFileList.removeAllViews();
+                    });
+                }
+            });
             return;
         }
         final String path = mSmbPath;
-        mPathView.setText("smb://" + SmbRepository.get().getHost() + "/" + path);
+        mPathView.setText("smb://" + mSmbHost + "/" + path);
         mStatus.setText("正在列出 SMB…");
         mIo.execute(() -> {
             try {
+                if (!SmbRepository.get().isConnected()) {
+                    SharedPreferences sp = getPrefs();
+                    SmbRepository.get().connect(mSmbHost,
+                            SmbCredentials.user(sp, mSmbHost),
+                            SmbCredentials.pass(sp, mSmbHost), "");
+                }
                 SmbRepository.Parsed p = SmbRepository.parse(path);
                 List<BrowserEntry> entries = SmbRepository.get().list(p.share, p.relative);
                 runOnUiThread(() -> showEntries(entries, String.format(Locale.CHINA,
@@ -396,6 +464,63 @@ public class LauncherActivity extends Activity {
                     mFileList.removeAllViews();
                 });
             }
+        });
+    }
+
+    private void scanSmbHosts() {
+        if (mScanning) {
+            mStatus.setText("正在扫描局域网 SMB…");
+            return;
+        }
+        mScanning = true;
+        mPathView.setText("局域网");
+        mStatus.setText("正在扫描局域网 SMB (Wi‑Fi / 445)…");
+        mFileList.removeAllViews();
+        mAddHostBtn.setVisibility(View.VISIBLE);
+        mIo.execute(() -> {
+            SmbNetwork.bindProcessToWifi(this);
+            List<String> hosts = SmbDiscovery.scan(this, (done, total, found) -> {
+                if (found != null) {
+                    runOnUiThread(() -> mStatus.setText(
+                            String.format(Locale.CHINA, "扫描中 · 发现 %s（%d/%d）", found, done, total)));
+                } else if (done % 32 == 0) {
+                    runOnUiThread(() -> mStatus.setText(
+                            String.format(Locale.CHINA, "扫描 Wi‑Fi 局域网 %d/%d …", done, total)));
+                }
+            });
+            // Merge remembered hosts (saved accounts / last used)
+            for (String h : SmbDiscovery.rememberedHosts(getPrefs())) {
+                if (h != null && !h.isEmpty() && !hosts.contains(h)) {
+                    hosts.add(0, h);
+                }
+            }
+            String last = getPrefs().getString("smb_last_host", "");
+            if (last != null && !last.isEmpty()) {
+                hosts.remove(last);
+                hosts.add(0, last);
+            }
+            List<BrowserEntry> entries = new ArrayList<>();
+            long now = System.currentTimeMillis();
+            for (int i = 0; i < hosts.size(); i++) {
+                String h = hosts.get(i);
+                entries.add(new BrowserEntry(BrowserEntry.Kind.HOST, h, h, 0, now - i, true));
+            }
+            mScanning = false;
+            runOnUiThread(() -> {
+                if (entries.isEmpty()) {
+                    String hint = "未发现 SMB 主机。若开着 Clash：请开启「绕过局域网/私有地址」，"
+                            + "或对本应用直连；也可点「添加」手动输入 IP";
+                    mStatus.setText(hint);
+                    mFileList.removeAllViews();
+                    TextView empty = new TextView(this);
+                    empty.setText(hint);
+                    empty.setTextColor(0xFF9AA0A6);
+                    empty.setTextSize(14);
+                    mFileList.addView(empty);
+                } else {
+                    showEntries(entries, String.format(Locale.CHINA, "发现 %d 台 SMB 主机", entries.size()));
+                }
+            });
         });
     }
 
@@ -410,57 +535,111 @@ public class LauncherActivity extends Activity {
             mFileList.addView(empty);
             return;
         }
+        // Newest-first for folder/file listings; keep host/share order from source
+        boolean sortByMtime = false;
         for (BrowserEntry e : entries) {
-            mFileList.addView(makeRow(e));
+            if (e.kind == BrowserEntry.Kind.DIR || e.kind == BrowserEntry.Kind.OSV) {
+                sortByMtime = true;
+                break;
+            }
+        }
+        if (sortByMtime) {
+            Collections.sort(entries, (a, b) -> Long.compare(b.mtime, a.mtime));
+        }
+
+        final int gap = dp(14);
+        final int icon = gridIconSize();
+        final int cols = gridColumnCount(icon, gap);
+        final int cellW = (getResources().getDisplayMetrics().widthPixels
+                - dp(20) * 2 - gap * (cols - 1)) / cols;
+
+        LinearLayout row = null;
+        for (int i = 0; i < entries.size(); i++) {
+            if (i % cols == 0) {
+                row = new LinearLayout(this);
+                row.setOrientation(LinearLayout.HORIZONTAL);
+                LinearLayout.LayoutParams rowLp = new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                rowLp.bottomMargin = gap;
+                row.setLayoutParams(rowLp);
+                mFileList.addView(row);
+            }
+            BrowserEntry e = entries.get(i);
+            View cell = makeGridCell(e, cellW, icon);
+            LinearLayout.LayoutParams cellLp = new LinearLayout.LayoutParams(cellW, ViewGroup.LayoutParams.WRAP_CONTENT);
+            if (i % cols < cols - 1) cellLp.rightMargin = gap;
+            cell.setLayoutParams(cellLp);
+            row.addView(cell);
             if (!e.isDir() && !e.smb) mThumbs.prefetchLocal(e);
         }
     }
 
-    private View makeRow(BrowserEntry entry) {
-        LinearLayout row = new LinearLayout(this);
-        row.setOrientation(LinearLayout.HORIZONTAL);
-        row.setGravity(Gravity.CENTER_VERTICAL);
-        row.setPadding(dp(10), dp(10), dp(10), dp(10));
+    private int gridIconSize() {
+        // Extra-large tiles for Pico 2D panel
+        float wDp = getResources().getDisplayMetrics().widthPixels
+                / getResources().getDisplayMetrics().density;
+        if (wDp >= 1000) return dp(220);
+        if (wDp >= 700) return dp(200);
+        return dp(168);
+    }
+
+    private int gridColumnCount(int iconPx, int gapPx) {
+        int usable = getResources().getDisplayMetrics().widthPixels - dp(40);
+        int cols = Math.max(2, usable / (iconPx + gapPx));
+        return Math.min(cols, 4);
+    }
+
+    private View makeGridCell(BrowserEntry entry, int cellW, int iconPx) {
+        LinearLayout cell = new LinearLayout(this);
+        cell.setOrientation(LinearLayout.VERTICAL);
+        cell.setGravity(Gravity.CENTER_HORIZONTAL);
+        cell.setPadding(dp(8), dp(10), dp(8), dp(10));
         GradientDrawable bg = new GradientDrawable();
         bg.setColor(0xFF1E1E28);
-        bg.setCornerRadius(dp(8));
-        row.setBackground(bg);
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        lp.bottomMargin = dp(8);
-        row.setLayoutParams(lp);
+        bg.setCornerRadius(dp(12));
+        cell.setBackground(bg);
 
         ImageView thumb = new ImageView(this);
-        thumb.setScaleType(ImageView.ScaleType.FIT_CENTER);
-        LinearLayout.LayoutParams tip = new LinearLayout.LayoutParams(dp(72), dp(72));
-        tip.rightMargin = dp(12);
+        thumb.setScaleType(entry.isDir() ? ImageView.ScaleType.CENTER_INSIDE : ImageView.ScaleType.FIT_CENTER);
+        LinearLayout.LayoutParams tip = new LinearLayout.LayoutParams(iconPx, iconPx);
+        tip.gravity = Gravity.CENTER_HORIZONTAL;
         thumb.setLayoutParams(tip);
         GradientDrawable ph = new GradientDrawable();
         ph.setColor(entry.isDir() ? 0xFF3C4043 : 0xFF2A2A36);
-        ph.setCornerRadius(dp(6));
+        ph.setCornerRadius(dp(10));
         thumb.setBackground(ph);
-        row.addView(thumb);
-
-        LinearLayout col = new LinearLayout(this);
-        col.setOrientation(LinearLayout.VERTICAL);
-        TextView name = new TextView(this);
-        name.setText(entry.isDir() ? ("[目录] " + entry.name) : entry.name);
-        name.setTextColor(Color.WHITE);
-        name.setTextSize(16);
-        col.addView(name);
-
-        TextView meta = new TextView(this);
-        if (entry.isDir()) {
-            meta.setText("文件夹");
+        if (entry.kind == BrowserEntry.Kind.HOST) {
+            TextView hostIcon = new TextView(this);
+            hostIcon.setText("PC");
+            hostIcon.setTextColor(0xFF8AB4F8);
+            hostIcon.setTextSize(28);
+            hostIcon.setTypeface(Typeface.DEFAULT_BOLD);
+            hostIcon.setGravity(Gravity.CENTER);
+            hostIcon.setLayoutParams(new LinearLayout.LayoutParams(iconPx, iconPx));
+            hostIcon.setBackground(ph);
+            cell.addView(hostIcon);
+        } else if (entry.kind == BrowserEntry.Kind.SHARE) {
+            TextView shareIcon = new TextView(this);
+            shareIcon.setText("共享");
+            shareIcon.setTextColor(0xFF81C995);
+            shareIcon.setTextSize(22);
+            shareIcon.setTypeface(Typeface.DEFAULT_BOLD);
+            shareIcon.setGravity(Gravity.CENTER);
+            shareIcon.setLayoutParams(new LinearLayout.LayoutParams(iconPx, iconPx));
+            shareIcon.setBackground(ph);
+            cell.addView(shareIcon);
+        } else if (entry.isDir()) {
+            TextView folderIcon = new TextView(this);
+            folderIcon.setText("DIR");
+            folderIcon.setTextColor(0xFFB0B8C8);
+            folderIcon.setTextSize(22);
+            folderIcon.setTypeface(Typeface.DEFAULT_BOLD);
+            folderIcon.setGravity(Gravity.CENTER);
+            folderIcon.setLayoutParams(new LinearLayout.LayoutParams(iconPx, iconPx));
+            folderIcon.setBackground(ph);
+            cell.addView(folderIcon);
         } else {
-            meta.setText(String.format(Locale.CHINA, "%.1f MB", entry.size / (1024f * 1024f)));
-        }
-        meta.setTextColor(0xFF9AA0A6);
-        meta.setTextSize(13);
-        col.addView(meta);
-        row.addView(col, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-
-        if (!entry.isDir()) {
+            cell.addView(thumb);
             if (entry.smb) {
                 mThumbs.bindSmb(thumb, entry, mSmbCache);
             } else {
@@ -468,8 +647,40 @@ public class LauncherActivity extends Activity {
             }
         }
 
-        row.setOnClickListener(v -> {
-            if (entry.isDir()) {
+        TextView name = new TextView(this);
+        name.setText(entry.name);
+        name.setTextColor(Color.WHITE);
+        name.setTextSize(14);
+        name.setMaxLines(2);
+        name.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        name.setGravity(Gravity.CENTER_HORIZONTAL);
+        name.setPadding(0, dp(8), 0, 0);
+        cell.addView(name, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        TextView meta = new TextView(this);
+        if (entry.kind == BrowserEntry.Kind.HOST) {
+            meta.setText(SmbCredentials.has(getPrefs(), entry.name) ? "已保存账号" : "点击连接");
+        } else if (entry.kind == BrowserEntry.Kind.SHARE) {
+            meta.setText("共享文件夹");
+        } else if (entry.isDir()) {
+            meta.setText("文件夹");
+        } else {
+            meta.setText(String.format(Locale.CHINA, "%.1f MB", entry.size / (1024f * 1024f)));
+        }
+        meta.setTextColor(0xFF9AA0A6);
+        meta.setTextSize(12);
+        meta.setGravity(Gravity.CENTER_HORIZONTAL);
+        meta.setPadding(0, dp(2), 0, 0);
+        cell.addView(meta);
+
+        cell.setOnClickListener(v -> {
+            if (entry.kind == BrowserEntry.Kind.HOST) {
+                openSmbHost(entry.path);
+            } else if (entry.kind == BrowserEntry.Kind.SHARE) {
+                mSmbPath = entry.path;
+                reload();
+            } else if (entry.isDir()) {
                 if (entry.smb) {
                     mSmbPath = entry.path;
                 } else {
@@ -480,7 +691,7 @@ public class LauncherActivity extends Activity {
                 playEntry(entry);
             }
         });
-        return row;
+        return cell;
     }
 
     private void playEntry(BrowserEntry entry) {

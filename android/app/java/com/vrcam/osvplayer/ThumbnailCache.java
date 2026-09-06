@@ -24,7 +24,7 @@ import java.util.concurrent.Executors;
  */
 public final class ThumbnailCache {
     private static final String TAG = "OsvThumb";
-    private static final int MAX_EDGE = 256;
+    private static final int MAX_EDGE = 384;
     /** Bump to invalidate previously saved bad SMB/local thumbs. */
     private static final String KEY_VER = "v3:";
 

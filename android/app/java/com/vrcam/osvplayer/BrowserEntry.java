@@ -1,8 +1,8 @@
 package com.vrcam.osvplayer;
 
-/** Folder or .osv item in local / SMB browser. */
+/** Folder / host / share / .osv item in local / SMB browser. */
 public final class BrowserEntry {
-    public enum Kind { DIR, OSV }
+    public enum Kind { HOST, SHARE, DIR, OSV }
 
     public final Kind kind;
     public final String name;
@@ -21,7 +21,7 @@ public final class BrowserEntry {
     }
 
     public boolean isDir() {
-        return kind == Kind.DIR;
+        return kind == Kind.DIR || kind == Kind.HOST || kind == Kind.SHARE;
     }
 
     public String thumbKey() {
