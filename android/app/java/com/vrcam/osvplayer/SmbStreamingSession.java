@@ -83,7 +83,8 @@ public final class SmbStreamingSession {
     public static boolean isBuffering() {
         if (!sBuffering.get()) return false;
         long age = System.nanoTime() - sLastFetchNs;
-        if (age < 400_000_000L) return true;
+        // Hide soon after the decoder stops waiting on network
+        if (age < 350_000_000L) return true;
         sBuffering.set(false);
         return false;
     }
@@ -189,7 +190,7 @@ public final class SmbStreamingSession {
                 synchronized (lock) {
                     need = !filled.get(bi);
                 }
-                if (need) ensureBlock(bi, true);
+                if (need) ensureBlock(bi, false);
                 offset = (long) (bi + 1) * blockSize;
                 did++;
             }
@@ -214,7 +215,11 @@ public final class SmbStreamingSession {
         }
     }
 
-    private void ensureBlock(int blockIndex, boolean countSpeed) throws IOException {
+    /**
+     * @param playerWait true when the decoder is blocked on this read — show buffer HUD.
+     *                   Prefetch must pass false so normal playback stays clean.
+     */
+    private void ensureBlock(int blockIndex, boolean playerWait) throws IOException {
         synchronized (lock) {
             if (closed) throw new IOException("closed");
             if (filled.get(blockIndex)) return;
@@ -228,7 +233,7 @@ public final class SmbStreamingSession {
             if (n <= 0) throw new IOException("SMB EOF at " + (offset + got));
             got += n;
         }
-        if (countSpeed) noteNetworkFetch(len);
+        if (playerWait) noteNetworkFetch(len);
         synchronized (lock) {
             if (closed) return;
             cache.seek(offset);
@@ -253,7 +258,12 @@ public final class SmbStreamingSession {
         int first = (int) (offset / blockSize);
         int last = (int) ((end - 1) / blockSize);
         for (int i = first; i <= last; i++) {
-            ensureBlock(i, true);
+            // Only mark buffering if this block was missing (decoder stalled)
+            boolean need;
+            synchronized (lock) {
+                need = !filled.get(i);
+            }
+            ensureBlock(i, need);
         }
         schedulePrefetch(end);
     }

@@ -56,6 +56,18 @@ public final class SmbPlayCache {
         }
     }
 
+    /** Delete SMB play/stream cache files. Thumbnails live in a separate dir and are kept. */
+    public void clearAll() {
+        File[] files = root.listFiles();
+        int n = 0;
+        if (files != null) {
+            for (File f : files) {
+                if (f != null && f.isFile() && f.delete()) n++;
+            }
+        }
+        Log.i(TAG, "cleared play cache files=" + n + " dir=" + root.getAbsolutePath());
+    }
+
     public File ensureLocal(BrowserEntry entry, Progress progress) throws IOException {
         File out = resolve(entry);
         if (isReady(entry)) {

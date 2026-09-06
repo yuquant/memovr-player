@@ -16,6 +16,7 @@ import android.os.ParcelFileDescriptor;
 import android.provider.OpenableColumns;
 import android.database.Cursor;
 import android.view.Gravity;
+import android.view.KeyEvent;
 import android.view.View;
 import android.view.ViewGroup;
 import android.widget.Button;
@@ -254,7 +255,8 @@ public class LauncherActivity extends Activity {
             File root = Environment.getExternalStorageDirectory();
             File parent = mLocalDir != null ? mLocalDir.getParentFile() : null;
             if (parent != null && parent.exists()
-                    && parent.getAbsolutePath().startsWith(root.getAbsolutePath())) {
+                    && parent.getAbsolutePath().startsWith(root.getAbsolutePath())
+                    && !isLocalRoot()) {
                 mLocalDir = parent;
             } else {
                 mLocalDir = root;
@@ -286,6 +288,87 @@ public class LauncherActivity extends Activity {
         int idx = p.relative.lastIndexOf('/');
         mSmbPath = idx < 0 ? p.share : (p.share + "/" + p.relative.substring(0, idx));
         reload();
+    }
+
+    private boolean isLocalRoot() {
+        File root = Environment.getExternalStorageDirectory();
+        if (mLocalDir == null || root == null) return true;
+        return mLocalDir.getAbsolutePath().equals(root.getAbsolutePath());
+    }
+
+    /** Browser top: local storage root, or SMB host scan list. */
+    private boolean isBrowserRoot() {
+        if (mMode == MODE_LOCAL) return isLocalRoot();
+        return mSmbHost == null;
+    }
+
+    /**
+     * B / Back: go up one level. At browser root → confirm before exiting the app.
+     * (While playing, native B already returns to this launcher via VrActivity.)
+     */
+    private void handleBackNavigation() {
+        if (isBrowserRoot()) {
+            confirmExitApp();
+        } else {
+            goUp();
+        }
+    }
+
+    private void confirmExitApp() {
+        new android.app.AlertDialog.Builder(this)
+                .setTitle("退出应用")
+                .setMessage("确定要退出 OSV VR 播放器吗？")
+                .setPositiveButton("是", (d, w) -> exitApp())
+                .setNegativeButton("否", null)
+                .setCancelable(true)
+                .show();
+    }
+
+    private void exitApp() {
+        try {
+            SmbStreamingSession.releaseCurrent();
+        } catch (Exception ignored) {
+        }
+        try {
+            SmbRepository.get().disconnect();
+        } catch (Exception ignored) {
+        }
+        try {
+            if (mSmbCache != null) mSmbCache.clearAll();
+        } catch (Exception ignored) {
+        }
+        finishAffinity();
+    }
+
+    @Override
+    public void onBackPressed() {
+        handleBackNavigation();
+    }
+
+    @Override
+    public boolean onKeyUp(int keyCode, KeyEvent event) {
+        // Pico right-controller B often arrives as BUTTON_B in 2D UI
+        if (keyCode == KeyEvent.KEYCODE_BUTTON_B
+                || keyCode == KeyEvent.KEYCODE_BUTTON_MODE) {
+            handleBackNavigation();
+            return true;
+        }
+        return super.onKeyUp(keyCode, event);
+    }
+
+    @Override
+    protected void onDestroy() {
+        if (isFinishing()) {
+            try {
+                SmbStreamingSession.releaseCurrent();
+            } catch (Exception ignored) {
+            }
+            try {
+                if (mSmbCache != null) mSmbCache.clearAll();
+            } catch (Exception ignored) {
+            }
+        }
+        super.onDestroy();
     }
 
     private void promptAddHost() {
