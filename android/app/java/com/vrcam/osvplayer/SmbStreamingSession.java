@@ -96,7 +96,8 @@ public final class SmbStreamingSession {
     public static boolean isBuffering() {
         if (!sBuffering.get()) return false;
         long age = System.nanoTime() - sLastFetchNs;
-        if (age < 350_000_000L) return true;
+        // Keep HUD up briefly after the last network chunk (stall may span block boundaries)
+        if (age < 800_000_000L) return true;
         sBuffering.set(false);
         publishHud();
         return false;
@@ -122,10 +123,18 @@ public final class SmbStreamingSession {
         }
     }
 
+    /** Mark decoder stall so the VR overlay shows even while waiting on prefetch. */
+    private static void markPlayerStall() {
+        sBuffering.set(true);
+        sLastFetchNs = System.nanoTime();
+        publishHud();
+    }
+
     private static void noteNetworkFetch(int bytes, boolean playerWait) {
         if (bytes <= 0) return;
         long now = System.nanoTime();
         sLastFetchNs = now;
+        // Update speed for any network traffic; show HUD when decoder is waiting
         if (playerWait) sBuffering.set(true);
         if (sWindowStartNs == 0 || now - sWindowStartNs > 500_000_000L) {
             if (sWindowStartNs > 0 && now > sWindowStartNs) {
@@ -168,7 +177,7 @@ public final class SmbStreamingSession {
         }
         releaseCurrent();
         Log.i(TAG, "opening stream for " + entry.path);
-        LocalRangeProxy.ContentSource src = SmbRepository.get().openContentSource(entry.path);
+        LocalRangeProxy.ContentSource src = SmbRepository.get().openContentSource(entry.path, true);
         long size = src.length();
         if (size <= 0) size = entry.size;
         if (size <= 0) {
@@ -290,6 +299,9 @@ public final class SmbStreamingSession {
             if (closed) throw new IOException("closed");
             if (filled.get(blockIndex)) return;
         }
+        // Decoder stall: show speed overlay immediately (even if prefetch owns the fetch)
+        if (playerWait) markPlayerStall();
+
         Object gate = new Object();
         Object existing = inflight.putIfAbsent(blockIndex, gate);
         if (existing != null) {
@@ -300,10 +312,11 @@ public final class SmbStreamingSession {
                         if (filled.get(blockIndex) || closed) return;
                     }
                     if (!inflight.containsKey(blockIndex)) break;
+                    if (playerWait) markPlayerStall();
                     long remainMs = (deadline - System.nanoTime()) / 1_000_000L;
                     if (remainMs <= 0) break;
                     try {
-                        existing.wait(Math.min(1000L, remainMs));
+                        existing.wait(Math.min(250L, remainMs));
                     } catch (InterruptedException ie) {
                         Thread.currentThread().interrupt();
                         throw new IOException("interrupted");
@@ -321,16 +334,19 @@ public final class SmbStreamingSession {
             }
         }
         try {
+            if (closed) return;
             long offset = (long) blockIndex * blockSize;
             int len = (int) Math.min(blockSize, size - offset);
             byte[] buf = new byte[len];
             int got = 0;
             while (got < len) {
+                if (closed) return;
                 int n = source.readAt(offset + got, buf, got, len - got);
                 if (n <= 0) throw new IOException("SMB EOF at " + (offset + got));
                 got += n;
+                // Incremental speed so HUD updates during a long 4–8MB block fetch
+                noteNetworkFetch(n, playerWait);
             }
-            noteNetworkFetch(len, playerWait);
             synchronized (lock) {
                 if (closed) return;
                 cache.seek(offset);
@@ -338,6 +354,8 @@ public final class SmbStreamingSession {
                 filled.set(blockIndex);
             }
             maybeMarkComplete();
+        } catch (IOException e) {
+            if (!closed) throw e;
         } finally {
             Object g = inflight.remove(blockIndex);
             if (g != null) {
@@ -412,14 +430,19 @@ public final class SmbStreamingSession {
             prefetchHandler.removeCallbacksAndMessages(null);
         } catch (Exception ignored) {
         }
-        try {
-            prefetchPool.shutdownNow();
-        } catch (Exception ignored) {
-        }
         for (Object g : inflight.values()) {
             synchronized (g) {
                 g.notifyAll();
             }
+        }
+        try {
+            prefetchPool.shutdownNow();
+            // Wait so workers cannot read after source.close()
+            if (!prefetchPool.awaitTermination(2, TimeUnit.SECONDS)) {
+                Log.w(TAG, "prefetch pool still busy after shutdown");
+            }
+        } catch (Exception e) {
+            Log.w(TAG, "prefetch shutdown: " + e.getMessage());
         }
         inflight.clear();
         try {

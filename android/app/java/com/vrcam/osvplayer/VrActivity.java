@@ -2,7 +2,6 @@ package com.vrcam.osvplayer;
 
 import android.app.NativeActivity;
 import android.content.Intent;
-import android.os.Build;
 import android.os.Bundle;
 
 public class VrActivity extends NativeActivity {
@@ -37,19 +36,37 @@ public class VrActivity extends NativeActivity {
 
     public void exitToLauncher() {
         runOnUiThread(() -> {
-            SmbStreamingSession.releaseCurrent();
-            videoFd = -1;
+            // Keep SMB session until onStop/onDestroy — decoder may still read ProxyFD.
+            // Never finishAndRemoveTask(): it leaves Quest shell with a zombie process
+            // that cannot relaunch until force-stop.
             Intent intent = new Intent(this, LauncherActivity.class);
             intent.addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP
                     | Intent.FLAG_ACTIVITY_SINGLE_TOP
                     | Intent.FLAG_ACTIVITY_REORDER_TO_FRONT);
             startActivity(intent);
-            if (isTaskRoot() && Build.VERSION.SDK_INT >= 21) {
-                finishAndRemoveTask();
-            } else {
-                finish();
-            }
+            finish();
         });
+    }
+
+    @Override
+    protected void onStop() {
+        // Native player is paused/stopping; safe to drop streaming pipes.
+        try {
+            SmbStreamingSession.releaseCurrent();
+        } catch (Exception ignored) {
+        }
+        videoFd = -1;
+        super.onStop();
+    }
+
+    @Override
+    protected void onDestroy() {
+        try {
+            SmbStreamingSession.releaseCurrent();
+        } catch (Exception ignored) {
+        }
+        videoFd = -1;
+        super.onDestroy();
     }
 
     public String getVideoPath() {

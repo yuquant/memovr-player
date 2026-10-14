@@ -67,7 +67,7 @@ public final class SmbRepository {
     private volatile int playMaxReadSize = 8 * 1024 * 1024;
     /** Config that successfully opened a play pipe (reused for lazy extras). */
     private volatile SmbConfig playPipeConfig;
-    private final ExecutorService pipeExpandPool = Executors.newCachedThreadPool(r -> {
+    private final ExecutorService pipeExpandPool = Executors.newFixedThreadPool(2, r -> {
         Thread t = new Thread(r, "osv-smb-pipe");
         t.setDaemon(true);
         return t;
@@ -327,24 +327,29 @@ public final class SmbRepository {
         return out;
     }
 
+    /** Single-pipe open for thumbnails / full download (no background expand). */
+    public LocalRangeProxy.ContentSource openContentSource(String smbPath) throws IOException {
+        return openContentSource(smbPath, false);
+    }
+
     /**
      * path format: share/dir/file.osv
-     * Opens one pipe immediately (so start never waits on multi-connect), then lazily
-     * adds more TCP sessions in the background for parallel reads (~2–3× throughput).
+     * @param multiPipe if true, open one pipe immediately then lazily add extras for play.
      */
-    public LocalRangeProxy.ContentSource openContentSource(String smbPath) throws IOException {
+    public LocalRangeProxy.ContentSource openContentSource(String smbPath, boolean multiPipe)
+            throws IOException {
         Parsed p = parse(smbPath);
         String filePath = p.relative.replace('/', '\\');
         synchronized (lock) {
             ensureSession();
         }
-        Log.i(TAG, "openContentSource " + smbPath);
+        Log.i(TAG, "openContentSource " + smbPath + " multi=" + multiPipe);
         PlayPipe first = openPlayPipeFirst(p.share, filePath);
         int readCap = playMaxReadSize > 0 ? playMaxReadSize : 8 * 1024 * 1024;
         MultiplexSource mux = new MultiplexSource(first, readCap);
         Log.i(TAG, "opened(play) " + filePath + " size=" + first.size
                 + " readCap=" + readCap + " pipes=1");
-        if (first.size >= BIG_FILE_FOR_MULTI_PIPE) {
+        if (multiPipe && first.size >= BIG_FILE_FOR_MULTI_PIPE) {
             expandPipesAsync(mux, p.share, filePath, EXTRA_PLAY_PIPES);
         }
         return mux;
@@ -355,15 +360,23 @@ public final class SmbRepository {
         for (int i = 0; i < extra; i++) {
             pipeExpandPool.execute(() -> {
                 if (mux.isClosed()) return;
+                PlayPipe pipe = null;
                 try {
-                    PlayPipe pipe = openPlayPipeWith(cfg, share, filePath);
-                    if (!mux.addPipe(pipe)) {
+                    pipe = openPlayPipeWith(cfg, share, filePath);
+                    if (mux.isClosed() || !mux.addPipe(pipe)) {
                         pipe.close();
                         return;
                     }
+                    pipe = null;
                     Log.i(TAG, "extra play pipe ready pipes=" + mux.pipeCount());
                 } catch (Exception e) {
                     Log.w(TAG, "extra play pipe failed: " + e.getMessage());
+                    if (pipe != null) {
+                        try {
+                            pipe.close();
+                        } catch (Exception ignored) {
+                        }
+                    }
                 }
             });
         }
@@ -462,7 +475,12 @@ public final class SmbRepository {
             int total = 0;
             while (total < len) {
                 int want = Math.min(len - total, chunkMax);
-                int n = file.read(buf, offset + total, off + total, want);
+                int n;
+                try {
+                    n = file.read(buf, offset + total, off + total, want);
+                } catch (RuntimeException e) {
+                    throw new IOException("SMB read failed: " + e.getMessage(), e);
+                }
                 if (n < 0) return total > 0 ? total : -1;
                 if (n == 0) break;
                 total += n;
@@ -517,23 +535,26 @@ public final class SmbRepository {
         public int readAt(long offset, byte[] buf, int off, int len) throws IOException {
             if (isClosed()) throw new IOException("SMB file closed");
             if (len <= 0) return 0;
-            List<PlayPipe> cur = pipes;
-            if (cur.isEmpty()) throw new IOException("SMB file closed");
-            int nPipes = cur.size();
-            int start = Math.floorMod(rr.getAndIncrement(), nPipes);
-            for (int a = 0; a < nPipes; a++) {
-                PlayPipe pipe = cur.get((start + a) % nPipes);
+            // Snapshot — CopyOnWriteArrayList iterator is safe if close() clears concurrently
+            PlayPipe[] cur = pipes.toArray(new PlayPipe[0]);
+            if (cur.length == 0) throw new IOException("SMB file closed");
+            int start = Math.floorMod(rr.getAndIncrement(), cur.length);
+            for (int a = 0; a < cur.length; a++) {
+                if (isClosed()) throw new IOException("SMB file closed");
+                PlayPipe pipe = cur[(start + a) % cur.length];
                 if (pipe.lock.tryLock()) {
                     try {
+                        if (isClosed()) throw new IOException("SMB file closed");
                         return pipe.readAt(offset, buf, off, len, chunkMax);
                     } finally {
                         pipe.lock.unlock();
                     }
                 }
             }
-            PlayPipe pipe = cur.get(start);
+            PlayPipe pipe = cur[start];
             pipe.lock.lock();
             try {
+                if (isClosed()) throw new IOException("SMB file closed");
                 return pipe.readAt(offset, buf, off, len, chunkMax);
             } finally {
                 pipe.lock.unlock();
