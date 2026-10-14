@@ -61,6 +61,7 @@ private:
     int64_t mOffset;
     int64_t mLength;
     bool mOwnFd;
+    std::thread mWorker;
     std::atomic<bool> mStarted;
     std::atomic<bool> mStop;
     std::atomic<int64_t> mClockT0Us;

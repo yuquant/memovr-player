@@ -1,6 +1,11 @@
 cmake_minimum_required(VERSION 3.18.1)
 project(osv_vr_player)
 
+if(NOT DEFINED VR_PLATFORM)
+    set(VR_PLATFORM "PICO")
+endif()
+message(STATUS "VR_PLATFORM=${VR_PLATFORM}")
+
 set(APP_GLUE_DIR ${ANDROID_NDK}/sources/android/native_app_glue)
 include_directories(${APP_GLUE_DIR})
 add_library(app-glue STATIC ${APP_GLUE_DIR}/android_native_app_glue.c)
@@ -19,7 +24,7 @@ list(FILTER LOCAL_SOURCE EXCLUDE REGEX ".*d3d_common.*")
 list(FILTER LOCAL_SOURCE EXCLUDE REGEX ".*platformplugin_win32.*")
 list(FILTER LOCAL_SOURCE EXCLUDE REGEX ".*platformplugin_xlib.*")
 
-LINK_DIRECTORIES(openxr_loader/${ANDROID_ABI})
+# Local OpenXR extras (gfxwrapper, pico stub headers). Quest also uses Khronos prefab headers via the imported target.
 include_directories(openxr_loader/include)
 LINK_DIRECTORIES(build/Oboe/prefab/modules/oboe/libs/android.${ANDROID_ABI})
 include_directories(build/Oboe/prefab/modules/oboe/include)
@@ -40,10 +45,20 @@ target_compile_options(player PRIVATE
         $<$<COMPILE_LANGUAGE:CXX>:-O2 -fexceptions -frtti>
         $<$<COMPILE_LANGUAGE:C>:-O2>)
 
+if(VR_PLATFORM STREQUAL "QUEST")
+    find_package(OpenXR REQUIRED CONFIG)
+    target_compile_definitions(player PRIVATE VR_PLATFORM_QUEST=1)
+    set(OPENXR_LIB OpenXR::openxr_loader)
+else()
+    LINK_DIRECTORIES(openxr_loader/${ANDROID_ABI})
+    target_compile_definitions(player PRIVATE VR_PLATFORM_PICO=1)
+    set(OPENXR_LIB openxr_loader)
+endif()
+
 target_link_libraries(
         player
         oboe
-        openxr_loader
+        ${OPENXR_LIB}
         android
         mediandk
         EGL

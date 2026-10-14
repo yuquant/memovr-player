@@ -4,6 +4,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include <fcntl.h>
+#include <errno.h>
 #include <chrono>
 #include <cstring>
 #include <string>
@@ -42,7 +43,6 @@ static bool IsHttpUrl(const char* source) {
 
 CPlayer::~CPlayer() {
     stop();
-    std::this_thread::sleep_for(std::chrono::milliseconds(50));
     if (mProbeExtractor) {
         AMediaExtractor_delete(mProbeExtractor);
         mProbeExtractor = nullptr;
@@ -56,12 +56,18 @@ bool CPlayer::setDataSource(const char* source, int32_t& videoWidth, int32_t& vi
         return openExtractorUrl(source, videoWidth, videoHeight);
     }
     struct stat st {};
-    if (stat(source, &st) < 0) return false;
+    if (stat(source, &st) < 0) {
+        Log::Write(Log::Level::Error, Fmt("stat(%s) failed errno=%d", source, errno));
+        return false;
+    }
     mUrl.clear();
     if (mFd >= 0 && mOwnFd) close(mFd);
     mFd = open(source, O_RDONLY);
     mOwnFd = true;
-    if (mFd < 0) return false;
+    if (mFd < 0) {
+        Log::Write(Log::Level::Error, Fmt("open(%s) failed errno=%d", source, errno));
+        return false;
+    }
     return openExtractor(mFd, 0, st.st_size, videoWidth, videoHeight);
 }
 
@@ -172,7 +178,14 @@ void CPlayer::togglePause() {
 
 bool CPlayer::start(ANativeWindow* leftWin, ANativeWindow* rightWin, VideoSurfaceSync* sync) {
     if (mStarted.exchange(true)) return true;
-    if (!leftWin && !rightWin) return false;
+    if (!leftWin && !rightWin) {
+        mStarted = false;
+        return false;
+    }
+    if (mWorker.joinable()) {
+        mStop = true;
+        mWorker.join();
+    }
     mSync = sync;
     mStop = false;
     mClockOn = false;
@@ -180,7 +193,9 @@ bool CPlayer::start(ANativeWindow* leftWin, ANativeWindow* rightWin, VideoSurfac
         AMediaExtractor_delete(mProbeExtractor);
         mProbeExtractor = nullptr;
     }
-    std::thread([this, leftWin, rightWin]() { runStereo(leftWin, rightWin); }).detach();
+    // Must be joinable: Quest cannot open a second HEVC pair until this thread
+    // has stopped and deleted both decoders.
+    mWorker = std::thread([this, leftWin, rightWin]() { runStereo(leftWin, rightWin); });
     return true;
 }
 
@@ -192,6 +207,10 @@ bool CPlayer::stop() {
         audio->flush();
         audio->stop();
     }
+    if (mWorker.joinable()) {
+        mWorker.join();
+    }
+    mStarted.store(false);
     return true;
 }
 

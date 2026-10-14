@@ -86,11 +86,28 @@ public final class SmbStreamingSession {
         // Hide soon after the decoder stops waiting on network
         if (age < 350_000_000L) return true;
         sBuffering.set(false);
+        publishHud();
         return false;
     }
 
     public static float getSpeedMBps() {
         return sSpeedX100.get() / 100.f;
+    }
+
+    private static volatile android.content.Context sAppCtx;
+
+    private static void publishHud() {
+        android.content.Context ctx = sAppCtx;
+        if (ctx == null) return;
+        try {
+            ctx.getApplicationContext()
+                    .getSharedPreferences("osv_hud", android.content.Context.MODE_PRIVATE)
+                    .edit()
+                    .putBoolean("buf", sBuffering.get())
+                    .putFloat("mbps", sSpeedX100.get() / 100.f)
+                    .apply();
+        } catch (Exception ignored) {
+        }
     }
 
     private static void noteNetworkFetch(int bytes) {
@@ -116,6 +133,7 @@ public final class SmbStreamingSession {
                 sSpeedX100.set((int) Math.round(mbps * 100.0));
             }
         }
+        publishHud();
     }
 
     public static synchronized void releaseCurrent() {
@@ -127,11 +145,15 @@ public final class SmbStreamingSession {
         sSpeedX100.set(0);
         sWindowStartNs = 0;
         sWindowBytes = 0;
+        publishHud();
     }
 
     /** Returns a native fd for the player; keep session alive until {@link #releaseCurrent()}. */
     public static synchronized int start(Context context, BrowserEntry entry, SmbPlayCache playCache)
             throws IOException {
+        if (context != null) {
+            sAppCtx = context.getApplicationContext();
+        }
         releaseCurrent();
         LocalRangeProxy.ContentSource src = SmbRepository.get().openContentSource(entry.path);
         long size = src.length();

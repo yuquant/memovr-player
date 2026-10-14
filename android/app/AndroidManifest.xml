@@ -1,8 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="com.vrcam.osvplayer"
-    android:versionCode="21"
-    android:versionName="0.4.3"
+    android:versionCode="100"
+    android:versionName="1.0.0"
     android:installLocation="auto">
 
     <uses-feature android:glEsVersion="0x00030002" android:required="true" />
@@ -28,6 +28,7 @@
         <activity
             android:name="com.vrcam.osvplayer.LauncherActivity"
             android:exported="true"
+            android:launchMode="singleTask"
             android:theme="@android:style/Theme.Black.NoTitleBar.Fullscreen"
             android:configChanges="screenSize|screenLayout|orientation|keyboardHidden|keyboard|navigation|uiMode|density"
             android:resizeableActivity="true">
@@ -69,13 +70,12 @@
             android:name="com.vrcam.osvplayer.VrActivity"
             android:exported="false"
             android:theme="@android:style/Theme.Black.NoTitleBar.Fullscreen"
-            android:launchMode="singleTask"
+            android:launchMode="standard"
             android:screenOrientation="landscape"
-            android:excludeFromRecents="false"
+            android:excludeFromRecents="true"
             android:configChanges="screenSize|screenLayout|orientation|keyboardHidden|keyboard|navigation|uiMode|density"
             android:resizeableActivity="false">
             <meta-data android:name="android.app.lib_name" android:value="player" />
-            <meta-data android:name="pvr.app.type" android:value="vr" />
         </activity>
     </application>
 </manifest>

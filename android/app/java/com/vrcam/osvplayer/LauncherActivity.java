@@ -14,6 +14,7 @@ import android.os.Bundle;
 import android.os.Environment;
 import android.os.ParcelFileDescriptor;
 import android.provider.OpenableColumns;
+import android.provider.Settings;
 import android.database.Cursor;
 import android.view.Gravity;
 import android.view.KeyEvent;
@@ -37,6 +38,7 @@ import java.util.concurrent.Executors;
 
 public class LauncherActivity extends Activity {
     private static final int REQ_PERM = 1001;
+    private static final int REQ_MANAGE_STORAGE = 1002;
     private static final int MODE_LOCAL = 0;
     private static final int MODE_SMB = 1;
 
@@ -159,6 +161,8 @@ public class LauncherActivity extends Activity {
 
         if (needStoragePermission()) {
             requestPermissions(new String[]{Manifest.permission.READ_EXTERNAL_STORAGE}, REQ_PERM);
+        } else if (needManageStoragePermission()) {
+            promptManageStorage();
         } else {
             onReady();
         }
@@ -285,15 +289,72 @@ public class LauncherActivity extends Activity {
         return false;
     }
 
+    /** Quest / Android 11+: .osv is not a MediaStore type; needs all-files access. */
+    private boolean needManageStoragePermission() {
+        if (Build.VERSION.SDK_INT >= 30) {
+            return !Environment.isExternalStorageManager();
+        }
+        return false;
+    }
+
+    private void promptManageStorage() {
+        mStatus.setText("需要「所有文件访问」权限才能打开本地 .osv，正在打开系统设置…");
+        Toast.makeText(this, "请开启「允许访问所有文件」后返回应用", Toast.LENGTH_LONG).show();
+        try {
+            Intent i = new Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION);
+            i.setData(Uri.parse("package:" + getPackageName()));
+            startActivityForResult(i, REQ_MANAGE_STORAGE);
+        } catch (Exception e) {
+            try {
+                Intent i = new Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION);
+                startActivityForResult(i, REQ_MANAGE_STORAGE);
+            } catch (Exception e2) {
+                mStatus.setText("无法打开权限设置，请在系统设置中允许所有文件访问");
+                onReady();
+            }
+        }
+    }
+
     @Override
     public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults);
-        onReady();
+        if (needManageStoragePermission()) {
+            promptManageStorage();
+        } else {
+            onReady();
+        }
+    }
+
+    @Override
+    protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode == REQ_MANAGE_STORAGE) {
+            if (needManageStoragePermission()) {
+                mStatus.setText("仍无所有文件访问权限，本地 .osv 可能无法打开（SMB 不受影响）");
+            }
+            onReady();
+        }
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        // User may grant all-files access then return via Quest home / back.
+        if (mPendingUri != null && !needStoragePermission() && !needManageStoragePermission()) {
+            Uri pending = mPendingUri;
+            mPendingUri = null;
+            playUri(pending);
+        }
     }
 
     private void onReady() {
         if (mPendingUri != null) {
+            if (needManageStoragePermission()) {
+                mStatus.setText("缺少所有文件访问权限，无法打开本地文件");
+                return;
+            }
             playUri(mPendingUri);
+            mPendingUri = null;
             return;
         }
         restoreBrowseState();
@@ -898,15 +959,23 @@ public class LauncherActivity extends Activity {
 
     private void playPath(String path) {
         SmbStreamingSession.releaseCurrent();
-        VrActivity.videoPath = path;
-        VrActivity.videoFd = -1;
-        startVr();
+        // Quest / scoped storage: prefer a read-only FD for MediaExtractor.
+        try {
+            File f = new File(path);
+            if (f.isFile()) {
+                ParcelFileDescriptor pfd =
+                        ParcelFileDescriptor.open(f, ParcelFileDescriptor.MODE_READ_ONLY);
+                startVr(path, pfd.detachFd());
+                return;
+            }
+        } catch (Exception e) {
+            android.util.Log.w("OsvLauncher", "open FD failed for " + path + ": " + e.getMessage());
+        }
+        startVr(path, -1);
     }
 
     private void playFd(String displayName, int fd) {
-        VrActivity.videoPath = displayName != null ? displayName : "";
-        VrActivity.videoFd = fd;
-        startVr();
+        startVr(displayName != null ? displayName : "", fd);
     }
 
     private void playUri(Uri uri) {
@@ -921,9 +990,7 @@ public class LauncherActivity extends Activity {
                 Toast.makeText(this, "无法打开文件", Toast.LENGTH_LONG).show();
                 return;
             }
-            VrActivity.videoPath = queryDisplayName(uri);
-            VrActivity.videoFd = pfd.detachFd();
-            startVr();
+            startVr(queryDisplayName(uri), pfd.detachFd());
         } catch (Exception e) {
             Toast.makeText(this, "打开失败: " + e.getMessage(), Toast.LENGTH_LONG).show();
         }
@@ -962,9 +1029,11 @@ public class LauncherActivity extends Activity {
         return null;
     }
 
-    private void startVr() {
+    private void startVr(String path, int fd) {
+        VrActivity.videoPath = path != null ? path : "";
+        VrActivity.videoFd = fd;
         Intent intent = new Intent(this, VrActivity.class);
-        intent.putExtra("video_path", VrActivity.videoPath);
+        intent.putExtra(VrActivity.EXTRA_VIDEO_PATH, VrActivity.videoPath);
         startActivity(intent);
     }
 
@@ -972,5 +1041,14 @@ public class LauncherActivity extends Activity {
     protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
         setIntent(intent);
+        SmbStreamingSession.releaseCurrent();
+        Uri uri = intent.getData();
+        if (uri != null && Intent.ACTION_VIEW.equals(intent.getAction())) {
+            playUri(uri);
+            return;
+        }
+        if (mFileList != null) {
+            reload();
+        }
     }
 }

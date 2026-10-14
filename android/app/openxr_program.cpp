@@ -523,56 +523,81 @@ struct OpenXrProgram : IOpenXrProgram {
         CHECK_XRCMD(xrStringToPath(m_instance, "/user/hand/left/input/x/click", &XClickPath[Side::LEFT]));
         CHECK_XRCMD(xrStringToPath(m_instance, "/user/hand/left/input/y/click", &YClickPath[Side::LEFT]));
 
-        CHECK_XRCMD(xrStringToPath(m_instance, "/user/hand/left/input/back/click", &menuPath[Side::LEFT]));
-        CHECK_XRCMD(xrStringToPath(m_instance, "/user/hand/right/input/back/click", &menuPath[Side::RIGHT]));
+        // Pico: back/click; Quest Touch: menu/click (left only).
+        XrPath picoMenuPath[Side::COUNT];
+        XrPath oculusMenuPath;
+        CHECK_XRCMD(xrStringToPath(m_instance, "/user/hand/left/input/back/click", &picoMenuPath[Side::LEFT]));
+        CHECK_XRCMD(xrStringToPath(m_instance, "/user/hand/right/input/back/click", &picoMenuPath[Side::RIGHT]));
+        CHECK_XRCMD(xrStringToPath(m_instance, "/user/hand/left/input/menu/click", &oculusMenuPath));
+        menuPath[Side::LEFT] = picoMenuPath[Side::LEFT];
+        menuPath[Side::RIGHT] = picoMenuPath[Side::RIGHT];
 
         CHECK_XRCMD(xrStringToPath(m_instance, "/user/hand/left/output/haptic", &hapticPath[Side::LEFT]));
         CHECK_XRCMD(xrStringToPath(m_instance, "/user/hand/right/output/haptic", &hapticPath[Side::RIGHT]));
 
-        // Suggest bindings for the PICO Controller.
-        {
-            XrPath picoMixedRealityInteractionProfilePath;
-            CHECK_XRCMD(xrStringToPath(m_instance, "/interaction_profiles/pico/neo3_controller", &picoMixedRealityInteractionProfilePath));
-            std::vector<XrActionSuggestedBinding> bindings{{{m_input.joystickClickAction, thumbstickClickPath[Side::LEFT]},
-                                                            {m_input.joystickClickAction, thumbstickClickPath[Side::RIGHT]},
-                                                            {m_input.joystickTouchAction, thumbstickTouchPath[Side::LEFT]},
-                                                            {m_input.joystickTouchAction, thumbstickTouchPath[Side::RIGHT]}, 
-                                                            {m_input.joystickAction, thumbstickPosPath[Side::LEFT]},
-                                                            {m_input.joystickAction, thumbstickPosPath[Side::RIGHT]},
-
-                                                            {m_input.triggerAction, triggerValuePath[Side::LEFT]},
-                                                            {m_input.triggerAction, triggerValuePath[Side::RIGHT]},
-                                                            {m_input.triggerTouchAction, triggerTouchPath[Side::LEFT]},
-                                                            {m_input.triggerTouchAction, triggerTouchPath[Side::RIGHT]},
-                                                            
-                                                            {m_input.gripClickAction, squeezeClickPath[Side::LEFT]},
-                                                            {m_input.gripClickAction, squeezeClickPath[Side::RIGHT]},
-                                                            {m_input.gripValueAction, squeezeValuePath[Side::LEFT]},
-                                                            {m_input.gripValueAction, squeezeValuePath[Side::RIGHT]},
-
-                                                            {m_input.poseAction, posePath[Side::LEFT]},
-                                                            {m_input.poseAction, posePath[Side::RIGHT]},
-                                                            {m_input.aimAction, aimPath[Side::LEFT]},
-                                                            {m_input.aimAction, aimPath[Side::RIGHT]},
-
-                                                            {m_input.AAction, AClickPath[Side::RIGHT]},
-                                                            {m_input.BAction, BClickPath[Side::RIGHT]},
-                                                            {m_input.XAction, XClickPath[Side::LEFT]},
-                                                            {m_input.YAction, YClickPath[Side::LEFT]},
-
-                                                            {m_input.menuAction, menuPath[Side::LEFT]},
-                                                            {m_input.menuAction, menuPath[Side::RIGHT]},
-                                                        {m_input.vibrateAction, hapticPath[Side::LEFT]},
-                                                        {m_input.vibrateAction, hapticPath[Side::RIGHT]},
-                                                        {m_input.triggerAction, triggerValuePath[Side::LEFT]},
-                                                        {m_input.triggerAction, triggerValuePath[Side::RIGHT]} }};
-
+        // Unsupported profiles return XR_ERROR_PATH_UNSUPPORTED (e.g. Pico profile on Quest).
+        auto suggestBindings = [&](const char* profilePath, const std::vector<XrActionSuggestedBinding>& bindings) -> bool {
+            XrPath profile;
+            CHECK_XRCMD(xrStringToPath(m_instance, profilePath, &profile));
             XrInteractionProfileSuggestedBinding suggestedBindings{XR_TYPE_INTERACTION_PROFILE_SUGGESTED_BINDING};
-            suggestedBindings.interactionProfile = picoMixedRealityInteractionProfilePath;
+            suggestedBindings.interactionProfile = profile;
             suggestedBindings.suggestedBindings = bindings.data();
             suggestedBindings.countSuggestedBindings = (uint32_t)bindings.size();
-            CHECK_XRCMD(xrSuggestInteractionProfileBindings(m_instance, &suggestedBindings));
+            const XrResult res = xrSuggestInteractionProfileBindings(m_instance, &suggestedBindings);
+            if (XR_FAILED(res)) {
+                Log::Write(Log::Level::Warning,
+                           Fmt("Skip interaction profile %s: %s", profilePath, to_string(res)));
+                return false;
+            }
+            Log::Write(Log::Level::Info, Fmt("Suggested interaction profile %s", profilePath));
+            return true;
+        };
+
+        // Shared core bindings (valid on both Pico neo3 and Oculus Touch).
+        const std::vector<XrActionSuggestedBinding> sharedCore = {
+            {m_input.joystickClickAction, thumbstickClickPath[Side::LEFT]},
+            {m_input.joystickClickAction, thumbstickClickPath[Side::RIGHT]},
+            {m_input.joystickTouchAction, thumbstickTouchPath[Side::LEFT]},
+            {m_input.joystickTouchAction, thumbstickTouchPath[Side::RIGHT]},
+            {m_input.joystickAction, thumbstickPosPath[Side::LEFT]},
+            {m_input.joystickAction, thumbstickPosPath[Side::RIGHT]},
+            {m_input.triggerAction, triggerValuePath[Side::LEFT]},
+            {m_input.triggerAction, triggerValuePath[Side::RIGHT]},
+            {m_input.triggerTouchAction, triggerTouchPath[Side::LEFT]},
+            {m_input.triggerTouchAction, triggerTouchPath[Side::RIGHT]},
+            {m_input.gripValueAction, squeezeValuePath[Side::LEFT]},
+            {m_input.gripValueAction, squeezeValuePath[Side::RIGHT]},
+            {m_input.poseAction, posePath[Side::LEFT]},
+            {m_input.poseAction, posePath[Side::RIGHT]},
+            {m_input.aimAction, aimPath[Side::LEFT]},
+            {m_input.aimAction, aimPath[Side::RIGHT]},
+            {m_input.AAction, AClickPath[Side::RIGHT]},
+            {m_input.BAction, BClickPath[Side::RIGHT]},
+            {m_input.XAction, XClickPath[Side::LEFT]},
+            {m_input.YAction, YClickPath[Side::LEFT]},
+            {m_input.vibrateAction, hapticPath[Side::LEFT]},
+            {m_input.vibrateAction, hapticPath[Side::RIGHT]},
+        };
+
+        bool anyProfile = false;
+
+        // Pico neo3: squeeze/click + back/click on both hands.
+        {
+            std::vector<XrActionSuggestedBinding> bindings = sharedCore;
+            bindings.push_back({m_input.gripClickAction, squeezeClickPath[Side::LEFT]});
+            bindings.push_back({m_input.gripClickAction, squeezeClickPath[Side::RIGHT]});
+            bindings.push_back({m_input.menuAction, picoMenuPath[Side::LEFT]});
+            bindings.push_back({m_input.menuAction, picoMenuPath[Side::RIGHT]});
+            anyProfile |= suggestBindings("/interaction_profiles/pico/neo3_controller", bindings);
         }
+
+        // Oculus / Meta Touch (Quest 2/3): no squeeze/click; menu on left only.
+        {
+            std::vector<XrActionSuggestedBinding> bindings = sharedCore;
+            bindings.push_back({m_input.menuAction, oculusMenuPath});
+            anyProfile |= suggestBindings("/interaction_profiles/oculus/touch_controller", bindings);
+        }
+        CHECK_MSG(anyProfile, "No controller interaction profile accepted by runtime");
 
         XrActionSpaceCreateInfo actionSpaceInfo{XR_TYPE_ACTION_SPACE_CREATE_INFO};
         actionSpaceInfo.action = m_input.poseAction;
@@ -684,15 +709,23 @@ struct OpenXrProgram : IOpenXrProgram {
             // Create a swapchain for each view.
             for (uint32_t i = 0; i < viewCount; i++) {
                 const XrViewConfigurationView& vp = m_configViews[i];
-                // Pico 4 native is 2160x2160; OpenXR recommended is ~1504. Aim for native.
+                // Aim near panel native res: Pico 4 ~2160, Quest 3 ~2064x2208. Cap by maxImageRect*.
                 uint32_t width = vp.recommendedImageRectWidth;
                 uint32_t height = vp.recommendedImageRectHeight;
                 if (vp.maxImageRectWidth > 0) {
+#if defined(VR_PLATFORM_QUEST)
+                    uint32_t target = std::max(width * 3u / 2u, 2064u);
+#else
                     uint32_t target = std::max(width * 3u / 2u, 2160u);
+#endif
                     width = std::min(vp.maxImageRectWidth, target);
                 }
                 if (vp.maxImageRectHeight > 0) {
+#if defined(VR_PLATFORM_QUEST)
+                    uint32_t target = std::max(height * 3u / 2u, 2208u);
+#else
                     uint32_t target = std::max(height * 3u / 2u, 2160u);
+#endif
                     height = std::min(vp.maxImageRectHeight, target);
                 }
                 Log::Write(Log::Level::Info,
@@ -812,15 +845,23 @@ struct OpenXrProgram : IOpenXrProgram {
                 CHECK_XRCMD(xrEndSession(m_session))
                 break;
             }
+            case XR_SESSION_STATE_FOCUSED: {
+                m_hadFocusedSession = true;
+                break;
+            }
             case XR_SESSION_STATE_EXITING: {
-                *exitRenderLoop = true;
-                // Do not attempt to restart because user closed this session.
-                *requestRestart = false;
+                // Quest may emit EXITING during 2D→immersive handoff before we
+                // ever gain focus. Ignoring that avoids an instant flash-exit.
+                if (m_hadFocusedSession || m_requestExit) {
+                    *exitRenderLoop = true;
+                    *requestRestart = false;
+                } else {
+                    Log::Write(Log::Level::Warning, "Ignoring XR_SESSION_STATE_EXITING before focus");
+                }
                 break;
             }
             case XR_SESSION_STATE_LOSS_PENDING: {
                 *exitRenderLoop = true;
-                // Poll for a new instance.
                 *requestRestart = true;
                 break;
             }
@@ -1199,6 +1240,8 @@ struct OpenXrProgram : IOpenXrProgram {
         m_sessionRunning = false;
     }
 
+    bool IsUserExitRequested() const override { return m_requestExit; }
+
    private:
     Options m_options;
     std::shared_ptr<IPlatformPlugin> m_platformPlugin;
@@ -1218,6 +1261,7 @@ struct OpenXrProgram : IOpenXrProgram {
     XrSessionState m_sessionState{XR_SESSION_STATE_UNKNOWN};
     bool m_sessionRunning{false};
     bool m_requestExit{false};
+    bool m_hadFocusedSession{false};
 
     XrEventDataBuffer m_eventDataBuffer;
     InputState m_input;

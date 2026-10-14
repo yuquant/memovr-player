@@ -40,6 +40,9 @@ struct IOpenXrProgram {
 
     // Stop playback and request leaving VR (B button / back).
     virtual void RequestExitPlayback() = 0;
+
+    // True after B / back asked to leave (vs system session EXITING).
+    virtual bool IsUserExitRequested() const = 0;
 };
 
 struct Swapchain {

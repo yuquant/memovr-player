@@ -23,7 +23,6 @@ bool UpdateOptionsFromSystemProperties(Options& options) {
     if (__system_property_get("debug.xr.graphicsPlugin", value) != 0) {
         options.GraphicsPlugin = value;
     }
-    // Check for required parameters.
     if (options.GraphicsPlugin.empty()) {
         Log::Write(Log::Level::Warning, "GraphicsPlugin Default OpenGLES");
         options.GraphicsPlugin = "OpenGLES";
@@ -65,70 +64,57 @@ static void CallExitToLauncher(ANativeActivity* activity) {
     }
 }
 
-/**
- * Process the next main command.
- */
-static void app_handle_cmd(struct android_app* app, int32_t cmd) {
-    AndroidAppState* appState = (AndroidAppState*)app->userData;
-    switch (cmd) {
-        // There is no APP_CMD_CREATE. The ANativeActivity creates the
-        // application thread from onCreate(). The application thread
-        // then calls android_main().
-        case APP_CMD_START: {
-            Log::Write(Log::Level::Info, "    APP_CMD_START");
-            Log::Write(Log::Level::Info, "onStart()");
+static void PumpEvents(android_app* app) {
+    for (;;) {
+        int events;
+        struct android_poll_source* source;
+        if (ALooper_pollAll(0, nullptr, &events, (void**)&source) < 0) {
             break;
         }
-        case APP_CMD_RESUME: {
-            Log::Write(Log::Level::Info, "onResume()");
-            Log::Write(Log::Level::Info, "    APP_CMD_RESUME");
-            appState->Resumed = true;
-            break;
-        }
-        case APP_CMD_PAUSE: {
-            Log::Write(Log::Level::Info, "onPause()");
-            Log::Write(Log::Level::Info, "    APP_CMD_PAUSE");
-            appState->Resumed = false;
-            break;
-        }
-        case APP_CMD_STOP: {
-            Log::Write(Log::Level::Info, "onStop()");
-            Log::Write(Log::Level::Info, "    APP_CMD_STOP");
-            break;
-        }
-        case APP_CMD_DESTROY: {
-            Log::Write(Log::Level::Info, "onDestroy()");
-            Log::Write(Log::Level::Info, "    APP_CMD_DESTROY");
-            appState->NativeWindow = NULL;
-            break;
-        }
-        case APP_CMD_INIT_WINDOW: {
-            Log::Write(Log::Level::Info, "surfaceCreated()");
-            Log::Write(Log::Level::Info, "    APP_CMD_INIT_WINDOW");
-            appState->NativeWindow = app->window;
-            break;
-        }
-        case APP_CMD_TERM_WINDOW: {
-            Log::Write(Log::Level::Info, "surfaceDestroyed()");
-            Log::Write(Log::Level::Info, "    APP_CMD_TERM_WINDOW");
-            appState->NativeWindow = NULL;
-            break;
+        if (source != nullptr) {
+            source->process(app, source);
         }
     }
 }
 
-/**
- * This is the main entry point of a native application that is using
- * android_native_app_glue.  It runs in its own thread, with its own
- * event loop for receiving input events and doing other things.
- */
+static void app_handle_cmd(struct android_app* app, int32_t cmd) {
+    AndroidAppState* appState = (AndroidAppState*)app->userData;
+    switch (cmd) {
+        case APP_CMD_START:
+            Log::Write(Log::Level::Info, "    APP_CMD_START / onStart()");
+            break;
+        case APP_CMD_RESUME:
+            Log::Write(Log::Level::Info, "    APP_CMD_RESUME / onResume()");
+            appState->Resumed = true;
+            break;
+        case APP_CMD_PAUSE:
+            Log::Write(Log::Level::Info, "    APP_CMD_PAUSE / onPause()");
+            appState->Resumed = false;
+            break;
+        case APP_CMD_STOP:
+            Log::Write(Log::Level::Info, "    APP_CMD_STOP / onStop()");
+            break;
+        case APP_CMD_DESTROY:
+            Log::Write(Log::Level::Info, "    APP_CMD_DESTROY / onDestroy()");
+            appState->NativeWindow = NULL;
+            break;
+        case APP_CMD_INIT_WINDOW:
+            Log::Write(Log::Level::Info, "    APP_CMD_INIT_WINDOW / surfaceCreated()");
+            appState->NativeWindow = app->window;
+            break;
+        case APP_CMD_TERM_WINDOW:
+            Log::Write(Log::Level::Info, "    APP_CMD_TERM_WINDOW / surfaceDestroyed()");
+            appState->NativeWindow = NULL;
+            break;
+    }
+}
+
 void android_main(struct android_app* app) {
     try {
         JNIEnv* Env;
         app->activity->vm->AttachCurrentThread(&Env, nullptr);
 
         AndroidAppState appState = {};
-
         app->userData = &appState;
         app->onAppCmd = app_handle_cmd;
 
@@ -164,15 +150,10 @@ void android_main(struct android_app* app) {
         bool requestRestart = false;
         bool exitRenderLoop = false;
 
-        // Create platform-specific implementation.
         std::shared_ptr<IPlatformPlugin> platformPlugin = CreatePlatformPlugin(options, data);
-        // Create graphics API implementation.
         std::shared_ptr<IGraphicsPlugin> graphicsPlugin = CreateGraphicsPlugin(options, platformPlugin);
-
-        // Initialize the OpenXR program.
         std::shared_ptr<IOpenXrProgram> program = CreateOpenXrProgram(options, platformPlugin, graphicsPlugin);
 
-        // Initialize the loader for this platform
         PFN_xrInitializeLoaderKHR initializeLoader = nullptr;
         if (XR_SUCCEEDED(xrGetInstanceProcAddr(XR_NULL_HANDLE, "xrInitializeLoaderKHR", (PFN_xrVoidFunction*)(&initializeLoader)))) {
             XrLoaderInitInfoAndroidKHR loaderInitInfoAndroid;
@@ -184,37 +165,52 @@ void android_main(struct android_app* app) {
             initializeLoader((const XrLoaderInitInfoBaseHeaderKHR*)&loaderInitInfoAndroid);
         }
 
+        // Quest: creating the XR session before onResume makes the compositor
+        // reject focus ("Activity is not yet in the ready state") and the
+        // activity is immediately paused — looks like a crash/flash-exit.
+        Log::Write(Log::Level::Info, "waiting for activity resume before XR session");
+        while (app->destroyRequested == 0 && !appState.Resumed) {
+            int events;
+            struct android_poll_source* source;
+            if (ALooper_pollAll(-1, nullptr, &events, (void**)&source) < 0) {
+                break;
+            }
+            if (source != nullptr) {
+                source->process(app, source);
+            }
+        }
+        if (app->destroyRequested != 0) {
+            app->activity->vm->DetachCurrentThread();
+            return;
+        }
+        Log::Write(Log::Level::Info, "activity resumed — creating XR session");
+
         program->CreateInstance();
         program->InitializeSystem();
         program->InitializeSession();
         program->CreateSwapchains();
-        program->StartPlayer();
-        
+        if (!program->StartPlayer()) {
+            Log::Write(Log::Level::Error, "StartPlayer failed — finishing activity");
+            ANativeActivity_finish(app->activity);
+        }
+
         bool activityFinishRequested = false;
         auto exitSince = std::chrono::steady_clock::time_point{};
         while (app->destroyRequested == 0) {
-            // Read all pending events.
-            for (;;) {
-                int events;
-                struct android_poll_source* source;
-                // If the timeout is zero, returns immediately without blocking.
-                // If the timeout is negative, waits indefinitely until an event appears.
-                const int timeoutMilliseconds = (!appState.Resumed && !program->IsSessionRunning() && app->destroyRequested == 0) ? -1 : 0;
-                if (ALooper_pollAll(timeoutMilliseconds, nullptr, &events, (void**)&source) < 0) {
-                    break;
-                }
-
-                // Process this event.
-                if (source != nullptr) {
-                    source->process(app, source);
-                }
-            }
+            PumpEvents(app);
 
             program->PollEvents(&exitRenderLoop, &requestRestart);
 
             if (exitRenderLoop && !requestRestart && !activityFinishRequested) {
+                const bool userExit = program->IsUserExitRequested();
                 program->RequestExitPlayback();
-                CallExitToLauncher(app->activity);
+                if (userExit) {
+                    CallExitToLauncher(app->activity);
+                } else {
+                    // System/session teardown (e.g. focus loss) — just finish VR.
+                    Log::Write(Log::Level::Info, "XR session exiting without user request");
+                    ANativeActivity_finish(app->activity);
+                }
                 activityFinishRequested = true;
                 exitSince = std::chrono::steady_clock::now();
             }
@@ -223,7 +219,6 @@ void android_main(struct android_app* app) {
                 const auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
                     std::chrono::steady_clock::now() - exitSince).count();
                 if (elapsedMs > 2000 && app->destroyRequested == 0) {
-                    // Last resort if Activity did not destroy itself.
                     Log::Write(Log::Level::Error, "force finish after exit timeout");
                     ANativeActivity_finish(app->activity);
                 }
@@ -231,23 +226,21 @@ void android_main(struct android_app* app) {
                 continue;
             }
 
-            if (!program->IsSessionRunning()) {
-                // Throttle loop since xrWaitFrame won't be called.
-                std::this_thread::sleep_for(std::chrono::milliseconds(250));
+            if (!appState.Resumed || !program->IsSessionRunning()) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(50));
                 continue;
             }
 
             program->PollActions();
             program->RenderFrame();
         }
+        program.reset();
+        graphicsPlugin.reset();
+        platformPlugin.reset();
         app->activity->vm->DetachCurrentThread();
-    }
-    catch (const std::exception &ex)
-    {
+    } catch (const std::exception& ex) {
         Log::Write(Log::Level::Error, ex.what());
-    }
-    catch (...)
-    {
+    } catch (...) {
         Log::Write(Log::Level::Error, "Unknown Error");
     }
 }

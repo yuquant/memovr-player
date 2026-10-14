@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <application>
+        <activity android:name="com.vrcam.osvplayer.VrActivity">
+            <meta-data android:name="pvr.app.type" android:value="vr" />
+        </activity>
+    </application>
+</manifest>

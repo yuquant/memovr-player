@@ -3,7 +3,7 @@
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $MyInvocation.MyCommand.Path
 $env:JAVA_HOME = 'C:\Program Files\Microsoft\jdk-17.0.20.101-hotspot'
-$env:ANDROID_SDK_ROOT = 'D:\Android\Sdk'
+$env:ANDROID_SDK_ROOT = 'C:\Android\Sdk'
 $adb = Join-Path $env:ANDROID_SDK_ROOT 'platform-tools\adb.exe'
 $apk = Join-Path $root 'OSV-VR-Player.apk'
 
@@ -11,10 +11,17 @@ if (-not (Test-Path $adb)) {
     throw "adb not found: $adb"
 }
 
+$flavor = if ($env:VR_FLAVOR) { $env:VR_FLAVOR } else { 'pico' }
+$assembleTask = "assemble$($flavor.Substring(0,1).ToUpper() + $flavor.Substring(1))Debug"
+$builtApk = Join-Path $root "android\build\outputs\apk\$flavor\debug\OsvVrPlayer-$flavor-debug.apk"
+
 Set-Location (Join-Path $root 'android')
-& .\gradlew.bat assembleDebug --no-daemon
+& .\gradlew.bat $assembleTask --no-daemon
 if ($LASTEXITCODE -ne 0) { throw "gradle build failed" }
-Copy-Item -Force 'build\outputs\apk\debug\OsvVrPlayer-debug.apk' $apk
+if (-not (Test-Path $builtApk)) {
+    throw "APK not found: $builtApk"
+}
+Copy-Item -Force $builtApk $apk
 
 $devices = & $adb devices
 $ready = $devices | Select-String -Pattern 'device$'
