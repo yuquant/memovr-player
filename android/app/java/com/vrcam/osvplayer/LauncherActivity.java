@@ -1041,9 +1041,11 @@ public class LauncherActivity extends Activity {
     protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
         setIntent(intent);
-        SmbStreamingSession.releaseCurrent();
+        // Do NOT release SMB here — VrActivity.onStop owns teardown. Releasing
+        // early races with the still-stopping decoder and can wedge the next open.
         Uri uri = intent.getData();
         if (uri != null && Intent.ACTION_VIEW.equals(intent.getAction())) {
+            SmbStreamingSession.releaseCurrent();
             playUri(uri);
             return;
         }

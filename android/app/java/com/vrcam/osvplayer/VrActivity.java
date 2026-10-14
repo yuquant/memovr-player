@@ -50,22 +50,30 @@ public class VrActivity extends NativeActivity {
 
     @Override
     protected void onStop() {
-        // Native player is paused/stopping; safe to drop streaming pipes.
-        try {
-            SmbStreamingSession.releaseCurrent();
-        } catch (Exception ignored) {
-        }
+        // Detach THIS playback's session, then close it in the background.
+        // Must not call releaseCurrent() later on a worker — that can tear down
+        // the next video's session (silent audio / dead stream).
         videoFd = -1;
+        final SmbStreamingSession ending = SmbStreamingSession.detachCurrent();
+        if (ending != null) {
+            new Thread(() -> {
+                try {
+                    SmbStreamingSession.releaseSession(ending);
+                } catch (Exception ignored) {
+                }
+            }, "osv-smb-rel").start();
+        }
         super.onStop();
     }
 
     @Override
     protected void onDestroy() {
+        videoFd = -1;
+        // onStop usually already detached; only release if still current (edge paths).
         try {
             SmbStreamingSession.releaseCurrent();
         } catch (Exception ignored) {
         }
-        videoFd = -1;
         super.onDestroy();
     }
 

@@ -42,7 +42,7 @@ public final class SmbRepository {
     private static final String TAG = "OsvSmb";
     private static final SmbRepository INSTANCE = new SmbRepository();
     /** Extra TCP pipes opened after the first (does not block start). */
-    private static final int EXTRA_PLAY_PIPES = 2;
+    private static final int EXTRA_PLAY_PIPES = 3;
     private static final long BIG_FILE_FOR_MULTI_PIPE = 32L * 1024 * 1024;
 
     public static SmbRepository get() {
@@ -67,7 +67,7 @@ public final class SmbRepository {
     private volatile int playMaxReadSize = 8 * 1024 * 1024;
     /** Config that successfully opened a play pipe (reused for lazy extras). */
     private volatile SmbConfig playPipeConfig;
-    private final ExecutorService pipeExpandPool = Executors.newFixedThreadPool(2, r -> {
+    private final ExecutorService pipeExpandPool = Executors.newFixedThreadPool(3, r -> {
         Thread t = new Thread(r, "osv-smb-pipe");
         t.setDaemon(true);
         return t;
@@ -490,10 +490,12 @@ public final class SmbRepository {
         }
 
         void close() {
+            // Socket first: unblock any thread stuck in file.read() without taking
+            // lock (taking lock here deadlocks with that reader and wedges reopen).
+            try { connection.close(); } catch (Exception ignored) {}
             try { file.close(); } catch (Exception ignored) {}
             try { share.close(); } catch (Exception ignored) {}
             try { session.close(); } catch (Exception ignored) {}
-            try { connection.close(); } catch (Exception ignored) {}
             try { client.close(); } catch (Exception ignored) {}
         }
     }
@@ -535,14 +537,23 @@ public final class SmbRepository {
         public int readAt(long offset, byte[] buf, int off, int len) throws IOException {
             if (isClosed()) throw new IOException("SMB file closed");
             if (len <= 0) return 0;
-            // Snapshot — CopyOnWriteArrayList iterator is safe if close() clears concurrently
-            PlayPipe[] cur = pipes.toArray(new PlayPipe[0]);
-            if (cur.length == 0) throw new IOException("SMB file closed");
-            int start = Math.floorMod(rr.getAndIncrement(), cur.length);
-            for (int a = 0; a < cur.length; a++) {
-                if (isClosed()) throw new IOException("SMB file closed");
-                PlayPipe pipe = cur[(start + a) % cur.length];
-                if (pipe.lock.tryLock()) {
+            long deadline = System.nanoTime() + 8_000_000_000L;
+            while (!isClosed()) {
+                PlayPipe[] cur = pipes.toArray(new PlayPipe[0]);
+                if (cur.length == 0) throw new IOException("SMB file closed");
+                int start = Math.floorMod(rr.getAndIncrement(), cur.length);
+                // Prefer idle pipes; never unbounded lock() — exit must not hang forever
+                for (int a = 0; a < cur.length; a++) {
+                    if (isClosed()) throw new IOException("SMB file closed");
+                    PlayPipe pipe = cur[(start + a) % cur.length];
+                    boolean got;
+                    try {
+                        got = pipe.lock.tryLock(40, TimeUnit.MILLISECONDS);
+                    } catch (InterruptedException ie) {
+                        Thread.currentThread().interrupt();
+                        throw new IOException("interrupted");
+                    }
+                    if (!got) continue;
                     try {
                         if (isClosed()) throw new IOException("SMB file closed");
                         return pipe.readAt(offset, buf, off, len, chunkMax);
@@ -550,27 +561,24 @@ public final class SmbRepository {
                         pipe.lock.unlock();
                     }
                 }
+                if (System.nanoTime() > deadline) {
+                    throw new IOException("SMB read timeout");
+                }
             }
-            PlayPipe pipe = cur[start];
-            pipe.lock.lock();
-            try {
-                if (isClosed()) throw new IOException("SMB file closed");
-                return pipe.readAt(offset, buf, off, len, chunkMax);
-            } finally {
-                pipe.lock.unlock();
-            }
+            throw new IOException("SMB file closed");
         }
 
         @Override
         public void close() {
             if (!closed.compareAndSet(false, true)) return;
-            for (PlayPipe p : pipes) {
+            PlayPipe[] cur = pipes.toArray(new PlayPipe[0]);
+            pipes.clear();
+            for (PlayPipe p : cur) {
                 try {
                     p.close();
                 } catch (Exception ignored) {
                 }
             }
-            pipes.clear();
         }
     }
 

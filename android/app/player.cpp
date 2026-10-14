@@ -118,12 +118,12 @@ bool CPlayer::scanTracks(int32_t& videoWidth, int32_t& videoHeight) {
     mDurationUs = 0;
     videoWidth = videoHeight = 0;
     size_t n = AMediaExtractor_getTrackCount(mProbeExtractor);
-    Log::Write(Log::Level::Info, Fmt("extractor tracks=%zu", n));
+    Log::Write(Log::Level::Error, Fmt("extractor tracks=%zu", n));
     for (size_t i = 0; i < n; i++) {
         AMediaFormat* format = AMediaExtractor_getTrackFormat(mProbeExtractor, i);
         const char* mime = nullptr;
         AMediaFormat_getString(format, AMEDIAFORMAT_KEY_MIME, &mime);
-        Log::Write(Log::Level::Info, Fmt("track %zu mime=%s", i, mime ? mime : "null"));
+        Log::Write(Log::Level::Error, Fmt("track %zu mime=%s", i, mime ? mime : "null"));
         if (mime && (strstr(mime, "video/hevc") || strstr(mime, "video/h265")) && mHevcCount < 2) {
             mHevcTrack[mHevcCount] = (int32_t)i;
             if (mHevcCount == 0) {
@@ -146,7 +146,9 @@ bool CPlayer::scanTracks(int32_t& videoWidth, int32_t& videoHeight) {
         }
         AMediaFormat_delete(format);
     }
-    Log::Write(Log::Level::Info, Fmt("hevcCount=%d tracks=%d,%d audio=%d durationUs=%lld", mHevcCount, mHevcTrack[0], mHevcTrack[1], mAudioTrack, (long long)mDurationUs.load()));
+    Log::Write(Log::Level::Error, Fmt("hevcCount=%d tracks=%d,%d audio=%d durationUs=%lld",
+                                      mHevcCount, mHevcTrack[0], mHevcTrack[1], mAudioTrack,
+                                      (long long)mDurationUs.load()));
     return mHevcCount > 0;
 }
 
@@ -250,21 +252,55 @@ void CPlayer::runStereo(ANativeWindow* leftWin, ANativeWindow* rightWin) {
         AMediaFormat_getString(af, AMEDIAFORMAT_KEY_MIME, &amime);
         AMediaFormat_getInt32(af, AMEDIAFORMAT_KEY_CHANNEL_COUNT, &audioCh);
         AMediaFormat_getInt32(af, AMEDIAFORMAT_KEY_SAMPLE_RATE, &audioRate);
+        // Some containers omit these until first decode — Oboe rejects 0.
+        if (audioCh <= 0) audioCh = 2;
+        if (audioRate <= 0) audioRate = 48000;
         audioCodec = AMediaCodec_createDecoderByType(amime ? amime : "audio/mp4a-latm");
-        AMediaCodec_configure(audioCodec, af, nullptr, nullptr, 0);
-        AMediaCodec_start(audioCodec);
-        AMediaFormat_delete(af);
-        oboe::AudioStreamBuilder b;
-        b.setDirection(oboe::Direction::Output);
-        b.setPerformanceMode(oboe::PerformanceMode::LowLatency);
-        b.setSharingMode(oboe::SharingMode::Shared);
-        b.setFormat(oboe::AudioFormat::I16);
-        b.setChannelCount(oboe::ChannelCount(audioCh));
-        b.setSampleRate(audioRate);
-        if (b.openStream(audioStream) == oboe::Result::OK) {
-            mActiveAudioStream.store(audioStream.get());
-            audioStream->start();
+        if (!audioCodec) {
+            Log::Write(Log::Level::Error, Fmt("audio decoder create failed mime=%s", amime ? amime : "?"));
+            AMediaFormat_delete(af);
+        } else {
+            media_status_t acfg = AMediaCodec_configure(audioCodec, af, nullptr, nullptr, 0);
+            AMediaFormat_delete(af);
+            if (acfg != AMEDIA_OK) {
+                Log::Write(Log::Level::Error, Fmt("audio codec configure failed %d", acfg));
+                AMediaCodec_delete(audioCodec);
+                audioCodec = nullptr;
+            } else {
+                AMediaCodec_start(audioCodec);
+                oboe::AudioStreamBuilder b;
+                b.setDirection(oboe::Direction::Output);
+                b.setUsage(oboe::Usage::Media);
+                b.setContentType(oboe::ContentType::Movie);
+                b.setPerformanceMode(oboe::PerformanceMode::LowLatency);
+                b.setSharingMode(oboe::SharingMode::Shared);
+                b.setFormat(oboe::AudioFormat::I16);
+                b.setChannelCount(audioCh);
+                b.setSampleRate(audioRate);
+                oboe::Result ar = b.openStream(audioStream);
+                if (ar != oboe::Result::OK) {
+                    Log::Write(Log::Level::Error,
+                               Fmt("oboe LowLatency open failed (%s), retry None",
+                                   oboe::convertToText(ar)));
+                    b.setPerformanceMode(oboe::PerformanceMode::None);
+                    ar = b.openStream(audioStream);
+                }
+                if (ar == oboe::Result::OK) {
+                    mActiveAudioStream.store(audioStream.get());
+                    audioStream->start();
+                    Log::Write(Log::Level::Error,
+                               Fmt("audio ready track=%d ch=%d rate=%d mime=%s",
+                                   mAudioTrack, audioCh, audioRate, amime ? amime : "?"));
+                } else {
+                    Log::Write(Log::Level::Error,
+                               Fmt("oboe open failed (%s) — silent. track=%d ch=%d rate=%d",
+                                   oboe::convertToText(ar), mAudioTrack, audioCh, audioRate));
+                    audioStream.reset();
+                }
+            }
         }
+    } else {
+        Log::Write(Log::Level::Error, "no audio track in container");
     }
 
     AMediaCodec* codecs[2] = {nullptr, nullptr};
@@ -490,27 +526,41 @@ void CPlayer::runStereo(ANativeWindow* leftWin, ANativeWindow* rightWin) {
         }
 
         if (audioCodec && audioStream) {
-            AMediaCodecBufferInfo ainfo{};
-            ssize_t aout = AMediaCodec_dequeueOutputBuffer(audioCodec, &ainfo, 0);
-            if (aout >= 0) {
-                if (!mClockOn.load()) {
-                    AMediaCodec_releaseOutputBuffer(audioCodec, aout, false);
-                } else {
-                    uint8_t* data = AMediaCodec_getOutputBuffer(audioCodec, aout, nullptr);
-                    uint32_t samples = audioCh > 0 ? (uint32_t)(ainfo.size / (audioCh * 2)) : 0;
-                    if (data && samples) {
-                        const float vol = mVolume.load();
-                        if (vol < 0.999f) {
-                            int16_t* pcm = reinterpret_cast<int16_t*>(data);
-                            const size_t n = (size_t)samples * (size_t)std::max(audioCh, 1);
-                            for (size_t i = 0; i < n; i++) {
-                                pcm[i] = (int16_t)(pcm[i] * vol);
-                            }
-                        }
-                        audioStream->write(data, (int32_t)samples, 0);
+            // Drain several audio buffers per loop so SMB/video stalls don't starve PCM.
+            for (int ai = 0; ai < 8; ai++) {
+                AMediaCodecBufferInfo ainfo{};
+                ssize_t aout = AMediaCodec_dequeueOutputBuffer(audioCodec, &ainfo, 0);
+                if (aout == AMEDIACODEC_INFO_OUTPUT_FORMAT_CHANGED) {
+                    AMediaFormat* of = AMediaCodec_getOutputFormat(audioCodec);
+                    int32_t ch = 0, rate = 0;
+                    if (of) {
+                        AMediaFormat_getInt32(of, AMEDIAFORMAT_KEY_CHANNEL_COUNT, &ch);
+                        AMediaFormat_getInt32(of, AMEDIAFORMAT_KEY_SAMPLE_RATE, &rate);
+                        AMediaFormat_delete(of);
+                        if (ch > 0) audioCh = ch;
+                        if (rate > 0) audioRate = rate;
+                        Log::Write(Log::Level::Error, Fmt("audio out format ch=%d rate=%d", audioCh, audioRate));
                     }
-                    AMediaCodec_releaseOutputBuffer(audioCodec, aout, false);
+                    continue;
                 }
+                if (aout < 0) break;
+                uint8_t* data = AMediaCodec_getOutputBuffer(audioCodec, aout, nullptr);
+                const int ch = audioCh > 0 ? audioCh : 2;
+                uint32_t samples = (ainfo.size > 0) ? (uint32_t)(ainfo.size / (ch * 2)) : 0;
+                // Always play PCM — do not wait for video clock. Waiting caused
+                // permanent silence when SMB stalls keep resetting the clock.
+                if (data && samples > 0) {
+                    const float vol = mVolume.load();
+                    if (vol < 0.999f) {
+                        int16_t* pcm = reinterpret_cast<int16_t*>(data);
+                        const size_t n = (size_t)samples * (size_t)ch;
+                        for (size_t i = 0; i < n; i++) {
+                            pcm[i] = (int16_t)(pcm[i] * vol);
+                        }
+                    }
+                    audioStream->write(data, (int32_t)samples, 20 * 1000000);  // 20ms
+                }
+                AMediaCodec_releaseOutputBuffer(audioCodec, aout, false);
             }
         }
 
