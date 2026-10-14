@@ -260,8 +260,9 @@ public final class SmbNetwork {
             private void tuneSocket(Socket s) {
                 try {
                     s.setTcpNoDelay(true);
-                    s.setReceiveBufferSize(2 * 1024 * 1024);
-                    s.setSendBufferSize(512 * 1024);
+                    // Large windows help multi-credit SMB reads on Wi‑Fi
+                    s.setReceiveBufferSize(4 * 1024 * 1024);
+                    s.setSendBufferSize(1024 * 1024);
                     s.setKeepAlive(true);
                 } catch (Exception e) {
                     Log.w(TAG, "tuneSocket: " + e.getMessage());

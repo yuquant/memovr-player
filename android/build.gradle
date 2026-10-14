@@ -31,8 +31,8 @@ android {
         applicationId "com.vrcam.osvplayer"
         minSdkVersion 26
         targetSdkVersion 29
-        versionCode 100
-        versionName "1.0.0"
+        versionCode 101
+        versionName "1.0.1"
 
         shaders {
             glslcArgs.addAll(['-c', '-g'])
@@ -129,7 +129,7 @@ dependencies {
     implementation fileTree(dir: 'openxr_loader', include: ['*.jar','*.aar'])
     // Quest: Khronos OpenXR Android Loader (Meta supports >= 1.0.34)
     questImplementation 'org.khronos.openxr:openxr_loader_for_android:1.1.63'
-    // Open-source SMB2/3 client (Material Files uses 0.11.5 for auth stability)
+    // 0.11.5: auth/open stable on Android (0.14 unsigned-SMB2 path can hang on some NAS/Windows)
     implementation('com.hierynomus:smbj:0.11.5') {
         exclude group: 'org.bouncycastle', module: 'bcprov-jdk15on'
     }

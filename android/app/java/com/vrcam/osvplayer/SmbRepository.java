@@ -6,6 +6,7 @@ import com.hierynomus.msdtyp.AccessMask;
 import com.hierynomus.msfscc.FileAttributes;
 import com.hierynomus.msfscc.fileinformation.FileIdBothDirectoryInformation;
 import com.hierynomus.mssmb2.SMB2CreateDisposition;
+import com.hierynomus.mssmb2.SMB2CreateOptions;
 import com.hierynomus.mssmb2.SMB2ShareAccess;
 import com.hierynomus.smbj.SMBClient;
 import com.hierynomus.smbj.SmbConfig;
@@ -14,7 +15,13 @@ import com.hierynomus.smbj.connection.Connection;
 import com.hierynomus.smbj.session.Session;
 import com.hierynomus.smbj.share.DiskShare;
 
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.locks.ReentrantLock;
 import com.rapid7.client.dcerpc.mssrvs.ServerService;
 import com.rapid7.client.dcerpc.mssrvs.dto.NetShareInfo0;
 import com.rapid7.client.dcerpc.mssrvs.dto.NetShareInfo1;
@@ -27,7 +34,6 @@ import java.util.Collections;
 import java.util.EnumSet;
 import java.util.List;
 import java.util.Locale;
-import java.util.concurrent.atomic.AtomicReference;
 
 /**
  * SMB2/3 browse + ranged read via open-source smbj (hierynomus).
@@ -35,17 +41,19 @@ import java.util.concurrent.atomic.AtomicReference;
 public final class SmbRepository {
     private static final String TAG = "OsvSmb";
     private static final SmbRepository INSTANCE = new SmbRepository();
+    /** Extra TCP pipes opened after the first (does not block start). */
+    private static final int EXTRA_PLAY_PIPES = 2;
+    private static final long BIG_FILE_FOR_MULTI_PIPE = 32L * 1024 * 1024;
 
     public static SmbRepository get() {
         return INSTANCE;
     }
 
     private final Object lock = new Object();
-    private final Object ioLock = new Object();
     private SMBClient client;
     private Connection connection;
     private Session session;
-    /** Separate fat-pipe session for media reads (8MB). Browse stays on 1MB so SRVSVC works. */
+    /** Separate fat-pipe session for media reads. Browse stays on 1MB so SRVSVC works. */
     private SMBClient playClient;
     private Connection playConnection;
     private Session playSession;
@@ -57,6 +65,13 @@ public final class SmbRepository {
     private String openShareName;
     private volatile int maxReadSize = 1024 * 1024;
     private volatile int playMaxReadSize = 8 * 1024 * 1024;
+    /** Config that successfully opened a play pipe (reused for lazy extras). */
+    private volatile SmbConfig playPipeConfig;
+    private final ExecutorService pipeExpandPool = Executors.newCachedThreadPool(r -> {
+        Thread t = new Thread(r, "osv-smb-pipe");
+        t.setDaemon(true);
+        return t;
+    });
 
     private SmbRepository() {}
 
@@ -121,6 +136,7 @@ public final class SmbRepository {
             return playSession;
         }
         closePlayLocked();
+        Log.i(TAG, "creating play session to " + this.host);
         playClient = new SMBClient(playConfig());
         playConnection = playClient.connect(this.host);
         playSession = playConnection.authenticate(new AuthenticationContext(
@@ -132,7 +148,8 @@ public final class SmbRepository {
         }
         if (playMaxReadSize <= 0) playMaxReadSize = 8 * 1024 * 1024;
         if (playMaxReadSize > 8 * 1024 * 1024) playMaxReadSize = 8 * 1024 * 1024;
-        Log.i(TAG, "play session ready maxRead=" + playMaxReadSize);
+        Log.i(TAG, "play session ready maxRead=" + playMaxReadSize
+                + " dialect=" + playConnection.getNegotiatedProtocol().getDialect());
         return playSession;
     }
 
@@ -174,6 +191,7 @@ public final class SmbRepository {
 
     private void disconnectLocked() {
         closePlayLocked();
+        playPipeConfig = null;
         try {
             if (openShare != null) openShare.close();
         } catch (Exception ignored) {
@@ -309,20 +327,88 @@ public final class SmbRepository {
         return out;
     }
 
-    /** path format: share/dir/file.osv — opens on the 8MB play session for throughput. */
+    /**
+     * path format: share/dir/file.osv
+     * Opens one pipe immediately (so start never waits on multi-connect), then lazily
+     * adds more TCP sessions in the background for parallel reads (~2–3× throughput).
+     */
     public LocalRangeProxy.ContentSource openContentSource(String smbPath) throws IOException {
         Parsed p = parse(smbPath);
         String filePath = p.relative.replace('/', '\\');
-        final AtomicReference<com.hierynomus.smbj.share.File> held = new AtomicReference<>();
-        final AtomicReference<DiskShare> heldShare = new AtomicReference<>();
-        final long[] size = new long[1];
-        final int[] readCap = new int[1];
         synchronized (lock) {
-            Session ps = ensurePlaySession();
-            readCap[0] = playMaxReadSize > 0 ? playMaxReadSize : 8 * 1024 * 1024;
-            DiskShare share = (DiskShare) ps.connectShare(p.share);
-            heldShare.set(share);
-            com.hierynomus.smbj.share.File file = share.openFile(
+            ensureSession();
+        }
+        Log.i(TAG, "openContentSource " + smbPath);
+        PlayPipe first = openPlayPipeFirst(p.share, filePath);
+        int readCap = playMaxReadSize > 0 ? playMaxReadSize : 8 * 1024 * 1024;
+        MultiplexSource mux = new MultiplexSource(first, readCap);
+        Log.i(TAG, "opened(play) " + filePath + " size=" + first.size
+                + " readCap=" + readCap + " pipes=1");
+        if (first.size >= BIG_FILE_FOR_MULTI_PIPE) {
+            expandPipesAsync(mux, p.share, filePath, EXTRA_PLAY_PIPES);
+        }
+        return mux;
+    }
+
+    private void expandPipesAsync(MultiplexSource mux, String share, String filePath, int extra) {
+        final SmbConfig cfg = playPipeConfig != null ? playPipeConfig : playConfig();
+        for (int i = 0; i < extra; i++) {
+            pipeExpandPool.execute(() -> {
+                if (mux.isClosed()) return;
+                try {
+                    PlayPipe pipe = openPlayPipeWith(cfg, share, filePath);
+                    if (!mux.addPipe(pipe)) {
+                        pipe.close();
+                        return;
+                    }
+                    Log.i(TAG, "extra play pipe ready pipes=" + mux.pipeCount());
+                } catch (Exception e) {
+                    Log.w(TAG, "extra play pipe failed: " + e.getMessage());
+                }
+            });
+        }
+    }
+
+    private PlayPipe openPlayPipeFirst(String shareName, String filePath) throws IOException {
+        // First pipe: proven default dialects so open never hangs.
+        PlayPipe pipe = openPlayPipeWith(playConfig(), shareName, filePath);
+        playPipeConfig = playConfig();
+        Log.i(TAG, "play pipe ready");
+        return pipe;
+    }
+
+    private PlayPipe openPlayPipeWith(SmbConfig cfg, String shareName, String filePath)
+            throws IOException {
+        SMBClient c = null;
+        Connection conn = null;
+        Session sess = null;
+        DiskShare share = null;
+        com.hierynomus.smbj.share.File file = null;
+        try {
+            String h;
+            String u;
+            String pw;
+            String d;
+            synchronized (lock) {
+                ensureSession();
+                h = this.host;
+                u = this.username;
+                pw = this.password;
+                d = this.domain;
+            }
+            AuthenticationContext auth = new AuthenticationContext(u, pw.toCharArray(), d);
+            c = new SMBClient(cfg);
+            conn = c.connect(h);
+            sess = conn.authenticate(auth);
+            try {
+                int mr = conn.getNegotiatedProtocol().getMaxReadSize();
+                if (mr > 0) {
+                    playMaxReadSize = Math.min(8 * 1024 * 1024, Math.max(playMaxReadSize, mr));
+                }
+            } catch (Exception ignored) {
+            }
+            share = (DiskShare) sess.connectShare(shareName);
+            file = share.openFile(
                     filePath,
                     EnumSet.of(
                             AccessMask.FILE_READ_DATA,
@@ -332,68 +418,139 @@ public final class SmbRepository {
                     null,
                     EnumSet.of(SMB2ShareAccess.FILE_SHARE_READ, SMB2ShareAccess.FILE_SHARE_WRITE),
                     SMB2CreateDisposition.FILE_OPEN,
-                    EnumSet.of(com.hierynomus.mssmb2.SMB2CreateOptions.FILE_NON_DIRECTORY_FILE));
-            size[0] = file.getFileInformation().getStandardInformation().getEndOfFile();
-            held.set(file);
-            Log.i(TAG, "opened(play) " + filePath + " size=" + size[0] + " readCap=" + readCap[0]);
+                    EnumSet.of(SMB2CreateOptions.FILE_NON_DIRECTORY_FILE));
+            long size = file.getFileInformation().getStandardInformation().getEndOfFile();
+            PlayPipe pipe = new PlayPipe(c, conn, sess, share, file, size);
+            c = null;
+            conn = null;
+            sess = null;
+            share = null;
+            file = null;
+            return pipe;
+        } catch (Exception e) {
+            if (file != null) try { file.close(); } catch (Exception ignored) {}
+            if (share != null) try { share.close(); } catch (Exception ignored) {}
+            if (sess != null) try { sess.close(); } catch (Exception ignored) {}
+            if (conn != null) try { conn.close(); } catch (Exception ignored) {}
+            if (c != null) try { c.close(); } catch (Exception ignored) {}
+            if (e instanceof IOException) throw (IOException) e;
+            throw new IOException(e);
         }
-        return new LocalRangeProxy.ContentSource() {
-            @Override
-            public long length() {
-                return size[0];
-            }
+    }
 
-            @Override
-            public int readAt(long offset, byte[] buf, int off, int len) throws IOException {
-                com.hierynomus.smbj.share.File file = held.get();
-                if (file == null) throw new IOException("SMB file closed");
-                if (len <= 0) return 0;
-                int chunkMax = Math.max(64 * 1024, readCap[0]);
-                int total = 0;
-                while (total < len) {
-                    int want = Math.min(len - total, chunkMax);
-                    byte[] chunk;
-                    int chunkOff;
-                    if (off == 0 && total == 0 && want == buf.length) {
-                        chunk = buf;
-                        chunkOff = 0;
-                    } else {
-                        chunk = new byte[want];
-                        chunkOff = 0;
-                    }
-                    int n;
-                    synchronized (ioLock) {
-                        n = file.read(chunk, offset + total, chunkOff, want);
-                    }
-                    if (n < 0) return total > 0 ? total : -1;
-                    if (n == 0) break;
-                    if (chunk != buf) {
-                        System.arraycopy(chunk, 0, buf, off + total, n);
-                    }
-                    total += n;
-                    if (n < want) break;
-                }
-                return total;
-            }
+    private static final class PlayPipe {
+        final SMBClient client;
+        final Connection connection;
+        final Session session;
+        final DiskShare share;
+        final com.hierynomus.smbj.share.File file;
+        final long size;
+        final ReentrantLock lock = new ReentrantLock();
 
-            @Override
-            public void close() {
-                com.hierynomus.smbj.share.File file = held.getAndSet(null);
-                if (file != null) {
+        PlayPipe(SMBClient client, Connection connection, Session session,
+                 DiskShare share, com.hierynomus.smbj.share.File file, long size) {
+            this.client = client;
+            this.connection = connection;
+            this.session = session;
+            this.share = share;
+            this.file = file;
+            this.size = size;
+        }
+
+        int readAt(long offset, byte[] buf, int off, int len, int chunkMax) throws IOException {
+            if (len <= 0) return 0;
+            int total = 0;
+            while (total < len) {
+                int want = Math.min(len - total, chunkMax);
+                int n = file.read(buf, offset + total, off + total, want);
+                if (n < 0) return total > 0 ? total : -1;
+                if (n == 0) break;
+                total += n;
+                if (n < want) break;
+            }
+            return total;
+        }
+
+        void close() {
+            try { file.close(); } catch (Exception ignored) {}
+            try { share.close(); } catch (Exception ignored) {}
+            try { session.close(); } catch (Exception ignored) {}
+            try { connection.close(); } catch (Exception ignored) {}
+            try { client.close(); } catch (Exception ignored) {}
+        }
+    }
+
+    /** Grows from 1→N TCP sessions; reads pick a free pipe so prefetch overlaps. */
+    static final class MultiplexSource implements LocalRangeProxy.ContentSource {
+        private final CopyOnWriteArrayList<PlayPipe> pipes = new CopyOnWriteArrayList<>();
+        private final long size;
+        private final int chunkMax;
+        private final AtomicInteger rr = new AtomicInteger();
+        private final AtomicReference<Boolean> closed = new AtomicReference<>(false);
+
+        MultiplexSource(PlayPipe first, int readCap) {
+            pipes.add(first);
+            this.size = first.size;
+            this.chunkMax = Math.max(64 * 1024, readCap);
+        }
+
+        boolean isClosed() {
+            return Boolean.TRUE.equals(closed.get());
+        }
+
+        int pipeCount() {
+            return pipes.size();
+        }
+
+        boolean addPipe(PlayPipe pipe) {
+            if (isClosed()) return false;
+            pipes.add(pipe);
+            return true;
+        }
+
+        @Override
+        public long length() {
+            return size;
+        }
+
+        @Override
+        public int readAt(long offset, byte[] buf, int off, int len) throws IOException {
+            if (isClosed()) throw new IOException("SMB file closed");
+            if (len <= 0) return 0;
+            List<PlayPipe> cur = pipes;
+            if (cur.isEmpty()) throw new IOException("SMB file closed");
+            int nPipes = cur.size();
+            int start = Math.floorMod(rr.getAndIncrement(), nPipes);
+            for (int a = 0; a < nPipes; a++) {
+                PlayPipe pipe = cur.get((start + a) % nPipes);
+                if (pipe.lock.tryLock()) {
                     try {
-                        file.close();
-                    } catch (Exception ignored) {
-                    }
-                }
-                DiskShare share = heldShare.getAndSet(null);
-                if (share != null) {
-                    try {
-                        share.close();
-                    } catch (Exception ignored) {
+                        return pipe.readAt(offset, buf, off, len, chunkMax);
+                    } finally {
+                        pipe.lock.unlock();
                     }
                 }
             }
-        };
+            PlayPipe pipe = cur.get(start);
+            pipe.lock.lock();
+            try {
+                return pipe.readAt(offset, buf, off, len, chunkMax);
+            } finally {
+                pipe.lock.unlock();
+            }
+        }
+
+        @Override
+        public void close() {
+            if (!closed.compareAndSet(false, true)) return;
+            for (PlayPipe p : pipes) {
+                try {
+                    p.close();
+                } catch (Exception ignored) {
+                }
+            }
+            pipes.clear();
+        }
     }
 
     private void ensureSession() throws IOException {

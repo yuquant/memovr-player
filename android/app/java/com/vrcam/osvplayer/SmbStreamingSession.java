@@ -13,22 +13,33 @@ import android.util.Log;
 import java.io.File;
 import java.io.IOException;
 import java.io.RandomAccessFile;
+import java.util.ArrayList;
 import java.util.BitSet;
+import java.util.List;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 
 /**
  * Instant SMB play via {@link StorageManager#openProxyFileDescriptor}.
- * Cache blocks follow negotiated SMB max read (about 1–4MB) for higher LAN throughput.
+ * Prefetch runs in parallel to use multi-pipe SMB when available.
  */
 public final class SmbStreamingSession {
     private static final String TAG = "OsvSmbStream";
-    /** Prefetch blocks ahead (~24–96MB depending on block size). */
+    /** Prefetch blocks ahead (~24–192MB depending on block size). */
     private static final int PREFETCH_BLOCKS = 24;
+    private static final int PREFETCH_PARALLEL = 3;
 
     private static SmbStreamingSession sCurrent;
 
     private final LocalRangeProxy.ContentSource source;
     private final RandomAccessFile cache;
     private final BitSet filled;
+    private final ConcurrentHashMap<Integer, Object> inflight = new ConcurrentHashMap<>();
     private final int blockSize;
     private final int blockCount;
     private final long size;
@@ -36,6 +47,7 @@ public final class SmbStreamingSession {
     private final HandlerThread callbackThread;
     private final HandlerThread prefetchThread;
     private final Handler prefetchHandler;
+    private final ExecutorService prefetchPool;
     private final File cacheFile;
     private final SmbPlayCache playCache;
     private ParcelFileDescriptor proxyPfd;
@@ -57,9 +69,7 @@ public final class SmbStreamingSession {
             ok.delete();
         }
         this.cache = new RandomAccessFile(cacheFile, "rw");
-        if (this.cache.length() != size) {
-            this.cache.setLength(size);
-        }
+        // Do not setLength(fullSize): preallocating multi‑GB files can hang on Quest storage.
         this.blockCount = (int) ((size + blockSize - 1L) / blockSize);
         this.filled = new BitSet(blockCount);
         if (playCache.okMarker(cacheFile).exists() && cacheFile.length() == size) {
@@ -70,12 +80,15 @@ public final class SmbStreamingSession {
         prefetchThread = new HandlerThread("osv-smb-prefetch");
         prefetchThread.start();
         prefetchHandler = new Handler(prefetchThread.getLooper());
+        prefetchPool = Executors.newFixedThreadPool(PREFETCH_PARALLEL, r -> {
+            Thread t = new Thread(r, "osv-smb-pf-w");
+            t.setDaemon(true);
+            return t;
+        });
     }
 
-    private static final java.util.concurrent.atomic.AtomicBoolean sBuffering =
-            new java.util.concurrent.atomic.AtomicBoolean(false);
-    private static final java.util.concurrent.atomic.AtomicInteger sSpeedX100 =
-            new java.util.concurrent.atomic.AtomicInteger(0);
+    private static final AtomicBoolean sBuffering = new AtomicBoolean(false);
+    private static final AtomicInteger sSpeedX100 = new AtomicInteger(0);
     private static volatile long sWindowStartNs;
     private static volatile long sWindowBytes;
     private static volatile long sLastFetchNs;
@@ -83,7 +96,6 @@ public final class SmbStreamingSession {
     public static boolean isBuffering() {
         if (!sBuffering.get()) return false;
         long age = System.nanoTime() - sLastFetchNs;
-        // Hide soon after the decoder stops waiting on network
         if (age < 350_000_000L) return true;
         sBuffering.set(false);
         publishHud();
@@ -110,11 +122,11 @@ public final class SmbStreamingSession {
         }
     }
 
-    private static void noteNetworkFetch(int bytes) {
+    private static void noteNetworkFetch(int bytes, boolean playerWait) {
         if (bytes <= 0) return;
         long now = System.nanoTime();
         sLastFetchNs = now;
-        sBuffering.set(true);
+        if (playerWait) sBuffering.set(true);
         if (sWindowStartNs == 0 || now - sWindowStartNs > 500_000_000L) {
             if (sWindowStartNs > 0 && now > sWindowStartNs) {
                 double sec = (now - sWindowStartNs) / 1e9;
@@ -155,6 +167,7 @@ public final class SmbStreamingSession {
             sAppCtx = context.getApplicationContext();
         }
         releaseCurrent();
+        Log.i(TAG, "opening stream for " + entry.path);
         LocalRangeProxy.ContentSource src = SmbRepository.get().openContentSource(entry.path);
         long size = src.length();
         if (size <= 0) size = entry.size;
@@ -162,11 +175,10 @@ public final class SmbStreamingSession {
             src.close();
             throw new IOException("SMB 文件大小未知");
         }
-        // Local cache block ≈ negotiated max read, clamped to 1–4MB
         int negotiated = SmbRepository.get().getMaxReadSize();
         int blockSize = negotiated;
         if (blockSize < 1024 * 1024) blockSize = 1024 * 1024;
-        if (blockSize > 4 * 1024 * 1024) blockSize = 4 * 1024 * 1024;
+        if (blockSize > 8 * 1024 * 1024) blockSize = 8 * 1024 * 1024;
         blockSize = (blockSize / (256 * 1024)) * (256 * 1024);
         if (blockSize < 1024 * 1024) blockSize = 1024 * 1024;
 
@@ -200,21 +212,55 @@ public final class SmbStreamingSession {
         prefetchHandler.post(() -> prefetchFrom(fromOffset));
     }
 
+    private int parallelDegree() {
+        if (source instanceof SmbRepository.MultiplexSource) {
+            return Math.max(1, Math.min(PREFETCH_PARALLEL,
+                    ((SmbRepository.MultiplexSource) source).pipeCount()));
+        }
+        return 1;
+    }
+
     private void prefetchFrom(long fromOffset) {
         if (closed) return;
         try {
             long offset = Math.max(0, fromOffset);
-            int did = 0;
-            while (!closed && did < PREFETCH_BLOCKS && offset < size) {
-                int bi = (int) (offset / blockSize);
-                if (bi >= blockCount) break;
-                boolean need;
-                synchronized (lock) {
-                    need = !filled.get(bi);
+            int planned = 0;
+            while (!closed && planned < PREFETCH_BLOCKS && offset < size) {
+                int parallel = parallelDegree();
+                List<Integer> batch = new ArrayList<>(parallel);
+                while (batch.size() < parallel && planned < PREFETCH_BLOCKS && offset < size) {
+                    int bi = (int) (offset / blockSize);
+                    if (bi >= blockCount) break;
+                    offset = (long) (bi + 1) * blockSize;
+                    boolean need;
+                    synchronized (lock) {
+                        need = !filled.get(bi);
+                    }
+                    if (!need || inflight.containsKey(bi)) continue;
+                    batch.add(bi);
+                    planned++;
                 }
-                if (need) ensureBlock(bi, false);
-                offset = (long) (bi + 1) * blockSize;
-                did++;
+                if (batch.isEmpty()) break;
+                if (batch.size() == 1) {
+                    ensureBlock(batch.get(0), false);
+                } else {
+                    CountDownLatch latch = new CountDownLatch(batch.size());
+                    for (int bi : batch) {
+                        final int blockIndex = bi;
+                        prefetchPool.execute(() -> {
+                            try {
+                                if (!closed) ensureBlock(blockIndex, false);
+                            } catch (Exception e) {
+                                Log.w(TAG, "prefetch block " + blockIndex + ": " + e.getMessage());
+                            } finally {
+                                latch.countDown();
+                            }
+                        });
+                    }
+                    if (!latch.await(90, TimeUnit.SECONDS)) {
+                        Log.w(TAG, "prefetch batch timeout");
+                    }
+                }
             }
             if (closed) return;
             long ahead = lastReadOffset + (long) PREFETCH_BLOCKS * blockSize / 2;
@@ -226,7 +272,6 @@ public final class SmbStreamingSession {
                     needMore = filled.cardinality() < blockCount;
                 }
                 if (needMore) {
-                    // Continue immediately — no artificial delay between batches
                     prefetchHandler.post(() -> prefetchFrom(cont));
                 }
             } else {
@@ -239,30 +284,68 @@ public final class SmbStreamingSession {
 
     /**
      * @param playerWait true when the decoder is blocked on this read — show buffer HUD.
-     *                   Prefetch must pass false so normal playback stays clean.
      */
     private void ensureBlock(int blockIndex, boolean playerWait) throws IOException {
         synchronized (lock) {
             if (closed) throw new IOException("closed");
             if (filled.get(blockIndex)) return;
         }
-        long offset = (long) blockIndex * blockSize;
-        int len = (int) Math.min(blockSize, size - offset);
-        byte[] buf = new byte[len];
-        int got = 0;
-        while (got < len) {
-            int n = source.readAt(offset + got, buf, got, len - got);
-            if (n <= 0) throw new IOException("SMB EOF at " + (offset + got));
-            got += n;
+        Object gate = new Object();
+        Object existing = inflight.putIfAbsent(blockIndex, gate);
+        if (existing != null) {
+            synchronized (existing) {
+                long deadline = System.nanoTime() + 90_000_000_000L;
+                while (true) {
+                    synchronized (lock) {
+                        if (filled.get(blockIndex) || closed) return;
+                    }
+                    if (!inflight.containsKey(blockIndex)) break;
+                    long remainMs = (deadline - System.nanoTime()) / 1_000_000L;
+                    if (remainMs <= 0) break;
+                    try {
+                        existing.wait(Math.min(1000L, remainMs));
+                    } catch (InterruptedException ie) {
+                        Thread.currentThread().interrupt();
+                        throw new IOException("interrupted");
+                    }
+                }
+            }
+            synchronized (lock) {
+                if (filled.get(blockIndex)) return;
+                if (closed) throw new IOException("closed");
+            }
+            existing = inflight.putIfAbsent(blockIndex, gate);
+            if (existing != null && existing != gate) {
+                ensureBlock(blockIndex, playerWait);
+                return;
+            }
         }
-        if (playerWait) noteNetworkFetch(len);
-        synchronized (lock) {
-            if (closed) return;
-            cache.seek(offset);
-            cache.write(buf, 0, len);
-            filled.set(blockIndex);
+        try {
+            long offset = (long) blockIndex * blockSize;
+            int len = (int) Math.min(blockSize, size - offset);
+            byte[] buf = new byte[len];
+            int got = 0;
+            while (got < len) {
+                int n = source.readAt(offset + got, buf, got, len - got);
+                if (n <= 0) throw new IOException("SMB EOF at " + (offset + got));
+                got += n;
+            }
+            noteNetworkFetch(len, playerWait);
+            synchronized (lock) {
+                if (closed) return;
+                cache.seek(offset);
+                cache.write(buf, 0, len);
+                filled.set(blockIndex);
+            }
+            maybeMarkComplete();
+        } finally {
+            Object g = inflight.remove(blockIndex);
+            if (g != null) {
+                synchronized (g) {
+                    g.notifyAll();
+                }
+            }
         }
-        maybeMarkComplete();
     }
 
     private void maybeMarkComplete() {
@@ -280,7 +363,6 @@ public final class SmbStreamingSession {
         int first = (int) (offset / blockSize);
         int last = (int) ((end - 1) / blockSize);
         for (int i = first; i <= last; i++) {
-            // Only mark buffering if this block was missing (decoder stalled)
             boolean need;
             synchronized (lock) {
                 need = !filled.get(i);
@@ -330,6 +412,16 @@ public final class SmbStreamingSession {
             prefetchHandler.removeCallbacksAndMessages(null);
         } catch (Exception ignored) {
         }
+        try {
+            prefetchPool.shutdownNow();
+        } catch (Exception ignored) {
+        }
+        for (Object g : inflight.values()) {
+            synchronized (g) {
+                g.notifyAll();
+            }
+        }
+        inflight.clear();
         try {
             if (proxyPfd != null) proxyPfd.close();
         } catch (Exception ignored) {

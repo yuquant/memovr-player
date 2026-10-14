@@ -5,6 +5,15 @@
             android:name="com.oculus.supportedDevices"
             android:value="quest|quest2|questpro|quest3|quest3s" />
 
+        <!-- Horizon OS default / min panel size (Meta docs: 1024×640) -->
+        <activity android:name="com.vrcam.osvplayer.LauncherActivity">
+            <layout
+                android:defaultWidth="1024dp"
+                android:defaultHeight="640dp"
+                android:minWidth="720dp"
+                android:minHeight="450dp" />
+        </activity>
+
         <activity android:name="com.vrcam.osvplayer.VrActivity">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
