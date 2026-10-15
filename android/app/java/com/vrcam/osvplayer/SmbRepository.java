@@ -61,6 +61,8 @@ public final class SmbRepository {
     private String username;
     private String password = "";
     private String domain = "";
+    /** True after a successful login until the user explicitly {@link #disconnect()}s. */
+    private boolean sessionWanted;
     private DiskShare openShare;
     private String openShareName;
     private volatile int maxReadSize = 1024 * 1024;
@@ -82,13 +84,16 @@ public final class SmbRepository {
 
     private static SmbConfig browseConfig() {
         // 1MB keeps Windows named-pipe IOCTL / NetShareEnum working.
+        // soTimeout 0: the packet reader treats a read timeout as a dead socket.
+        // Playback uses other TCP pipes, so this browse socket sits idle; a 30s
+        // timeout was closing it mid-video and the next open looked like a disconnect.
         return SmbConfig.builder()
                 .withSocketFactory(SmbNetwork.lanSocketFactory(8000))
                 .withBufferSize(1024 * 1024)
                 .withEncryptData(false)
                 .withSigningRequired(false)
                 .withTimeout(30, TimeUnit.SECONDS)
-                .withSoTimeout(30, TimeUnit.SECONDS)
+                .withSoTimeout(0, TimeUnit.MILLISECONDS)
                 .build();
     }
 
@@ -105,27 +110,33 @@ public final class SmbRepository {
 
     public void connect(String host, String username, String password, String domain) throws IOException {
         synchronized (lock) {
-            disconnectLocked();
+            closeSocketsLocked();
             this.host = host.trim();
             this.username = username != null ? username.trim() : "";
             this.password = password != null ? password : "";
             this.domain = domain != null ? domain.trim() : "";
-            client = new SMBClient(browseConfig());
-            connection = client.connect(this.host);
-            AuthenticationContext auth = new AuthenticationContext(
-                    this.username, this.password.toCharArray(), this.domain);
-            session = connection.authenticate(auth);
+            this.sessionWanted = true;
             try {
-                maxReadSize = connection.getNegotiatedProtocol().getMaxReadSize();
-            } catch (Exception e) {
-                maxReadSize = 1024 * 1024;
+                client = new SMBClient(browseConfig());
+                connection = client.connect(this.host);
+                AuthenticationContext auth = new AuthenticationContext(
+                        this.username, this.password.toCharArray(), this.domain);
+                session = connection.authenticate(auth);
+                try {
+                    maxReadSize = connection.getNegotiatedProtocol().getMaxReadSize();
+                } catch (Exception e) {
+                    maxReadSize = 1024 * 1024;
+                }
+                if (maxReadSize <= 0) maxReadSize = 1024 * 1024;
+                // Browse pipe uses 1MB; play session may still negotiate up to 8MB
+                playMaxReadSize = Math.min(8 * 1024 * 1024, Math.max(maxReadSize, 1024 * 1024));
+                Log.i(TAG, "connected to " + this.host + " as " + this.username
+                        + " browseMaxRead=" + maxReadSize
+                        + " dialect=" + connection.getNegotiatedProtocol().getDialect());
+            } catch (IOException e) {
+                closeSocketsLocked();
+                throw e;
             }
-            if (maxReadSize <= 0) maxReadSize = 1024 * 1024;
-            // Browse pipe uses 1MB; play session may still negotiate up to 8MB
-            playMaxReadSize = Math.min(8 * 1024 * 1024, Math.max(maxReadSize, 1024 * 1024));
-            Log.i(TAG, "connected to " + this.host + " as " + this.username
-                    + " browseMaxRead=" + maxReadSize
-                    + " dialect=" + connection.getNegotiatedProtocol().getDialect());
         }
     }
 
@@ -185,11 +196,14 @@ public final class SmbRepository {
 
     public void disconnect() {
         synchronized (lock) {
-            disconnectLocked();
+            sessionWanted = false;
+            closeSocketsLocked();
+            password = "";
         }
     }
 
-    private void disconnectLocked() {
+    /** Close browse/play sockets. Keeps host and password so a dropped link can reconnect. */
+    private void closeSocketsLocked() {
         closePlayLocked();
         playPipeConfig = null;
         try {
@@ -215,7 +229,6 @@ public final class SmbRepository {
             }
         }
         client = null;
-        password = "";
     }
 
     public DiskShare openShare(String shareName) throws IOException {
@@ -583,9 +596,15 @@ public final class SmbRepository {
     }
 
     private void ensureSession() throws IOException {
-        if (session == null || connection == null || !connection.isConnected()) {
+        if (session != null && connection != null && connection.isConnected()) {
+            return;
+        }
+        // Idle browse socket (or a Wi-Fi blip) dropped. Same login, no LAN rescan.
+        if (!sessionWanted || host == null || host.isEmpty()) {
             throw new IOException("未连接 SMB");
         }
+        Log.i(TAG, "browse session dropped, reconnecting to " + host);
+        connect(host, username, password, domain);
     }
 
     private static String normalizeDir(String path) {

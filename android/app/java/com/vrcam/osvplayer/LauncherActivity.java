@@ -647,6 +647,12 @@ public class LauncherActivity extends Activity {
                             "%s · %d 个共享", mSmbHost, shares.size())));
                 } catch (Exception e) {
                     runOnUiThread(() -> {
+                        if (isSmbLinkError(e)) {
+                            // Dropped browse socket, not a missing share. Stay on this host.
+                            mStatus.setText("SMB 连接中断，请再打开一次目录");
+                            android.util.Log.w("OsvSmb", "list shares link error: " + e.getMessage());
+                            return;
+                        }
                         mStatus.setText("列出共享失败: " + e.getMessage());
                         mFileList.removeAllViews();
                         // Host unreachable / gone → SMB root (scan list)
@@ -678,8 +684,14 @@ public class LauncherActivity extends Activity {
                         "SMB %d 项（仅文件夹与 .osv）", entries.size())));
             } catch (Exception e) {
                 runOnUiThread(() -> {
-                    // Path missing → try host share list; if that also fails, root
                     android.util.Log.w("OsvSmb", "list failed, fallback: " + e.getMessage());
+                    if (isSmbLinkError(e)) {
+                        // Reconnect already ran inside list/ensureSession. Do not
+                        // wipe the folder and rescan the whole LAN.
+                        mStatus.setText("SMB 连接中断: " + e.getMessage());
+                        return;
+                    }
+                    // Path missing → try host share list; if that also fails, root
                     if (mSmbPath != null && !mSmbPath.isEmpty()) {
                         mSmbPath = "";
                         saveBrowseState();
@@ -1079,8 +1091,51 @@ public class LauncherActivity extends Activity {
             playUri(uri);
             return;
         }
+        // Coming back from VR used to reload immediately. A browse socket that
+        // died while playing then failed the list and fell through to a LAN scan.
+        if (mFileList != null && mMode == MODE_SMB && mSmbHost != null
+                && !SmbRepository.get().isConnected()) {
+            mStatus.setText("正在恢复 SMB 连接…");
+            final String host = mSmbHost;
+            mIo.execute(() -> {
+                try {
+                    SharedPreferences sp = getPrefs();
+                    SmbRepository.get().connect(host,
+                            SmbCredentials.user(sp, host),
+                            SmbCredentials.pass(sp, host), "");
+                    runOnUiThread(() -> {
+                        if (host.equals(mSmbHost)) reload();
+                    });
+                } catch (Exception e) {
+                    android.util.Log.w("OsvSmb", "resume reconnect failed: " + e.getMessage());
+                    runOnUiThread(() -> mStatus.setText("SMB 重连失败: " + e.getMessage()));
+                }
+            });
+            return;
+        }
         if (mFileList != null) {
             reload();
         }
+    }
+
+    /** Transport/session failures, as opposed to a missing path. */
+    private static boolean isSmbLinkError(Throwable e) {
+        while (e != null) {
+            if (e instanceof java.net.SocketException
+                    || e instanceof java.net.SocketTimeoutException) {
+                return true;
+            }
+            String m = e.getMessage() != null ? e.getMessage() : "";
+            if (m.contains("未连接 SMB")
+                    || m.contains("Connection reset")
+                    || m.contains("Broken pipe")
+                    || m.contains("Software caused connection abort")
+                    || m.contains("timed out")
+                    || m.contains("Timeout")) {
+                return true;
+            }
+            e = e.getCause();
+        }
+        return false;
     }
 }
