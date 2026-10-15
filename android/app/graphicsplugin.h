@@ -36,10 +36,19 @@ struct IGraphicsPlugin {
                                     const std::shared_ptr<MediaFrame>& right) {}
 
     virtual bool CreateVideoSurfaces(int width, int height) { return false; }
+    virtual void ReleaseVideoSurfaces() {}
     virtual ANativeWindow* GetVideoWindow(int eye) { return nullptr; }
     virtual void UpdateVideoTextures() {}
     virtual void EndVideoFrame() {}
     virtual VideoSurfaceSync* GetVideoSync() { return nullptr; }
+
+    // Fisheye → equirect unwrap into an OpenXR swapchain image (compositor layer path).
+    virtual void RenderVideoEquirectEye(int eye, const XrSwapchainImageBaseHeader* swapchainImage, int64_t swapchainFormat,
+                                        int width, int height) {}
+    // Transparent eye buffer with HUD/rays only (drawn above video equirect layers).
+    virtual void RenderHudOnly(const XrCompositionLayerProjectionView& layerView, const XrSwapchainImageBaseHeader* swapchainImage,
+                               int64_t swapchainFormat, int eye) {}
+    virtual bool WantsVideoEquirectLayer() const { return false; }
 
     virtual void SetVideoWidthHeight(int32_t videoWidth, int32_t videoHeight) {};
 

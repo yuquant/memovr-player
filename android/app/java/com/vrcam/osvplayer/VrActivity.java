@@ -3,9 +3,15 @@ package com.vrcam.osvplayer;
 import android.app.NativeActivity;
 import android.content.Intent;
 import android.os.Bundle;
+import android.os.ParcelFileDescriptor;
+import android.util.Log;
+
+import java.util.concurrent.atomic.AtomicBoolean;
 
 public class VrActivity extends NativeActivity {
+    private static final String TAG = "OsvVr";
     public static final String EXTRA_VIDEO_PATH = "video_path";
+    public static final String EXTRA_VIDEO_FD = "video_fd";
 
     static {
         System.loadLibrary("openxr_loader");
@@ -16,6 +22,40 @@ public class VrActivity extends NativeActivity {
     public static String videoPath = "";
     public static int videoFd = -1;
 
+    /** Native android_main still running — Launcher must wait before next startVr. */
+    private static final AtomicBoolean sNativeLoopRunning = new AtomicBoolean(false);
+
+    /** SMB session this activity opened; only this instance may release it. */
+    private SmbStreamingSession mOwnedSmbSession;
+
+    public static boolean isNativeLoopRunning() {
+        return sNativeLoopRunning.get();
+    }
+
+    /** Called from native android_main. */
+    public static void setNativeLoopRunning(boolean running) {
+        sNativeLoopRunning.set(running);
+        Log.i(TAG, "nativeLoopRunning=" + running);
+    }
+
+    /** Wait until previous native VR loop exits (or timeout). */
+    public static boolean awaitNativeLoopIdle(long timeoutMs) {
+        long deadline = System.currentTimeMillis() + Math.max(0, timeoutMs);
+        while (sNativeLoopRunning.get()) {
+            if (System.currentTimeMillis() >= deadline) {
+                Log.w(TAG, "awaitNativeLoopIdle timeout");
+                return false;
+            }
+            try {
+                Thread.sleep(40);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                return false;
+            }
+        }
+        return true;
+    }
+
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         Intent intent = getIntent();
@@ -24,8 +64,13 @@ public class VrActivity extends NativeActivity {
             if (extra != null && !extra.isEmpty()) {
                 videoPath = extra;
             }
+            ParcelFileDescriptor pfd = intent.getParcelableExtra(EXTRA_VIDEO_FD);
+            if (pfd != null) {
+                videoFd = pfd.detachFd();
+            }
         }
-        // Do not clear videoFd here — Launcher already set the static FD.
+        // Capture the session Launcher just started — do not release via delayed onStop.
+        mOwnedSmbSession = SmbStreamingSession.peekCurrent();
         super.onCreate(savedInstanceState);
     }
 
@@ -36,7 +81,6 @@ public class VrActivity extends NativeActivity {
 
     public void exitToLauncher() {
         runOnUiThread(() -> {
-            // Keep SMB session until onStop/onDestroy — decoder may still read ProxyFD.
             // Never finishAndRemoveTask(): it leaves Quest shell with a zombie process
             // that cannot relaunch until force-stop.
             Intent intent = new Intent(this, LauncherActivity.class);
@@ -50,29 +94,23 @@ public class VrActivity extends NativeActivity {
 
     @Override
     protected void onStop() {
-        // Detach THIS playback's session, then close it in the background.
-        // Must not call releaseCurrent() later on a worker — that can tear down
-        // the next video's session (silent audio / dead stream).
         videoFd = -1;
-        final SmbStreamingSession ending = SmbStreamingSession.detachCurrent();
-        if (ending != null) {
-            new Thread(() -> {
-                try {
-                    SmbStreamingSession.releaseSession(ending);
-                } catch (Exception ignored) {
-                }
-            }, "osv-smb-rel").start();
-        }
+        // Do NOT release SMB here — races with the next video's SmbStreamingSession.start().
         super.onStop();
     }
 
     @Override
     protected void onDestroy() {
         videoFd = -1;
-        // onStop usually already detached; only release if still current (edge paths).
-        try {
-            SmbStreamingSession.releaseCurrent();
-        } catch (Exception ignored) {
+        final SmbStreamingSession owned = mOwnedSmbSession;
+        mOwnedSmbSession = null;
+        if (owned != null) {
+            new Thread(() -> {
+                try {
+                    SmbStreamingSession.releaseOwned(owned);
+                } catch (Exception ignored) {
+                }
+            }, "osv-smb-rel").start();
         }
         super.onDestroy();
     }

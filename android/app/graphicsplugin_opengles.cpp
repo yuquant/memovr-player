@@ -338,7 +338,8 @@ static const char* s_fragmentShader = R"_(
 
     vec3 applyColor(vec3 rgb) {
         if (uLimited != 0) {
-            rgb = clamp((rgb - vec3(64.0 / 1023.0)) * (1023.0 / 876.0), 0.0, 1.0);
+            // Soft limited expand — hard 10-bit stretch amplifies Quest decode grain.
+            rgb = clamp((rgb - vec3(16.0 / 255.0)) * (255.0 / 219.0), 0.0, 1.0);
         }
         vec3 outRgb = rgb;
         if (uColorMode == 0 || uColorMode == 5) {
@@ -374,6 +375,121 @@ static const char* s_fragmentShader = R"_(
             }
             uv = vec2(0.5) + 0.5 * r * vec2(cos(phi), sin(phi));
         }
+        uv = (uTexMatrix * vec4(uv, 0.0, 1.0)).xy;
+        outColor = vec4(clamp(applyColor(texture(videoTex, uv).rgb), 0.0, 1.0), 1.0);
+    }
+)_";
+
+// Unwrap circular fisheye into an Equirect2 compositor-layer image (lon/lat → fisheye UV).
+static const char* s_equirectVertexShader = R"_(
+    #version 300 es
+    precision highp float;
+    out vec2 vUv;
+    void main() {
+        vec2 pos = vec2((gl_VertexID << 1) & 2, gl_VertexID & 2);
+        gl_Position = vec4(pos * 2.0 - 1.0, 0.0, 1.0);
+        vUv = pos;
+    }
+)_";
+
+static const char* s_equirectFragmentShader = R"_(
+    #version 300 es
+    #extension GL_OES_EGL_image_external_essl3 : enable
+    #extension GL_OES_EGL_image_external : enable
+    precision highp float;
+    in vec2 vUv;
+    uniform samplerExternalOES videoTex;
+    uniform mat4 uTexMatrix;
+    uniform int uColorMode;
+    uniform int uLimited;
+    uniform float uExposure;
+    uniform float uContrast;
+    uniform float uGamma;
+    uniform float uSat;
+    uniform float uCentralH;
+    uniform float uUpperV;
+    uniform float uLowerV;
+    layout(location = 0) out vec4 outColor;
+
+    float dlogmToLinear(float x) {
+        const float xShift = -2.428226947784424;
+        const float yShift = 0.9327186346054077;
+        const float scale = 5.612990379333496;
+        const float slope = 1.0151796340942383;
+        const float slope2 = 1.8734303712844849;
+        const float intercept = 0.5178895592689514;
+        const float cut = 0.6034245491027832;
+        const float midScale = 0.0145095;
+        float tmp = exp2(x * scale + yShift) + xShift;
+        float y = tmp < cut ? tmp * slope + intercept : tmp * slope2;
+        return max(y * midScale, 0.0);
+    }
+
+    float dlogCinemaToLinear(float x) {
+        return x <= 0.14 ? (x - 0.0929) / 6.025
+                         : (pow(10.0, 3.89616 * x - 2.27752) - 0.0108) / 0.9892;
+    }
+
+    float rec709Oetf(float L) {
+        L = max(L, 0.0);
+        return L < 0.018 ? (4.5 * L) : (1.099 * pow(L, 0.45) - 0.099);
+    }
+
+    vec3 gradeLinear(vec3 lin) {
+        lin = max(lin, vec3(0.0)) * uExposure;
+        float c = max(uContrast, 0.05);
+        lin = pow(max(lin, vec3(1e-5)) / 0.18, vec3(c)) * 0.18;
+        float y = dot(lin, vec3(0.2126, 0.7152, 0.0722));
+        return mix(vec3(y), lin, uSat);
+    }
+
+    vec3 encode709(vec3 lin) {
+        return vec3(rec709Oetf(lin.r), rec709Oetf(lin.g), rec709Oetf(lin.b));
+    }
+
+    vec3 encode1886(vec3 lin) {
+        return pow(clamp(lin, 0.0, 1.0), vec3(1.0 / 2.4));
+    }
+
+    vec3 applyColor(vec3 rgb) {
+        if (uLimited != 0) {
+            // Soft limited expand — hard 10-bit stretch amplifies Quest decode grain.
+            rgb = clamp((rgb - vec3(16.0 / 255.0)) * (255.0 / 219.0), 0.0, 1.0);
+        }
+        vec3 outRgb = rgb;
+        if (uColorMode == 0 || uColorMode == 5) {
+            outRgb = rgb;
+        } else if (uColorMode == 4) {
+            vec3 lin = vec3(dlogCinemaToLinear(rgb.r), dlogCinemaToLinear(rgb.g), dlogCinemaToLinear(rgb.b));
+            outRgb = encode709(gradeLinear(max(lin, vec3(0.0))));
+        } else {
+            vec3 lin = vec3(dlogmToLinear(rgb.r), dlogmToLinear(rgb.g), dlogmToLinear(rgb.b));
+            lin = gradeLinear(lin);
+            if (uColorMode == 1) {
+                outRgb = clamp(lin, 0.0, 1.0);
+            } else if (uColorMode == 2) {
+                outRgb = encode709(lin);
+            } else {
+                outRgb = encode1886(lin);
+            }
+        }
+        return pow(max(outRgb, vec3(0.0)), vec3(max(uGamma, 0.05)));
+    }
+
+    void main() {
+        float lon = (vUv.x - 0.5) * uCentralH;
+        float lat = mix(uLowerV, uUpperV, vUv.y);
+        float cosLat = cos(lat);
+        vec3 dir = normalize(vec3(cosLat * sin(lon), sin(lat), -cosLat * cos(lon)));
+        float theta = acos(clamp(-dir.z, -1.0, 1.0));
+        float phi = atan(dir.y, dir.x);
+        const float halfFov = 1.658062789;
+        float r = theta / halfFov;
+        if (r > 1.0) {
+            outColor = vec4(0.0, 0.0, 0.0, 1.0);
+            return;
+        }
+        vec2 uv = vec2(0.5) + 0.5 * r * vec2(cos(phi), sin(phi));
         uv = (uTexMatrix * vec4(uv, 0.0, 1.0)).xy;
         outColor = vec4(clamp(applyColor(texture(videoTex, uv).rgb), 0.0, 1.0), 1.0);
     }
@@ -431,15 +547,33 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
     OpenGLESGraphicsPlugin& operator=(OpenGLESGraphicsPlugin&&) = delete;
 
     ~OpenGLESGraphicsPlugin() override {
+        if (window.context.context) {
+            ksGpuContext_SetCurrent(&window.context);
+        }
         ReleaseVideoSurfaces();
         if (m_swapchainFramebuffer != 0) {
             glDeleteFramebuffers(1, &m_swapchainFramebuffer);
+            m_swapchainFramebuffer = 0;
+        }
+        if (m_equirectProgram != 0) {
+            glDeleteProgram(m_equirectProgram);
+            m_equirectProgram = 0;
+        }
+        if (m_equirectVao != 0) {
+            glDeleteVertexArrays(1, &m_equirectVao);
+            m_equirectVao = 0;
         }
         if (m_program != 0) {
             glDeleteProgram(m_program);
+            m_program = 0;
+        }
+        if (m_uiProgram != 0) {
+            glDeleteProgram(m_uiProgram);
+            m_uiProgram = 0;
         }
         if (m_vao != 0) {
             glDeleteVertexArrays(1, &m_vao);
+            m_vao = 0;
         }
 
         for (auto& colorToDepth : m_colorToDepthMap) {
@@ -447,6 +581,8 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
                 glDeleteTextures(1, &colorToDepth.second);
             }
         }
+        m_colorToDepthMap.clear();
+        m_swapchainImageBuffers.clear();
     }
 
     std::vector<std::string> GetInstanceExtensions() const override { return {XR_KHR_OPENGL_ES_ENABLE_EXTENSION_NAME}; }
@@ -566,7 +702,36 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
         m_contrastLocation = glGetUniformLocation(m_program, "uContrast");
         m_gammaLocation = glGetUniformLocation(m_program, "uGamma");
         m_satLocation = glGetUniformLocation(m_program, "uSat");
-        m_modelViewProjectionUniformLocation = glGetUniformLocation(m_program, "ModelViewProjection");      
+        m_modelViewProjectionUniformLocation = glGetUniformLocation(m_program, "ModelViewProjection");
+
+        // Equirect unwrap program (compositor layer path for 190-FISHEYE).
+        GLuint eqVert = glCreateShader(GL_VERTEX_SHADER);
+        glShaderSource(eqVert, 1, &s_equirectVertexShader, nullptr);
+        glCompileShader(eqVert);
+        CheckShader(eqVert);
+        GLuint eqFrag = glCreateShader(GL_FRAGMENT_SHADER);
+        glShaderSource(eqFrag, 1, &s_equirectFragmentShader, nullptr);
+        glCompileShader(eqFrag);
+        CheckShader(eqFrag);
+        m_equirectProgram = glCreateProgram();
+        glAttachShader(m_equirectProgram, eqVert);
+        glAttachShader(m_equirectProgram, eqFrag);
+        glLinkProgram(m_equirectProgram);
+        CheckProgram(m_equirectProgram);
+        glDeleteShader(eqVert);
+        glDeleteShader(eqFrag);
+        m_eqVideoTexLoc = glGetUniformLocation(m_equirectProgram, "videoTex");
+        m_eqTexMatrixLoc = glGetUniformLocation(m_equirectProgram, "uTexMatrix");
+        m_eqColorModeLoc = glGetUniformLocation(m_equirectProgram, "uColorMode");
+        m_eqLimitedLoc = glGetUniformLocation(m_equirectProgram, "uLimited");
+        m_eqExposureLoc = glGetUniformLocation(m_equirectProgram, "uExposure");
+        m_eqContrastLoc = glGetUniformLocation(m_equirectProgram, "uContrast");
+        m_eqGammaLoc = glGetUniformLocation(m_equirectProgram, "uGamma");
+        m_eqSatLoc = glGetUniformLocation(m_equirectProgram, "uSat");
+        m_eqCentralHLoc = glGetUniformLocation(m_equirectProgram, "uCentralH");
+        m_eqUpperVLoc = glGetUniformLocation(m_equirectProgram, "uUpperV");
+        m_eqLowerVLoc = glGetUniformLocation(m_equirectProgram, "uLowerV");
+        glGenVertexArrays(1, &m_equirectVao);
 
         glGenVertexArrays(1, &m_vao);
         unsigned int VBO, EBO;
@@ -656,7 +821,7 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
         glGenTextures(2, m_oesTex);
         GLfloat maxAniso = 1.0f;
         glGetFloatv(GL_MAX_TEXTURE_MAX_ANISOTROPY_EXT, &maxAniso);
-        const GLfloat aniso = maxAniso > 8.0f ? 8.0f : maxAniso;
+        const GLfloat aniso = maxAniso > 1.0f ? maxAniso : 1.0f;
         for (int i = 0; i < 2; i++) {
             glBindTexture(GL_TEXTURE_EXTERNAL_OES, m_oesTex[i]);
             glTexParameteri(GL_TEXTURE_EXTERNAL_OES, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
@@ -667,6 +832,7 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
                 glTexParameterf(GL_TEXTURE_EXTERNAL_OES, GL_TEXTURE_MAX_ANISOTROPY_EXT, aniso);
             }
         }
+        Log::Write(Log::Level::Info, Fmt("OES anisotropy=%.1f", aniso));
         glBindTexture(GL_TEXTURE_EXTERNAL_OES, 0);
 
         jclass stCls = env->FindClass("android/graphics/SurfaceTexture");
@@ -743,8 +909,24 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
 
     void EndVideoFrame() override { m_sync.inStereoRender = false; }
 
-    void ReleaseVideoSurfaces() {
+    void ReleaseVideoSurfaces() override {
+        // Must release Surface/SurfaceTexture explicitly — DeleteGlobalRef alone
+        // leaves buffer queues alive and blocks the next MediaCodec open on Quest.
+        if (window.context.context) {
+            ksGpuContext_SetCurrent(&window.context);
+        }
         JNIEnv* env = GetJniEnv();
+        jmethodID sfRelease = nullptr;
+        jmethodID stRelease = nullptr;
+        if (env) {
+            jclass sfCls = env->FindClass("android/view/Surface");
+            jclass stCls = env->FindClass("android/graphics/SurfaceTexture");
+            if (sfCls) sfRelease = env->GetMethodID(sfCls, "release", "()V");
+            if (stCls) stRelease = env->GetMethodID(stCls, "release", "()V");
+            if (sfCls) env->DeleteLocalRef(sfCls);
+            if (stCls) env->DeleteLocalRef(stCls);
+            if (env->ExceptionCheck()) env->ExceptionClear();
+        }
         for (int i = 0; i < 2; i++) {
             if (m_videoWin[i]) {
                 ANativeWindow_release(m_videoWin[i]);
@@ -752,10 +934,18 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
             }
             if (env) {
                 if (m_sfObj[i]) {
+                    if (sfRelease) {
+                        env->CallVoidMethod(m_sfObj[i], sfRelease);
+                        if (env->ExceptionCheck()) env->ExceptionClear();
+                    }
                     env->DeleteGlobalRef(m_sfObj[i]);
                     m_sfObj[i] = nullptr;
                 }
                 if (m_stObj[i]) {
+                    if (stRelease) {
+                        env->CallVoidMethod(m_stObj[i], stRelease);
+                        if (env->ExceptionCheck()) env->ExceptionClear();
+                    }
                     env->DeleteGlobalRef(m_stObj[i]);
                     m_stObj[i] = nullptr;
                 }
@@ -769,7 +959,14 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
             glDeleteTextures(2, m_oesTex);
             m_oesTex[0] = m_oesTex[1] = 0;
         }
+        m_stUpdate = nullptr;
+        m_stGetMatrix = nullptr;
+        m_stGetTs = nullptr;
         m_videoReady = false;
+        m_sync.queued[0] = 0;
+        m_sync.queued[1] = 0;
+        m_sync.drain = false;
+        m_sync.inStereoRender = false;
     }
 
     void CheckShader(GLuint shader) {
@@ -795,11 +992,20 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
     }
 
     int64_t SelectColorSwapchainFormat(const std::vector<int64_t>& runtimeFormats) const override {
-        // List of supported color swapchain formats.
+        // Quest: prefer sRGB swapchain + write display-encoded Rec.709 (disable FRAMEBUFFER_SRGB).
+        // Pico: keep linear RGBA8 + dlogm-linear (mode 1) as documented for XR_FB_color_space Rec.709.
+#if defined(VR_PLATFORM_QUEST)
+        constexpr int64_t SupportedColorSwapchainFormats[] = {
+            GL_SRGB8_ALPHA8,
+            GL_RGBA8,
+            GL_RGBA8_SNORM,
+        };
+#else
         constexpr int64_t SupportedColorSwapchainFormats[] = {
             GL_RGBA8,
             GL_RGBA8_SNORM,
         };
+#endif
 
         auto swapchainFormatIt =
             std::find_first_of(runtimeFormats.begin(), runtimeFormats.end(), std::begin(SupportedColorSwapchainFormats),
@@ -808,7 +1014,18 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
             THROW("No runtime swapchain format supported for color swapchain");
         }
 
+        Log::Write(Log::Level::Info, Fmt("Selected color swapchain format=0x%llx", (long long)*swapchainFormatIt));
         return *swapchainFormatIt;
+    }
+
+    void PrepareSwapchainFramebuffer(int64_t swapchainFormat) {
+        // Quest sRGB path: store gamma-encoded values without GL converting again.
+#ifndef GL_FRAMEBUFFER_SRGB
+#define GL_FRAMEBUFFER_SRGB 0x8DB9
+#endif
+        if (swapchainFormat == GL_SRGB8_ALPHA8 || swapchainFormat == GL_SRGB8) {
+            glDisable(GL_FRAMEBUFFER_SRGB);
+        }
     }
 
     const XrBaseInStructure* GetGraphicsBinding() const override {
@@ -868,9 +1085,9 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
     void RenderView(const XrCompositionLayerProjectionView& layerView, const XrSwapchainImageBaseHeader* swapchainImage,
                     int64_t swapchainFormat, const std::shared_ptr<MediaFrame>& frame, const int32_t eye) override {
         CHECK(layerView.subImage.imageArrayIndex == 0);  // Texture arrays not supported.
-        UNUSED_PARM(swapchainFormat);                    // Not used in this function for now.
 
         glBindFramebuffer(GL_FRAMEBUFFER, m_swapchainFramebuffer);
+        PrepareSwapchainFramebuffer(swapchainFormat);
 
         const uint32_t colorTexture = reinterpret_cast<const XrSwapchainImageOpenGLESKHR*>(swapchainImage)->image;
 
@@ -981,6 +1198,129 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
         DrawRays(layerView, vp);
 
         glBindVertexArray(0);
+        glUseProgram(0);
+        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    }
+
+    bool WantsVideoEquirectLayer() const override {
+        // Disabled: high-res Equirect2 layers caused :vr process hangs / second-open crashes
+        // on Quest. Projection path + sRGB color keeps snow fixed; sharpness via eye buffer.
+        return false;
+    }
+
+    void BindColorUniforms(GLint colorModeLoc, GLint limitedLoc, GLint exposureLoc, GLint contrastLoc, GLint gammaLoc,
+                           GLint satLoc) {
+        glUniform1i(colorModeLoc, m_colorMode);
+        glUniform1i(limitedLoc, m_limitedExpand ? 1 : 0);
+        glUniform1f(exposureLoc, m_exposure);
+        glUniform1f(contrastLoc, m_contrast);
+        glUniform1f(gammaLoc, m_gamma);
+        glUniform1f(satLoc, m_saturation);
+    }
+
+    void RenderVideoEquirectEye(int eye, const XrSwapchainImageBaseHeader* swapchainImage, int64_t swapchainFormat, int width,
+                                int height) override {
+        if (!m_equirectProgram || !swapchainImage || width <= 0 || height <= 0) return;
+
+        glBindFramebuffer(GL_FRAMEBUFFER, m_swapchainFramebuffer);
+        PrepareSwapchainFramebuffer(swapchainFormat);
+
+        const uint32_t colorTexture = reinterpret_cast<const XrSwapchainImageOpenGLESKHR*>(swapchainImage)->image;
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, colorTexture, 0);
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_TEXTURE_2D, 0, 0);
+
+        glViewport(0, 0, width, height);
+        glDisable(GL_BLEND);
+        glDisable(GL_CULL_FACE);
+        glDisable(GL_DEPTH_TEST);
+        glClearColor(0.f, 0.f, 0.f, 1.f);
+        glClear(GL_COLOR_BUFFER_BIT);
+
+        const int eyeIndex = (eye == 1 && m_oesTex[1] != 0) ? 1 : 0;
+        if (m_videoReady) {
+            JNIEnv* env = GetJniEnv();
+            if (env) {
+                UpdateOneEyeTexture(eyeIndex, env);
+            }
+        }
+
+        constexpr float kHalfFovDeg = 95.f;
+        constexpr float kDeg2Rad = 0.01745329251f;
+        const float centralH = (kHalfFovDeg * 2.f) * kDeg2Rad;
+        const float upperV = kHalfFovDeg * kDeg2Rad;
+        const float lowerV = -kHalfFovDeg * kDeg2Rad;
+
+        glUseProgram(m_equirectProgram);
+        glActiveTexture(GL_TEXTURE0);
+        glBindTexture(GL_TEXTURE_EXTERNAL_OES, m_oesTex[eyeIndex]);
+        glUniform1i(m_eqVideoTexLoc, 0);
+        glUniformMatrix4fv(m_eqTexMatrixLoc, 1, GL_FALSE, m_texMatrix[eyeIndex]);
+        BindColorUniforms(m_eqColorModeLoc, m_eqLimitedLoc, m_eqExposureLoc, m_eqContrastLoc, m_eqGammaLoc, m_eqSatLoc);
+        glUniform1f(m_eqCentralHLoc, centralH);
+        glUniform1f(m_eqUpperVLoc, upperV);
+        glUniform1f(m_eqLowerVLoc, lowerV);
+
+        glBindVertexArray(m_equirectVao);
+        glDrawArrays(GL_TRIANGLES, 0, 3);
+        glBindVertexArray(0);
+
+        if (m_showModePatch) {
+            static const float kModeColor[][3] = {
+                {1.f, 0.15f, 0.15f}, {0.15f, 1.f, 0.2f}, {0.2f, 0.4f, 1.f},
+                {1.f, 0.9f, 0.15f},  {1.f, 0.2f, 1.f},  {1.f, 1.f, 1.f},
+            };
+            const int mode = std::max(0, std::min(m_colorMode, 5));
+            const int bar = std::max(32, width / 28);
+            glEnable(GL_SCISSOR_TEST);
+            glScissor(0, 0, bar, bar);
+            glClearColor(kModeColor[mode][0], kModeColor[mode][1], kModeColor[mode][2], 1.f);
+            glClear(GL_COLOR_BUFFER_BIT);
+            glDisable(GL_SCISSOR_TEST);
+        }
+
+        glUseProgram(0);
+        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    }
+
+    void RenderHudOnly(const XrCompositionLayerProjectionView& layerView, const XrSwapchainImageBaseHeader* swapchainImage,
+                       int64_t swapchainFormat, int eye) override {
+        (void)eye;
+        CHECK(layerView.subImage.imageArrayIndex == 0);
+
+        glBindFramebuffer(GL_FRAMEBUFFER, m_swapchainFramebuffer);
+        PrepareSwapchainFramebuffer(swapchainFormat);
+
+        const uint32_t colorTexture = reinterpret_cast<const XrSwapchainImageOpenGLESKHR*>(swapchainImage)->image;
+        const uint32_t depthTexture = GetDepthTexture(colorTexture);
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, colorTexture, 0);
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_TEXTURE_2D, depthTexture, 0);
+
+        glViewport(static_cast<GLint>(layerView.subImage.imageRect.offset.x),
+                   static_cast<GLint>(layerView.subImage.imageRect.offset.y),
+                   static_cast<GLsizei>(layerView.subImage.imageRect.extent.width),
+                   static_cast<GLsizei>(layerView.subImage.imageRect.extent.height));
+
+        glDisable(GL_CULL_FACE);
+        glDisable(GL_DEPTH_TEST);
+        glClearColor(0.f, 0.f, 0.f, 0.f);
+        glClearDepthf(1.0f);
+        glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+
+        const auto& pose = layerView.pose;
+        XrMatrix4x4f proj;
+        XrMatrix4x4f_CreateProjectionFov(&proj, GRAPHICS_OPENGL_ES, layerView.fov, 0.05f, 100.0f);
+        XrMatrix4x4f toView;
+        XrVector3f scale{1.f, 1.f, 1.f};
+        XrMatrix4x4f_CreateTranslationRotationScale(&toView, &pose.position, &pose.orientation, &scale);
+        XrMatrix4x4f view;
+        XrMatrix4x4f_InvertRigidBody(&view, &toView);
+        XrMatrix4x4f vp;
+        XrMatrix4x4f_Multiply(&vp, &proj, &view);
+
+        DrawPlaybackHud(layerView, vp);
+        DrawBufferSpeedOverlay(layerView, vp);
+        DrawRays(layerView, vp);
+
         glUseProgram(0);
         glBindFramebuffer(GL_FRAMEBUFFER, 0);
     }
@@ -1564,13 +1904,34 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
     GLint m_satLocation{0};
     GLuint m_vao{0};
 
+    GLuint m_equirectProgram{0};
+    GLuint m_equirectVao{0};
+    GLint m_eqVideoTexLoc{-1};
+    GLint m_eqTexMatrixLoc{-1};
+    GLint m_eqColorModeLoc{-1};
+    GLint m_eqLimitedLoc{-1};
+    GLint m_eqExposureLoc{-1};
+    GLint m_eqContrastLoc{-1};
+    GLint m_eqGammaLoc{-1};
+    GLint m_eqSatLoc{-1};
+    GLint m_eqCentralHLoc{-1};
+    GLint m_eqUpperVLoc{-1};
+    GLint m_eqLowerVLoc{-1};
+
+    // Quest: Rec.709 OETF into sRGB swapchain. Pico: linear into RGBA8 (+ color space).
+#if defined(VR_PLATFORM_QUEST)
+    int m_colorMode{2};
+    float m_contrast{1.05f};
+    float m_saturation{1.02f};
+#else
     int m_colorMode{1};
+    float m_contrast{1.15f};
+    float m_saturation{1.08f};
+#endif
     bool m_limitedExpand{false};
     bool m_showModePatch{true};
     float m_exposure{1.0f};
-    float m_contrast{1.15f};
     float m_gamma{1.0f};
-    float m_saturation{1.08f};
 
     // Map color buffer to associated depth buffer. This map is populated on demand.
     std::map<uint32_t, uint32_t> m_colorToDepthMap;

@@ -109,10 +109,30 @@ static void app_handle_cmd(struct android_app* app, int32_t cmd) {
     }
 }
 
+static void SetNativeLoopRunning(JNIEnv* env, jobject activity, bool running) {
+    if (!env || !activity) return;
+    jclass cls = env->GetObjectClass(activity);
+    if (!cls) return;
+    // Prefer static on VrActivity class.
+    jclass vrCls = env->FindClass("com/vrcam/osvplayer/VrActivity");
+    if (vrCls) {
+        jmethodID mid = env->GetStaticMethodID(vrCls, "setNativeLoopRunning", "(Z)V");
+        if (mid) {
+            env->CallStaticVoidMethod(vrCls, mid, running ? JNI_TRUE : JNI_FALSE);
+            if (env->ExceptionCheck()) env->ExceptionClear();
+        }
+        env->DeleteLocalRef(vrCls);
+    } else if (env->ExceptionCheck()) {
+        env->ExceptionClear();
+    }
+    env->DeleteLocalRef(cls);
+}
+
 void android_main(struct android_app* app) {
     try {
         JNIEnv* Env;
         app->activity->vm->AttachCurrentThread(&Env, nullptr);
+        SetNativeLoopRunning(Env, app->activity->clazz, true);
 
         AndroidAppState appState = {};
         app->userData = &appState;
@@ -120,6 +140,8 @@ void android_main(struct android_app* app) {
 
         std::shared_ptr<Options> options = std::make_shared<Options>();
         if (!UpdateOptionsFromSystemProperties(*options)) {
+            SetNativeLoopRunning(Env, app->activity->clazz, false);
+            app->activity->vm->DetachCurrentThread();
             return;
         }
 
@@ -180,6 +202,7 @@ void android_main(struct android_app* app) {
             }
         }
         if (app->destroyRequested != 0) {
+            SetNativeLoopRunning(Env, app->activity->clazz, false);
             app->activity->vm->DetachCurrentThread();
             return;
         }
@@ -195,19 +218,32 @@ void android_main(struct android_app* app) {
         }
 
         bool activityFinishRequested = false;
+        bool xrTornDown = false;
         auto exitSince = std::chrono::steady_clock::time_point{};
         while (app->destroyRequested == 0) {
             PumpEvents(app);
 
-            program->PollEvents(&exitRenderLoop, &requestRestart);
+            if (program) {
+                program->PollEvents(&exitRenderLoop, &requestRestart);
+            }
 
             if (exitRenderLoop && !requestRestart && !activityFinishRequested) {
-                const bool userExit = program->IsUserExitRequested();
-                program->RequestExitPlayback();
+                const bool userExit = program && program->IsUserExitRequested();
+                if (program) {
+                    program->RequestExitPlayback();
+                }
+                // Free XR/GL (esp. equirect swapchains) before returning to the
+                // 2D launcher — otherwise same-process UI ANRs under memory pressure.
+                if (!xrTornDown) {
+                    Log::Write(Log::Level::Info, "tearing down XR/GL before launcher resume");
+                    program.reset();
+                    graphicsPlugin.reset();
+                    platformPlugin.reset();
+                    xrTornDown = true;
+                }
                 if (userExit) {
                     CallExitToLauncher(app->activity);
                 } else {
-                    // System/session teardown (e.g. focus loss) — just finish VR.
                     Log::Write(Log::Level::Info, "XR session exiting without user request");
                     ANativeActivity_finish(app->activity);
                 }
@@ -215,10 +251,17 @@ void android_main(struct android_app* app) {
                 exitSince = std::chrono::steady_clock::now();
             }
 
+            // B pressed while session still "running": start teardown immediately.
+            if (program && program->IsUserExitRequested() && !activityFinishRequested) {
+                exitRenderLoop = true;
+                requestRestart = false;
+                continue;
+            }
+
             if (activityFinishRequested) {
                 const auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
                     std::chrono::steady_clock::now() - exitSince).count();
-                if (elapsedMs > 2000 && app->destroyRequested == 0) {
+                if (elapsedMs > 1500 && app->destroyRequested == 0) {
                     Log::Write(Log::Level::Error, "force finish after exit timeout");
                     ANativeActivity_finish(app->activity);
                 }
@@ -226,21 +269,46 @@ void android_main(struct android_app* app) {
                 continue;
             }
 
-            if (!appState.Resumed || !program->IsSessionRunning()) {
+            if (!program || !appState.Resumed || !program->IsSessionRunning()) {
                 std::this_thread::sleep_for(std::chrono::milliseconds(50));
                 continue;
             }
 
             program->PollActions();
+            // PollActions may have requested exit (B) — skip another heavy frame.
+            if (program->IsUserExitRequested()) {
+                exitRenderLoop = true;
+                requestRestart = false;
+                continue;
+            }
             program->RenderFrame();
         }
-        program.reset();
-        graphicsPlugin.reset();
-        platformPlugin.reset();
+        if (!xrTornDown) {
+            program.reset();
+            graphicsPlugin.reset();
+            platformPlugin.reset();
+        }
+        SetNativeLoopRunning(Env, app->activity->clazz, false);
         app->activity->vm->DetachCurrentThread();
     } catch (const std::exception& ex) {
         Log::Write(Log::Level::Error, ex.what());
+        try {
+            JNIEnv* env = nullptr;
+            if (app && app->activity && app->activity->vm &&
+                app->activity->vm->GetEnv(reinterpret_cast<void**>(&env), JNI_VERSION_1_6) == JNI_OK) {
+                SetNativeLoopRunning(env, app->activity->clazz, false);
+            }
+        } catch (...) {
+        }
     } catch (...) {
         Log::Write(Log::Level::Error, "Unknown Error");
+        try {
+            JNIEnv* env = nullptr;
+            if (app && app->activity && app->activity->vm &&
+                app->activity->vm->GetEnv(reinterpret_cast<void**>(&env), JNI_VERSION_1_6) == JNI_OK) {
+                SetNativeLoopRunning(env, app->activity->clazz, false);
+            }
+        } catch (...) {
+        }
     }
 }

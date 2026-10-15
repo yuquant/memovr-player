@@ -932,13 +932,15 @@ public class LauncherActivity extends Activity {
             playPath(entry.path);
             return;
         }
-        // Fully cached → same as local
-        if (mSmbCache.isReady(entry)) {
+        // Fully cached → same as local (skipped while SmbPlayCache.ENABLED == false)
+        if (SmbPlayCache.ENABLED && mSmbCache.isReady(entry)) {
             mStatus.setText("本地缓存命中，正在播放…");
             playPath(mSmbCache.resolve(entry).getAbsolutePath());
             return;
         }
-        mStatus.setText("正在打开 SMB 流式播放…");
+        mStatus.setText(SmbPlayCache.ENABLED
+                ? "正在打开 SMB 流式播放…"
+                : "正在打开 SMB 流式播放（缓存已关闭）…");
         mIo.execute(() -> {
             try {
                 final int fd = SmbStreamingSession.start(this, entry, mSmbCache);
@@ -1030,6 +1032,34 @@ public class LauncherActivity extends Activity {
     }
 
     private void startVr(String path, int fd) {
+        // Previous NativeActivity android_main may still be tearing down OpenXR —
+        // starting a second VR session in the same process wedges playback.
+        if (VrActivity.isNativeLoopRunning()) {
+            mStatus.setText("正在结束上一段播放…");
+            mIo.execute(() -> {
+                boolean idle = VrActivity.awaitNativeLoopIdle(5000);
+                runOnUiThread(() -> {
+                    if (!idle) {
+                        mStatus.setText("上一段播放尚未结束，请稍后再试");
+                        Toast.makeText(this, "请稍后再打开视频", Toast.LENGTH_SHORT).show();
+                        if (fd >= 0) {
+                            try {
+                                ParcelFileDescriptor.adoptFd(fd).close();
+                            } catch (Exception ignored) {
+                            }
+                            SmbStreamingSession.releaseCurrent();
+                        }
+                        return;
+                    }
+                    launchVrNow(path, fd);
+                });
+            });
+            return;
+        }
+        launchVrNow(path, fd);
+    }
+
+    private void launchVrNow(String path, int fd) {
         VrActivity.videoPath = path != null ? path : "";
         VrActivity.videoFd = fd;
         Intent intent = new Intent(this, VrActivity.class);

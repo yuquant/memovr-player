@@ -79,7 +79,17 @@ public final class SmbStreamingSession {
         File parent = cacheFile.getParentFile();
         if (parent != null && !parent.exists()) parent.mkdirs();
         File ok = playCache.okMarker(cacheFile);
-        if (ok.exists() && (!cacheFile.exists() || cacheFile.length() != size)) {
+        if (!SmbPlayCache.ENABLED) {
+            // Debug: ignore any previous download so every open is pure SMB stream.
+            if (ok.exists()) {
+                //noinspection ResultOfMethodCallIgnored
+                ok.delete();
+            }
+            if (cacheFile.exists()) {
+                //noinspection ResultOfMethodCallIgnored
+                cacheFile.delete();
+            }
+        } else if (ok.exists() && (!cacheFile.exists() || cacheFile.length() != size)) {
             //noinspection ResultOfMethodCallIgnored
             ok.delete();
         }
@@ -87,7 +97,7 @@ public final class SmbStreamingSession {
         this.cacheCh = cacheRaf.getChannel();
         this.blockCount = (int) ((size + blockSize - 1L) / blockSize);
         this.filled = new BitSet(blockCount);
-        if (playCache.okMarker(cacheFile).exists() && cacheFile.length() == size) {
+        if (SmbPlayCache.ENABLED && playCache.okMarker(cacheFile).exists() && cacheFile.length() == size) {
             filled.set(0, blockCount);
         }
         callbackThread = new HandlerThread("osv-smb-fd");
@@ -174,6 +184,13 @@ public final class SmbStreamingSession {
         publishHud();
     }
 
+    /** Peek without clearing — VrActivity captures ownership at onCreate. */
+    public static SmbStreamingSession peekCurrent() {
+        synchronized (SmbStreamingSession.class) {
+            return sCurrent;
+        }
+    }
+
     /**
      * Detach the active session without closing it. Caller must {@link #releaseSession}
      * the returned instance (sync or on a background thread).
@@ -198,6 +215,25 @@ public final class SmbStreamingSession {
         if (s != null) {
             s.release();
         }
+    }
+
+    /**
+     * Release {@code owned} only if it is still the active session (or already detached
+     * but equal to this instance). Never touches a newer session started for the next video.
+     */
+    public static void releaseOwned(SmbStreamingSession owned) {
+        if (owned == null) return;
+        synchronized (SmbStreamingSession.class) {
+            if (sCurrent == owned) {
+                sCurrent = null;
+                sBuffering.set(false);
+                sSpeedX100.set(0);
+                sWindowStartNs = 0;
+                sWindowBytes = 0;
+            }
+        }
+        publishHud();
+        releaseSession(owned);
     }
 
     /**

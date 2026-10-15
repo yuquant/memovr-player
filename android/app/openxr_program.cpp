@@ -11,6 +11,7 @@
 #include "openxr_program.h"
 #include <common/xr_linear.h>
 #include <array>
+#include <algorithm>
 #include <cmath>
 #include "player.h"
 #include <sys/time.h>
@@ -95,11 +96,15 @@ struct OpenXrProgram : IOpenXrProgram {
         : m_options(*options), m_platformPlugin(platformPlugin), m_graphicsPlugin(graphicsPlugin) {}
 
     ~OpenXrProgram() override {
+        m_graphicsPlugin->EndVideoFrame();
         if (m_player) {
             m_player->stop();
             delete m_player;
             m_player = nullptr;
         }
+        // Free large video layers before eye swapchains / session so Quest reclaims
+        // GPU memory before the next VrActivity starts.
+        DestroyVideoEquirectSwapchains();
 
         if (m_input.actionSet != XR_NULL_HANDLE) {
             for (auto hand : {Side::LEFT, Side::RIGHT}) {
@@ -111,6 +116,8 @@ struct OpenXrProgram : IOpenXrProgram {
         for (Swapchain swapchain : m_swapchains) {
             xrDestroySwapchain(swapchain.handle);
         }
+        m_swapchains.clear();
+        m_swapchainImages.clear();
 
         if (m_appSpace != XR_NULL_HANDLE) {
             xrDestroySpace(m_appSpace);
@@ -118,10 +125,12 @@ struct OpenXrProgram : IOpenXrProgram {
 
         if (m_session != XR_NULL_HANDLE) {
             xrDestroySession(m_session);
+            m_session = XR_NULL_HANDLE;
         }
 
         if (m_instance != XR_NULL_HANDLE) {
             xrDestroyInstance(m_instance);
+            m_instance = XR_NULL_HANDLE;
         }
     }
 
@@ -198,11 +207,15 @@ struct OpenXrProgram : IOpenXrProgram {
             } else if (strcmp(ext.extensionName, XR_FB_COMPOSITION_LAYER_SETTINGS_EXTENSION_NAME) == 0) {
                 extensions.push_back(XR_FB_COMPOSITION_LAYER_SETTINGS_EXTENSION_NAME);
                 m_hasLayerSettingsExt = true;
+            } else if (strcmp(ext.extensionName, XR_KHR_COMPOSITION_LAYER_EQUIRECT2_EXTENSION_NAME) == 0) {
+                extensions.push_back(XR_KHR_COMPOSITION_LAYER_EQUIRECT2_EXTENSION_NAME);
+                m_hasEquirect2Ext = true;
             }
         }
 
         Log::Write(Log::Level::Info,
-                   Fmt("OpenXR extras: colorSpace=%d layerSettings=%d", m_hasColorSpaceExt ? 1 : 0, m_hasLayerSettingsExt ? 1 : 0));
+                   Fmt("OpenXR extras: colorSpace=%d layerSettings=%d equirect2=%d", m_hasColorSpaceExt ? 1 : 0,
+                       m_hasLayerSettingsExt ? 1 : 0, m_hasEquirect2Ext ? 1 : 0));
 
         XrInstanceCreateInfo createInfo{XR_TYPE_INSTANCE_CREATE_INFO};
         createInfo.next = m_platformPlugin->GetInstanceCreateExtension();
@@ -656,10 +669,11 @@ struct OpenXrProgram : IOpenXrProgram {
         CHECK_XRCMD(xrGetSystemProperties(m_instance, m_systemId, &systemProperties));
 
         // Log system properties.
+        m_maxSwapchainWidth = systemProperties.graphicsProperties.maxSwapchainImageWidth;
+        m_maxSwapchainHeight = systemProperties.graphicsProperties.maxSwapchainImageHeight;
         Log::Write(Log::Level::Info, Fmt("System Properties: Name=%s VendorId=%d", systemProperties.systemName, systemProperties.vendorId));
         Log::Write(Log::Level::Info, Fmt("System Graphics Properties: MaxWidth=%d MaxHeight=%d MaxLayers=%d",
-                                         systemProperties.graphicsProperties.maxSwapchainImageWidth,
-                                         systemProperties.graphicsProperties.maxSwapchainImageHeight,
+                                         m_maxSwapchainWidth, m_maxSwapchainHeight,
                                          systemProperties.graphicsProperties.maxLayerCount));
         Log::Write(Log::Level::Info, Fmt("System Tracking Properties: OrientationTracking=%s PositionTracking=%s",
                                          systemProperties.trackingProperties.orientationTracking == XR_TRUE ? "True" : "False",
@@ -714,7 +728,8 @@ struct OpenXrProgram : IOpenXrProgram {
                 uint32_t height = vp.recommendedImageRectHeight;
                 if (vp.maxImageRectWidth > 0) {
 #if defined(VR_PLATFORM_QUEST)
-                    uint32_t target = std::max(width * 3u / 2u, 2064u);
+                    // Projection path carries the video again — aim near panel native.
+                    uint32_t target = std::max(width * 7u / 4u, 2208u);
 #else
                     uint32_t target = std::max(width * 3u / 2u, 2160u);
 #endif
@@ -722,7 +737,7 @@ struct OpenXrProgram : IOpenXrProgram {
                 }
                 if (vp.maxImageRectHeight > 0) {
 #if defined(VR_PLATFORM_QUEST)
-                    uint32_t target = std::max(height * 3u / 2u, 2208u);
+                    uint32_t target = std::max(height * 7u / 4u, 2208u);
 #else
                     uint32_t target = std::max(height * 3u / 2u, 2160u);
 #endif
@@ -1072,6 +1087,103 @@ struct OpenXrProgram : IOpenXrProgram {
         }
     }
 
+    void DestroyVideoEquirectSwapchains() {
+        for (Swapchain& sc : m_videoEquirectSwapchains) {
+            if (sc.handle != XR_NULL_HANDLE) {
+                xrDestroySwapchain(sc.handle);
+            }
+        }
+        m_videoEquirectSwapchains.clear();
+        m_videoEquirectImages.clear();
+        m_useVideoEquirect = false;
+    }
+
+    bool CreateVideoEquirectSwapchains(int videoWidth, int videoHeight) {
+        DestroyVideoEquirectSwapchains();
+        if (!m_hasEquirect2Ext || !m_graphicsPlugin->WantsVideoEquirectLayer()) {
+            return false;
+        }
+        if (m_session == XR_NULL_HANDLE || m_colorSwapchainFormat < 0) {
+            return false;
+        }
+
+        // 2880 ≈ 15 ppd @ 190° — sharp enough with MQSR; 3072×2 caused Launcher ANR
+        // from GPU memory thrashing on exit. Fall back if create fails.
+        auto clampDim = [&](uint32_t v, uint32_t cap) {
+            v = std::max(v, 1u);
+            v = std::min(v, cap);
+            if (m_maxSwapchainWidth > 0) v = std::min(v, m_maxSwapchainWidth);
+            if (m_maxSwapchainHeight > 0) v = std::min(v, m_maxSwapchainHeight);
+            return v;
+        };
+
+        const uint32_t srcW = (uint32_t)std::max(videoWidth, 1);
+        const uint32_t srcH = (uint32_t)std::max(videoHeight, 1);
+        const uint32_t tryCaps[] = {2880u, 2560u, 2048u};
+
+        auto tryCreatePair = [&](uint32_t w, uint32_t h) -> bool {
+            DestroyVideoEquirectSwapchains();
+            for (int eye = 0; eye < Side::COUNT; eye++) {
+                XrSwapchainCreateInfo swapchainCreateInfo{XR_TYPE_SWAPCHAIN_CREATE_INFO};
+                swapchainCreateInfo.arraySize = 1;
+                swapchainCreateInfo.format = m_colorSwapchainFormat;
+                swapchainCreateInfo.width = w;
+                swapchainCreateInfo.height = h;
+                swapchainCreateInfo.mipCount = 1;
+                swapchainCreateInfo.faceCount = 1;
+                swapchainCreateInfo.sampleCount = 1;
+                swapchainCreateInfo.usageFlags = XR_SWAPCHAIN_USAGE_SAMPLED_BIT | XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT;
+
+                Swapchain swapchain{};
+                swapchain.width = (int32_t)w;
+                swapchain.height = (int32_t)h;
+                XrResult cr = xrCreateSwapchain(m_session, &swapchainCreateInfo, &swapchain.handle);
+                if (XR_FAILED(cr)) {
+                    Log::Write(Log::Level::Warning, Fmt("video equirect create fail eye=%d %dx%d res=%d", eye, w, h, cr));
+                    DestroyVideoEquirectSwapchains();
+                    return false;
+                }
+
+                uint32_t imageCount = 0;
+                XrResult er = xrEnumerateSwapchainImages(swapchain.handle, 0, &imageCount, nullptr);
+                if (XR_FAILED(er) || imageCount == 0) {
+                    xrDestroySwapchain(swapchain.handle);
+                    DestroyVideoEquirectSwapchains();
+                    return false;
+                }
+                std::vector<XrSwapchainImageBaseHeader*> images =
+                    m_graphicsPlugin->AllocateSwapchainImageStructs(imageCount, swapchainCreateInfo);
+                er = xrEnumerateSwapchainImages(swapchain.handle, imageCount, &imageCount, images[0]);
+                if (XR_FAILED(er)) {
+                    xrDestroySwapchain(swapchain.handle);
+                    DestroyVideoEquirectSwapchains();
+                    return false;
+                }
+
+                m_videoEquirectSwapchains.push_back(swapchain);
+                m_videoEquirectImages[swapchain.handle] = std::move(images);
+            }
+            Log::Write(Log::Level::Info, Fmt("video equirect layers %dx%d (src %dx%d)", w, h, srcW, srcH));
+            return m_videoEquirectSwapchains.size() == Side::COUNT;
+        };
+
+        for (uint32_t cap : tryCaps) {
+            uint32_t w = clampDim(srcW, cap);
+            uint32_t h = clampDim(srcH, cap);
+            // Never go below ~1440 if the runtime allows — too soft for Quest 3.
+            const uint32_t minDim = std::min(1440u, cap);
+            if (w < minDim) w = clampDim(minDim, cap);
+            if (h < minDim) h = clampDim(minDim, cap);
+            if (tryCreatePair(w, h)) {
+                m_useVideoEquirect = true;
+                return true;
+            }
+        }
+
+        m_useVideoEquirect = false;
+        return false;
+    }
+
     void RenderFrame() override {
         CHECK(m_session != XR_NULL_HANDLE);
 
@@ -1084,14 +1196,25 @@ struct OpenXrProgram : IOpenXrProgram {
 
         std::vector<XrCompositionLayerBaseHeader*> layers;
         XrCompositionLayerProjection layer{XR_TYPE_COMPOSITION_LAYER_PROJECTION};
-        XrCompositionLayerSettingsFB layerSettings{XR_TYPE_COMPOSITION_LAYER_SETTINGS_FB};
-        layerSettings.layerFlags = XR_COMPOSITION_LAYER_SETTINGS_QUALITY_SUPER_SAMPLING_BIT_FB |
-                                   XR_COMPOSITION_LAYER_SETTINGS_QUALITY_SHARPENING_BIT_FB;
         std::vector<XrCompositionLayerProjectionView> projectionLayerViews;
+        XrCompositionLayerEquirect2KHR equirectLayers[Side::COUNT]{};
+        XrCompositionLayerSettingsFB equirectSettings[Side::COUNT]{};
+
         if (frameState.shouldRender == XR_TRUE) {
-            if (RenderLayer(frameState.predictedDisplayTime, projectionLayerViews, layer)) {
+            if (m_useVideoEquirect) {
+                if (RenderEquirectVideoLayers(frameState.predictedDisplayTime, equirectLayers, equirectSettings, projectionLayerViews,
+                                              layer)) {
+                    for (int eye = 0; eye < Side::COUNT; eye++) {
+                        layers.push_back(reinterpret_cast<XrCompositionLayerBaseHeader*>(&equirectLayers[eye]));
+                    }
+                    layers.push_back(reinterpret_cast<XrCompositionLayerBaseHeader*>(&layer));
+                }
+            } else if (RenderLayer(frameState.predictedDisplayTime, projectionLayerViews, layer)) {
                 if (m_hasLayerSettingsExt) {
-                    layer.next = &layerSettings;
+                    m_layerSettings = {XR_TYPE_COMPOSITION_LAYER_SETTINGS_FB};
+                    m_layerSettings.layerFlags = XR_COMPOSITION_LAYER_SETTINGS_QUALITY_SUPER_SAMPLING_BIT_FB |
+                                                 XR_COMPOSITION_LAYER_SETTINGS_QUALITY_SHARPENING_BIT_FB;
+                    layer.next = &m_layerSettings;
                 }
                 layers.push_back(reinterpret_cast<XrCompositionLayerBaseHeader*>(&layer));
             }
@@ -1103,6 +1226,143 @@ struct OpenXrProgram : IOpenXrProgram {
         frameEndInfo.layerCount = (uint32_t)layers.size();
         frameEndInfo.layers = layers.data();
         CHECK_XRCMD(xrEndFrame(m_session, &frameEndInfo));
+    }
+
+    bool RenderEquirectVideoLayers(XrTime predictedDisplayTime, XrCompositionLayerEquirect2KHR equirectLayers[Side::COUNT],
+                                   XrCompositionLayerSettingsFB equirectSettings[Side::COUNT],
+                                   std::vector<XrCompositionLayerProjectionView>& projectionLayerViews,
+                                   XrCompositionLayerProjection& hudLayer) {
+        XrViewState viewState{XR_TYPE_VIEW_STATE};
+        uint32_t viewCapacityInput = (uint32_t)m_views.size();
+        uint32_t viewCountOutput = 0;
+
+        XrViewLocateInfo viewLocateInfo{XR_TYPE_VIEW_LOCATE_INFO};
+        viewLocateInfo.viewConfigurationType = m_options.Parsed.ViewConfigType;
+        viewLocateInfo.displayTime = predictedDisplayTime;
+        viewLocateInfo.space = m_appSpace;
+
+        XrResult res = xrLocateViews(m_session, &viewLocateInfo, &viewState, viewCapacityInput, &viewCountOutput, m_views.data());
+        CHECK_XRRESULT(res, "xrLocateViews");
+        if ((viewState.viewStateFlags & XR_VIEW_STATE_POSITION_VALID_BIT) == 0 ||
+            (viewState.viewStateFlags & XR_VIEW_STATE_ORIENTATION_VALID_BIT) == 0) {
+            return false;
+        }
+        CHECK(viewCountOutput == viewCapacityInput);
+        CHECK(viewCountOutput == m_swapchains.size());
+        CHECK(m_videoEquirectSwapchains.size() == Side::COUNT);
+
+        // HUD aim / interaction (same as projection path).
+        {
+            XrPosef aimPose[Side::COUNT]{};
+            bool aimValid[Side::COUNT]{false, false};
+            for (auto hand : {Side::LEFT, Side::RIGHT}) {
+                XrSpaceLocation loc{XR_TYPE_SPACE_LOCATION};
+                const XrResult lr = xrLocateSpace(m_input.aimSpace[hand], m_appSpace, predictedDisplayTime, &loc);
+                if (XR_SUCCEEDED(lr) &&
+                    (loc.locationFlags & XR_SPACE_LOCATION_POSITION_VALID_BIT) != 0 &&
+                    (loc.locationFlags & XR_SPACE_LOCATION_ORIENTATION_VALID_BIT) != 0) {
+                    aimPose[hand] = loc.pose;
+                    aimValid[hand] = true;
+                }
+            }
+            XrPosef hudView = m_views[0].pose;
+            XrFovf hudFov = m_views[0].fov;
+            if (viewCountOutput > 1) {
+                hudView.position.x = (m_views[0].pose.position.x + m_views[1].pose.position.x) * 0.5f;
+                hudView.position.y = (m_views[0].pose.position.y + m_views[1].pose.position.y) * 0.5f;
+                hudView.position.z = (m_views[0].pose.position.z + m_views[1].pose.position.z) * 0.5f;
+                hudView.orientation = m_views[0].pose.orientation;
+            }
+            m_graphicsPlugin->UpdateHudInteraction(hudView, hudFov, aimPose, aimValid, Side::COUNT);
+        }
+
+        m_graphicsPlugin->UpdateVideoTextures();
+
+        constexpr float kHalfFovDeg = 95.f;
+        constexpr float kDeg2Rad = 0.01745329251f;
+        const float centralH = (kHalfFovDeg * 2.f) * kDeg2Rad;
+        const float upperV = kHalfFovDeg * kDeg2Rad;
+        const float lowerV = -kHalfFovDeg * kDeg2Rad;
+
+        // Follow head position so the sphere stays around the viewer; orientation stays world-locked.
+        XrPosef spherePose = Math::Pose::Identity();
+        spherePose.position = m_views[0].pose.position;
+        if (viewCountOutput > 1) {
+            spherePose.position.x = (m_views[0].pose.position.x + m_views[1].pose.position.x) * 0.5f;
+            spherePose.position.y = (m_views[0].pose.position.y + m_views[1].pose.position.y) * 0.5f;
+            spherePose.position.z = (m_views[0].pose.position.z + m_views[1].pose.position.z) * 0.5f;
+        }
+
+        for (int eye = 0; eye < Side::COUNT; eye++) {
+            const Swapchain& vsc = m_videoEquirectSwapchains[eye];
+            XrSwapchainImageAcquireInfo acquireInfo{XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO};
+            uint32_t imageIndex = 0;
+            CHECK_XRCMD(xrAcquireSwapchainImage(vsc.handle, &acquireInfo, &imageIndex));
+            XrSwapchainImageWaitInfo waitInfo{XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO};
+            waitInfo.timeout = XR_INFINITE_DURATION;
+            CHECK_XRCMD(xrWaitSwapchainImage(vsc.handle, &waitInfo));
+
+            const XrSwapchainImageBaseHeader* image = m_videoEquirectImages[vsc.handle][imageIndex];
+            m_graphicsPlugin->RenderVideoEquirectEye(eye, image, m_colorSwapchainFormat, vsc.width, vsc.height);
+
+            XrSwapchainImageReleaseInfo releaseInfo{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
+            CHECK_XRCMD(xrReleaseSwapchainImage(vsc.handle, &releaseInfo));
+
+            equirectLayers[eye] = {XR_TYPE_COMPOSITION_LAYER_EQUIRECT2_KHR};
+            equirectLayers[eye].layerFlags = 0;
+            equirectLayers[eye].space = m_appSpace;
+            equirectLayers[eye].eyeVisibility = (eye == Side::LEFT) ? XR_EYE_VISIBILITY_LEFT : XR_EYE_VISIBILITY_RIGHT;
+            equirectLayers[eye].subImage.swapchain = vsc.handle;
+            equirectLayers[eye].subImage.imageRect.offset = {0, 0};
+            equirectLayers[eye].subImage.imageRect.extent = {vsc.width, vsc.height};
+            equirectLayers[eye].pose = spherePose;
+            equirectLayers[eye].radius = 0.f;  // infinite / skybox-style
+            equirectLayers[eye].centralHorizontalAngle = centralH;
+            equirectLayers[eye].upperVerticalAngle = upperV;
+            equirectLayers[eye].lowerVerticalAngle = lowerV;
+
+            if (m_hasLayerSettingsExt) {
+                equirectSettings[eye] = {XR_TYPE_COMPOSITION_LAYER_SETTINGS_FB};
+                equirectSettings[eye].layerFlags = XR_COMPOSITION_LAYER_SETTINGS_QUALITY_SUPER_SAMPLING_BIT_FB |
+                                                   XR_COMPOSITION_LAYER_SETTINGS_QUALITY_SHARPENING_BIT_FB;
+                equirectLayers[eye].next = &equirectSettings[eye];
+            }
+        }
+
+        // Transparent projection layer for HUD / rays on top.
+        projectionLayerViews.resize(viewCountOutput);
+        for (uint32_t i = 0; i < viewCountOutput; i++) {
+            const Swapchain viewSwapchain = m_swapchains[i];
+            XrSwapchainImageAcquireInfo acquireInfo{XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO};
+            uint32_t swapchainImageIndex = 0;
+            CHECK_XRCMD(xrAcquireSwapchainImage(viewSwapchain.handle, &acquireInfo, &swapchainImageIndex));
+            XrSwapchainImageWaitInfo waitInfo{XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO};
+            waitInfo.timeout = XR_INFINITE_DURATION;
+            CHECK_XRCMD(xrWaitSwapchainImage(viewSwapchain.handle, &waitInfo));
+
+            projectionLayerViews[i] = {XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW};
+            projectionLayerViews[i].pose = m_views[i].pose;
+            projectionLayerViews[i].fov = m_views[i].fov;
+            projectionLayerViews[i].subImage.swapchain = viewSwapchain.handle;
+            projectionLayerViews[i].subImage.imageRect.offset = {0, 0};
+            projectionLayerViews[i].subImage.imageRect.extent = {viewSwapchain.width, viewSwapchain.height};
+
+            const XrSwapchainImageBaseHeader* const swapchainImage = m_swapchainImages[viewSwapchain.handle][swapchainImageIndex];
+            m_graphicsPlugin->RenderHudOnly(projectionLayerViews[i], swapchainImage, m_colorSwapchainFormat, (int)i);
+
+            XrSwapchainImageReleaseInfo releaseInfo{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
+            CHECK_XRCMD(xrReleaseSwapchainImage(viewSwapchain.handle, &releaseInfo));
+        }
+
+        m_graphicsPlugin->EndVideoFrame();
+
+        hudLayer = {XR_TYPE_COMPOSITION_LAYER_PROJECTION};
+        hudLayer.space = m_appSpace;
+        hudLayer.layerFlags =
+            XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT | XR_COMPOSITION_LAYER_UNPREMULTIPLIED_ALPHA_BIT;
+        hudLayer.viewCount = (uint32_t)projectionLayerViews.size();
+        hudLayer.views = projectionLayerViews.data();
+        return true;
     }
 
     bool RenderLayer(XrTime predictedDisplayTime, std::vector<XrCompositionLayerProjectionView>& projectionLayerViews,
@@ -1221,6 +1481,11 @@ struct OpenXrProgram : IOpenXrProgram {
             Log::Write(Log::Level::Error, "CreateVideoSurfaces failed");
             return false;
         }
+        if (CreateVideoEquirectSwapchains(m_videoWidth, m_videoHeight)) {
+            Log::Write(Log::Level::Info, "using Equirect2 compositor layers for 190-FISHEYE");
+        } else {
+            Log::Write(Log::Level::Info, "Equirect2 video layers unavailable — projection path");
+        }
         ANativeWindow* leftWin = m_graphicsPlugin->GetVideoWindow(0);
         ANativeWindow* rightWin = m_graphicsPlugin->GetVideoWindow(1);
         m_graphicsPlugin->SetPlayer(m_player);
@@ -1230,9 +1495,17 @@ struct OpenXrProgram : IOpenXrProgram {
     }
 
     void RequestExitPlayback() override {
+        if (m_requestExit) {
+            return;  // idempotent — B + session EXITING both call this
+        }
+        // Unblock decoder, stop codecs, drop heavy layers + surfaces ASAP so the
+        // launcher process does not ANR under GPU memory pressure.
+        m_graphicsPlugin->EndVideoFrame();
         if (m_player) {
             m_player->stop();
         }
+        DestroyVideoEquirectSwapchains();
+        m_graphicsPlugin->ReleaseVideoSurfaces();
         m_requestExit = true;
         if (m_session != XR_NULL_HANDLE && m_sessionRunning) {
             xrRequestExitSession(m_session);
@@ -1271,6 +1544,13 @@ struct OpenXrProgram : IOpenXrProgram {
     int32_t m_videoHeight{0};
     bool m_hasColorSpaceExt{false};
     bool m_hasLayerSettingsExt{false};
+    bool m_hasEquirect2Ext{false};
+    bool m_useVideoEquirect{false};
+    uint32_t m_maxSwapchainWidth{0};
+    uint32_t m_maxSwapchainHeight{0};
+    std::vector<Swapchain> m_videoEquirectSwapchains;
+    std::map<XrSwapchain, std::vector<XrSwapchainImageBaseHeader*>> m_videoEquirectImages;
+    XrCompositionLayerSettingsFB m_layerSettings{XR_TYPE_COMPOSITION_LAYER_SETTINGS_FB};
 };
 }  // namespace
 

@@ -17,6 +17,12 @@ import java.util.Locale;
 public final class SmbPlayCache {
     private static final String TAG = "OsvSmbCache";
 
+    /**
+     * TEMP debug switch: set {@code true} to re-enable SMB play cache / local hit path.
+     * When false: never treat files as ready, never write {@code .ok}, streaming ignores old cache.
+     */
+    public static final boolean ENABLED = false;
+
     public interface Progress {
         void onProgress(long loaded, long total);
     }
@@ -28,6 +34,10 @@ public final class SmbPlayCache {
         if (base == null) base = context.getCacheDir();
         root = new File(base, "smb_play");
         if (!root.exists()) root.mkdirs();
+        if (!ENABLED) {
+            Log.w(TAG, "SMB play cache DISABLED (debug) — clearing existing play cache");
+            clearAll();
+        }
     }
 
     public File resolve(BrowserEntry entry) {
@@ -39,11 +49,13 @@ public final class SmbPlayCache {
     }
 
     public boolean isReady(BrowserEntry entry) {
+        if (!ENABLED) return false;
         File f = resolve(entry);
         return okMarker(f).exists() && f.exists() && entry.size > 0 && f.length() == entry.size;
     }
 
     public void markReady(File cacheFile) {
+        if (!ENABLED) return;
         try {
             File ok = okMarker(cacheFile);
             if (!ok.exists()) {
@@ -69,6 +81,9 @@ public final class SmbPlayCache {
     }
 
     public File ensureLocal(BrowserEntry entry, Progress progress) throws IOException {
+        if (!ENABLED) {
+            throw new IOException("SMB play cache disabled (debug)");
+        }
         File out = resolve(entry);
         if (isReady(entry)) {
             Log.i(TAG, "cache hit " + out.getAbsolutePath());
