@@ -16,6 +16,7 @@ public final class VideoPrefs {
         public long positionUs;
         public long durationUs;
         public boolean played;
+        public boolean favorite;
         public boolean hasColor;
         public int colorMode;
         public float exposure = 1.f;
@@ -51,6 +52,7 @@ public final class VideoPrefs {
             s.positionUs = o.optLong("pos", 0);
             s.durationUs = o.optLong("dur", 0);
             s.played = o.optBoolean("played", s.positionUs > 0);
+            s.favorite = o.optBoolean("fav", false);
             s.hasColor = o.has("mode");
             if (s.hasColor) {
                 s.colorMode = o.optInt("mode", 1);
@@ -71,6 +73,30 @@ public final class VideoPrefs {
         return s != null && s.played;
     }
 
+    public static boolean isFavorite(Context ctx, String key) {
+        State s = load(ctx, key);
+        return s != null && s.favorite;
+    }
+
+    /** Toggle favorite; creates a prefs entry if needed. Returns new favorite state. */
+    public static boolean toggleFavorite(Context ctx, String key) {
+        if (ctx == null || key == null || key.isEmpty()) return false;
+        State s = load(ctx, key);
+        if (s == null) s = new State();
+        s.favorite = !s.favorite;
+        save(ctx, key, s);
+        return s.favorite;
+    }
+
+    public static void setFavorite(Context ctx, String key, boolean favorite) {
+        if (ctx == null || key == null || key.isEmpty()) return;
+        State s = load(ctx, key);
+        if (s == null) s = new State();
+        if (s.favorite == favorite) return;
+        s.favorite = favorite;
+        save(ctx, key, s);
+    }
+
     /** 0..1 progress fraction, or -1 if unknown. */
     public static float progressFraction(Context ctx, String key) {
         State s = load(ctx, key);
@@ -84,10 +110,13 @@ public final class VideoPrefs {
     public static void save(Context ctx, String key, State state) {
         if (ctx == null || key == null || key.isEmpty() || state == null) return;
         try {
+            // Merge so callers can update one field without wiping others.
+            State prev = load(ctx, key);
             JSONObject o = new JSONObject();
             o.put("pos", Math.max(0L, state.positionUs));
             o.put("dur", Math.max(0L, state.durationUs));
-            o.put("played", true);
+            o.put("played", state.played);
+            o.put("fav", state.favorite);
             if (state.hasColor) {
                 o.put("mode", state.colorMode);
                 o.put("exp", state.exposure);
@@ -95,17 +124,13 @@ public final class VideoPrefs {
                 o.put("gam", state.gamma);
                 o.put("sat", state.saturation);
                 o.put("lim", state.limitedExpand);
-            } else {
-                // Preserve previous color knobs if present.
-                State prev = load(ctx, key);
-                if (prev != null && prev.hasColor) {
-                    o.put("mode", prev.colorMode);
-                    o.put("exp", prev.exposure);
-                    o.put("con", prev.contrast);
-                    o.put("gam", prev.gamma);
-                    o.put("sat", prev.saturation);
-                    o.put("lim", prev.limitedExpand);
-                }
+            } else if (prev != null && prev.hasColor) {
+                o.put("mode", prev.colorMode);
+                o.put("exp", prev.exposure);
+                o.put("con", prev.contrast);
+                o.put("gam", prev.gamma);
+                o.put("sat", prev.saturation);
+                o.put("lim", prev.limitedExpand);
             }
             sp(ctx).edit().putString(key, o.toString()).apply();
         } catch (Exception ignored) {

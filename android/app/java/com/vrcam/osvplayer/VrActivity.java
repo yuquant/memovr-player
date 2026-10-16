@@ -165,10 +165,12 @@ public class VrActivity extends NativeActivity {
                                   float exposure, float contrast, float gamma,
                                   float saturation, boolean limited) {
         if (videoKey == null || videoKey.isEmpty()) return;
+        VideoPrefs.State prev = VideoPrefs.load(this, videoKey);
         VideoPrefs.State s = new VideoPrefs.State();
         s.positionUs = Math.max(0L, posUs);
         s.durationUs = Math.max(0L, durUs);
         s.played = true;
+        s.favorite = prev != null && prev.favorite;
         s.hasColor = true;
         s.colorMode = colorMode;
         s.exposure = exposure;
@@ -179,6 +181,18 @@ public class VrActivity extends NativeActivity {
         VideoPrefs.save(this, videoKey, s);
         Log.i(TAG, "saved prefs key=" + videoKey + " pos=" + posUs + " dur=" + durUs
                 + " mode=" + colorMode);
+    }
+
+    /** Called from native on double-trigger during playback. Returns new favorite state. */
+    public boolean toggleFavorite() {
+        if (videoKey == null || videoKey.isEmpty()) return false;
+        boolean fav = VideoPrefs.toggleFavorite(this, videoKey);
+        Log.i(TAG, "favorite=" + fav + " key=" + videoKey);
+        return fav;
+    }
+
+    public boolean isFavorite() {
+        return VideoPrefs.isFavorite(this, videoKey);
     }
 
     public static native void nativeSnapPlaybackClock();

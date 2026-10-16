@@ -922,6 +922,29 @@ public class LauncherActivity extends Activity {
                     thumbWrap.addView(fill, fp);
                 }
             }
+            // Favorite badge: always shown on .osv tiles; tap toggles without opening video.
+            TextView favBadge = new TextView(this);
+            boolean isFav = VideoPrefs.isFavorite(this, prefsKey);
+            favBadge.setText(isFav ? "★" : "☆");
+            favBadge.setTextColor(isFav ? 0xFFFFD54F : 0xCCFFFFFF);
+            favBadge.setTextSize(22);
+            favBadge.setGravity(Gravity.CENTER);
+            favBadge.setPadding(dp(6), dp(2), dp(6), dp(2));
+            GradientDrawable favBg = new GradientDrawable();
+            favBg.setColor(0x66000000);
+            favBg.setCornerRadius(dp(10));
+            favBadge.setBackground(favBg);
+            FrameLayout.LayoutParams favLp = new FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            favLp.gravity = Gravity.TOP | Gravity.END;
+            favLp.setMargins(0, dp(4), dp(4), 0);
+            favBadge.setLayoutParams(favLp);
+            favBadge.setOnClickListener(v -> {
+                boolean now = VideoPrefs.toggleFavorite(this, prefsKey);
+                favBadge.setText(now ? "★" : "☆");
+                favBadge.setTextColor(now ? 0xFFFFD54F : 0xCCFFFFFF);
+            });
+            thumbWrap.addView(favBadge);
             cell.addView(thumbWrap);
         }
 

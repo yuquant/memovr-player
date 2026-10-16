@@ -70,7 +70,7 @@ static const char* s_uiFragmentShader = R"_(
     uniform vec4 uRect; // L, R, B, T
     uniform float uRadius; // radius
     uniform float uAspect; // screen aspect
-    uniform int uMode; // 0=Rect, 1=Play, 2=Pause, 3=Time, 4=Speed MB/s, 5=0.2x label
+    uniform int uMode; // 0=Rect, 1=Play, 2=Pause, 3=Time, 4=Speed MB/s, 5=0.2x label, 6=Star
     uniform int uTimeSec; 
     uniform int uTimeFmt; // 0=MM:SS, 1=HH:MM:SS, 2=speed (uTimeSec = MB/s * 10)
     layout(location = 0) out vec4 outColor;
@@ -296,6 +296,16 @@ static const char* s_uiFragmentShader = R"_(
             float thickness = 0.22;
             float alpha = smoothstep(thickness, thickness - 0.12, d);
             if (alpha < 0.01) discard;
+            outColor = vec4(uColor.rgb, uColor.a * alpha);
+        } else if (uMode == 6) {
+            // 5-point star (polar radius compare)
+            float ang = atan(p.x, p.y);
+            float r = length(p) / max(halfSize.y, 0.001);
+            float t = abs(fract((ang / 6.2831853) * 5.0 + 0.5) - 0.5) * 2.0;
+            float starR = mix(0.95, 0.38, t);
+            float d = r - starR;
+            if (d > 0.04) discard;
+            float alpha = smoothstep(0.04, -0.02, d);
             outColor = vec4(uColor.rgb, uColor.a * alpha);
         }
     }
@@ -1420,8 +1430,13 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
         }
     }
 
+    bool IsFavoriteToastVisible() const {
+        return std::chrono::steady_clock::now() < m_favToastUntil;
+    }
+
     bool IsPlaybackHudVisible() const {
         if (m_triggerHeld) return true;
+        if (IsFavoriteToastVisible()) return true;
         return std::chrono::steady_clock::now() < m_hudVisibleUntil;
     }
 
@@ -1540,6 +1555,36 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
         if (m_hudHoverSlow) {
             DrawUIElement(layerView, hudMvp, 0.08f, 0.16f, -0.425f, -0.385f, 1.0f, 1.0f, 1.0f, 0.2f, 0);
         }
+
+        // Favorite toast (double-trigger): gold star when on, dim outline when off
+        if (IsFavoriteToastVisible()) {
+            if (m_favToastOn) {
+                DrawUIElement(layerView, hudMvp, -0.05f, 0.05f, -0.30f, -0.22f, 1.0f, 0.82f, 0.2f, 1.0f, 6);
+            } else {
+                DrawUIElement(layerView, hudMvp, -0.05f, 0.05f, -0.30f, -0.22f, 0.55f, 0.55f, 0.6f, 0.7f, 6);
+            }
+        }
+    }
+
+    bool ToggleFavoriteViaJni(bool& outFavorite) {
+        outFavorite = false;
+        if (!m_options || !m_options->Activity) return false;
+        JNIEnv* env = GetJniEnv();
+        if (!env) return false;
+        if (!m_toggleFavoriteMid) {
+            jclass cls = env->GetObjectClass(m_options->Activity);
+            if (!cls) return false;
+            m_toggleFavoriteMid = env->GetMethodID(cls, "toggleFavorite", "()Z");
+            env->DeleteLocalRef(cls);
+            if (!m_toggleFavoriteMid) return false;
+        }
+        jboolean fav = env->CallBooleanMethod(m_options->Activity, m_toggleFavoriteMid);
+        if (env->ExceptionCheck()) {
+            env->ExceptionClear();
+            return false;
+        }
+        outFavorite = fav == JNI_TRUE;
+        return true;
     }
 
     bool QueryBuffering(float& outMBps) {
@@ -1846,15 +1891,35 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
         const float dy = input.y - m_lastInput[hand].y;
         
         if (m_player) {
-            const bool hudWasVisible = IsPlaybackHudVisible();
+            // Favorite toast keeps HUD visible; ignore it for "was HUD up" click semantics.
+            const bool hudWasVisible = std::chrono::steady_clock::now() < m_hudVisibleUntil || m_triggerHeld;
             if (input.triggerValue > 0.55f) {
                 m_triggerHeldThisFrame = true;
                 ShowPlaybackHud(0.4f);
             }
             if (input.triggerPressed) {
-                ShowPlaybackHud();
-                if (hudWasVisible) {
-                    m_triggerPressedPending = true;
+                auto now = std::chrono::steady_clock::now();
+                const float sinceLast = m_lastTriggerClickValid
+                    ? std::chrono::duration<float>(now - m_lastTriggerClick).count()
+                    : 1.f;
+                if (m_lastTriggerClickValid && sinceLast < 0.4f) {
+                    // Double-trigger → toggle favorite (do not treat as HUD click).
+                    bool fav = false;
+                    if (ToggleFavoriteViaJni(fav)) {
+                        m_favToastOn = fav;
+                        m_favToastUntil = now + std::chrono::milliseconds(1500);
+                        Log::Write(Log::Level::Info, Fmt("favorite toast %s", fav ? "on" : "off"));
+                    }
+                    m_triggerPressedPending = false;
+                    m_lastTriggerClickValid = false;
+                    ShowPlaybackHud();
+                } else {
+                    m_lastTriggerClick = now;
+                    m_lastTriggerClickValid = true;
+                    ShowPlaybackHud();
+                    if (hudWasVisible) {
+                        m_triggerPressedPending = true;
+                    }
                 }
             }
         }
@@ -1967,6 +2032,10 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
     bool m_triggerPressedPending{false};
     bool m_triggerHeld{false};
     bool m_triggerHeldThisFrame{false};
+    bool m_lastTriggerClickValid{false};
+    std::chrono::steady_clock::time_point m_lastTriggerClick{};
+    bool m_favToastOn{false};
+    std::chrono::steady_clock::time_point m_favToastUntil{};
     bool m_hudHoverProgress{false};
     bool m_hudHoverPlayPause{false};
     bool m_hudHoverSlow{false};
@@ -1996,6 +2065,7 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
     GLint m_uiMVPLoc{-1};
     jmethodID m_bufIsBufferingMid{nullptr};
     jmethodID m_bufSpeedMid{nullptr};
+    jmethodID m_toggleFavoriteMid{nullptr};
 
     XrMatrix4x4f m_hudModelMatrix;
     bool m_hudMatrixValid{false};
