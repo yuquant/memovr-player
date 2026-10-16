@@ -1717,13 +1717,26 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
                 const float t = (hx - kHudProgressL) / (kHudProgressR - kHudProgressL);
                 m_hudHoverProgress = true;
                 m_hudHoverT = std::max(0.f, std::min(1.f, t));
-                if (pressed) {
+                // Click or drag (trigger held) so the frame follows the bar while paused.
+                if (pressed || m_triggerHeld) {
                     const int64_t dur = m_player->getDurationUs();
                     if (dur > 0) {
-                        m_player->seekToUs((int64_t)((double)dur * (double)m_hudHoverT));
+                        const int64_t targetUs = (int64_t)((double)dur * (double)m_hudHoverT);
+                        auto now = std::chrono::steady_clock::now();
+                        const int64_t deltaUs = targetUs - m_lastProgressSeekUs;
+                        const bool movedEnough = m_lastProgressSeekUs < 0 ||
+                            deltaUs > 200000 || deltaUs < -200000;  // 0.2s
+                        const bool cooledDown = !m_lastProgressSeekTimeValid ||
+                            std::chrono::duration<float>(now - m_lastProgressSeekTime).count() > 0.12f;
+                        if (pressed || (movedEnough && cooledDown)) {
+                            m_player->seekToUs(targetUs);
+                            m_lastProgressSeekUs = targetUs;
+                            m_lastProgressSeekTime = now;
+                            m_lastProgressSeekTimeValid = true;
+                        }
                     }
                     ShowPlaybackHud();
-                    pressed = false;
+                    if (pressed) pressed = false;
                 }
             }
         }
@@ -1797,6 +1810,7 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
                 m_seekingHand = hand;
                 m_pendingSeekTargetUs = m_player->getPositionUs();
                 m_lastSeekTickTime = now;
+                m_lastLiveSeekTime = now;
                 ShowPlaybackHud(100.f); // 持续显示 HUD
             } else {
                 float dt = std::chrono::duration<float>(now - m_lastSeekTickTime).count();
@@ -1819,6 +1833,12 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
                 }
                 
                 m_lastSeekTickTime = now;
+                // Live preview while scrubbing (especially when paused).
+                float sinceLive = std::chrono::duration<float>(now - m_lastLiveSeekTime).count();
+                if (sinceLive > 0.15f) {
+                    m_player->seekToUs(m_pendingSeekTargetUs);
+                    m_lastLiveSeekTime = now;
+                }
                 ShowPlaybackHud(100.f);
             }
         } else if (m_seekingHand == hand && fabsf(input.x) < 0.2f) {
@@ -1870,6 +1890,10 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
 
     int64_t m_pendingSeekTargetUs{-1};
     std::chrono::steady_clock::time_point m_lastSeekTickTime{};
+    std::chrono::steady_clock::time_point m_lastLiveSeekTime{};
+    int64_t m_lastProgressSeekUs{-1};
+    std::chrono::steady_clock::time_point m_lastProgressSeekTime{};
+    bool m_lastProgressSeekTimeValid{false};
     int m_seekingHand{-1};
 
     GLuint m_swapchainFramebuffer{0};
