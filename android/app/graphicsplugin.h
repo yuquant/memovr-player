@@ -63,6 +63,9 @@ struct IGraphicsPlugin {
     virtual void UpdateHudInteraction(const XrPosef& viewPose, const XrFovf& fov,
                                       const XrPosef* aimPose, const bool* aimValid, int aimCount) {}
 
+    // HUD prev/next asked to leave VR and open adjacent video (consume once).
+    virtual bool ConsumeExitPlaybackRequest() { return false; }
+
     struct controllerInputAction {
         float x = 0.f;
         float y = 0.f;

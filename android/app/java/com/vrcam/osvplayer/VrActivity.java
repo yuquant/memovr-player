@@ -6,7 +6,10 @@ import android.os.Bundle;
 import android.os.ParcelFileDescriptor;
 import android.util.Log;
 
+import java.util.ArrayList;
+import java.util.List;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 
 public class VrActivity extends NativeActivity {
     private static final String TAG = "OsvVr";
@@ -23,6 +26,15 @@ public class VrActivity extends NativeActivity {
     public static int videoFd = -1;
     /** Stable prefs key: (smb|local):path|size — set by Launcher before VR. */
     public static String videoKey = "";
+
+    /** Current-folder .osv playlist (browse order). Set by Launcher before VR. */
+    public static final List<BrowserEntry> playQueue = new ArrayList<>();
+    public static int playQueueIndex = -1;
+    /**
+     * Non-zero after HUD prev/next: Launcher should play queue[index + delta].
+     * Written from VR thread / UI; consumed on launcher resume.
+     */
+    public static final AtomicInteger pendingPlayDelta = new AtomicInteger(0);
 
     /** Native android_main still running — Launcher must wait before next startVr. */
     private static final AtomicBoolean sNativeLoopRunning = new AtomicBoolean(false);
@@ -193,6 +205,45 @@ public class VrActivity extends NativeActivity {
 
     public boolean isFavorite() {
         return VideoPrefs.isFavorite(this, videoKey);
+    }
+
+    public boolean hasPrevVideo() {
+        return playQueueIndex > 0 && playQueueIndex < playQueue.size();
+    }
+
+    public boolean hasNextVideo() {
+        return playQueueIndex >= 0 && playQueueIndex + 1 < playQueue.size();
+    }
+
+    /**
+     * HUD prev/next: queue adjacent play then exit VR so Launcher opens the next file.
+     * @param delta -1 previous, +1 next
+     * @return false if no adjacent item
+     */
+    public boolean requestPlayAdjacent(int delta) {
+        if (delta != -1 && delta != 1) return false;
+        int next = playQueueIndex + delta;
+        if (next < 0 || next >= playQueue.size()) return false;
+        pendingPlayDelta.set(delta);
+        Log.i(TAG, "requestPlayAdjacent delta=" + delta + " -> index " + next
+                + " / " + playQueue.size());
+        return true;
+    }
+
+    public static void setPlayQueue(List<BrowserEntry> osvEntries, BrowserEntry current) {
+        playQueue.clear();
+        playQueueIndex = -1;
+        if (osvEntries == null || osvEntries.isEmpty() || current == null) return;
+        playQueue.addAll(osvEntries);
+        for (int i = 0; i < playQueue.size(); i++) {
+            BrowserEntry e = playQueue.get(i);
+            if (e.path != null && e.path.equals(current.path) && e.size == current.size
+                    && e.smb == current.smb) {
+                playQueueIndex = i;
+                break;
+            }
+        }
+        Log.i(TAG, "playQueue size=" + playQueue.size() + " index=" + playQueueIndex);
     }
 
     public static native void nativeSnapPlaybackClock();

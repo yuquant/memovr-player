@@ -70,7 +70,7 @@ static const char* s_uiFragmentShader = R"_(
     uniform vec4 uRect; // L, R, B, T
     uniform float uRadius; // radius
     uniform float uAspect; // screen aspect
-    uniform int uMode; // 0=Rect, 1=Play, 2=Pause, 3=Time, 4=Speed MB/s, 5=0.2x label, 6=Star
+    uniform int uMode; // 0=Rect, 1=Play, 2=Pause, 3=Time, 4=Speed MB/s, 5=0.2x label, 6=Star, 7=SkipPrev, 8=SkipNext
     uniform int uTimeSec; 
     uniform int uTimeFmt; // 0=MM:SS, 1=HH:MM:SS, 2=speed (uTimeSec = MB/s * 10)
     layout(location = 0) out vec4 outColor;
@@ -307,6 +307,31 @@ static const char* s_uiFragmentShader = R"_(
             if (d > 0.04) discard;
             float alpha = smoothstep(0.04, -0.02, d);
             outColor = vec4(uColor.rgb, uColor.a * alpha);
+        } else if (uMode == 7 || uMode == 8) {
+            // Skip prev |◀  (7)  /  skip next ▶|  (8) — bar + triangle, unlike single play ▶
+            float hw = halfSize.x;
+            float hh = halfSize.y;
+            bool isPrev = (uMode == 7);
+            // Vertical end-cap bar
+            float barHalfW = hw * 0.14;
+            float barX = isPrev ? (-hw * 0.78) : (hw * 0.78);
+            bool inBar = abs(p.x - barX) <= barHalfW && abs(p.y) <= hh * 0.82;
+            // Compact triangle (smaller than play)
+            float triCenterX = isPrev ? (hw * 0.12) : (-hw * 0.12);
+            float triHw = hw * 0.55;
+            float triHh = hh * 0.78;
+            float lx = p.x - triCenterX;
+            float slope = triHh / (1.4 * triHw);
+            bool inTri = false;
+            if (isPrev) {
+                float max_y = slope * (triHw + lx);
+                inTri = (lx <= triHw * 0.85) && (lx >= -triHw) && (abs(p.y) <= max_y);
+            } else {
+                float max_y = slope * (triHw - lx);
+                inTri = (lx >= -triHw * 0.85) && (lx <= triHw) && (abs(p.y) <= max_y);
+            }
+            if (!inBar && !inTri) discard;
+            outColor = uColor;
         }
     }
 )_";
@@ -1528,32 +1553,56 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
         int secDur = (int)(dur / 1000000);
         int timeFmt = (secDur >= 3600) ? 1 : 0; // 1 for HH:MM:SS, 0 for MM:SS
         
-        // Left time
-        DrawUIElement(layerView, hudMvp, kHudProgressL, kHudProgressL + 0.10f, tB, tT, 0.9f, 0.9f, 0.9f, 0.9f, 3, secPos, timeFmt);
-        
-        // Right time
-        DrawUIElement(layerView, hudMvp, kHudProgressR - 0.10f, kHudProgressR, tB, tT, 0.9f, 0.9f, 0.9f, 0.9f, 3, secDur, timeFmt);
-        
-        // Play / Pause button
-        bool isPaused = m_player->isPaused();
-        int btnMode = isPaused ? 1 : 2; 
-        DrawUIElement(layerView, hudMvp, -0.025f, 0.025f, -0.43f, -0.38f, 0.9f, 0.9f, 0.9f, 0.9f, btnMode);
-        
-        if (m_hudHoverPlayPause) {
-            // Hover highlight for button
-            DrawUIElement(layerView, hudMvp, -0.04f, 0.04f, -0.44f, -0.37f, 1.0f, 1.0f, 1.0f, 0.2f, 0);
+        // Controls below progress bar: unified white
+        const float wR = 1.0f, wG = 1.0f, wB = 1.0f;
+
+        // Left / right time
+        DrawUIElement(layerView, hudMvp, kHudProgressL, kHudProgressL + 0.10f, tB, tT, wR, wG, wB, 1.0f, 3, secPos, timeFmt);
+        DrawUIElement(layerView, hudMvp, kHudProgressR - 0.10f, kHudProgressR, tB, tT, wR, wG, wB, 1.0f, 3, secDur, timeFmt);
+
+        EnsureAdjacentAvailability();
+
+        // Prev | Play/Pause | Next  (slow-mo further right)
+        const float prevL = -0.115f, prevR = -0.065f;
+        const float nextL = 0.065f, nextR = 0.115f;
+        const float btnB = -0.43f, btnT = -0.38f;
+
+        {
+            const float a = m_hasPrevVideo ? 1.0f : 0.28f;
+            DrawUIElement(layerView, hudMvp, prevL, prevR, btnB, btnT, wR, wG, wB, a, 7);
+            if (m_hudHoverPrev && m_hasPrevVideo) {
+                DrawUIElement(layerView, hudMvp, prevL - 0.015f, prevR + 0.015f, btnB - 0.01f, btnT + 0.01f,
+                              wR, wG, wB, 0.2f, 0);
+            }
         }
 
-        // Slow-mo toggle (0.2x) to the right of play/pause — smaller than play/pause icon
+        bool isPaused = m_player->isPaused();
+        int btnMode = isPaused ? 1 : 2;
+        DrawUIElement(layerView, hudMvp, -0.025f, 0.025f, btnB, btnT, wR, wG, wB, 1.0f, btnMode);
+
+        if (m_hudHoverPlayPause) {
+            DrawUIElement(layerView, hudMvp, -0.04f, 0.04f, -0.44f, -0.37f, wR, wG, wB, 0.2f, 0);
+        }
+
+        {
+            const float a = m_hasNextVideo ? 1.0f : 0.28f;
+            DrawUIElement(layerView, hudMvp, nextL, nextR, btnB, btnT, wR, wG, wB, a, 8);
+            if (m_hudHoverNext && m_hasNextVideo) {
+                DrawUIElement(layerView, hudMvp, nextL - 0.015f, nextR + 0.015f, btnB - 0.01f, btnT + 0.01f,
+                              wR, wG, wB, 0.2f, 0);
+            }
+        }
+
+        // Slow-mo toggle (0.2x): white; on = full opacity + light backdrop
         const bool slowOn = m_player->isSlowMotion();
         if (slowOn) {
-            DrawUIElement(layerView, hudMvp, 0.085f, 0.155f, -0.422f, -0.388f, 1.0f, 0.75f, 0.2f, 0.35f, 0);
-            DrawUIElement(layerView, hudMvp, 0.09f, 0.15f, -0.42f, -0.39f, 1.0f, 0.85f, 0.25f, 1.0f, 5);
+            DrawUIElement(layerView, hudMvp, 0.145f, 0.215f, -0.422f, -0.388f, wR, wG, wB, 0.25f, 0);
+            DrawUIElement(layerView, hudMvp, 0.15f, 0.21f, -0.42f, -0.39f, wR, wG, wB, 1.0f, 5);
         } else {
-            DrawUIElement(layerView, hudMvp, 0.09f, 0.15f, -0.42f, -0.39f, 0.65f, 0.65f, 0.7f, 0.85f, 5);
+            DrawUIElement(layerView, hudMvp, 0.15f, 0.21f, -0.42f, -0.39f, wR, wG, wB, 0.55f, 5);
         }
         if (m_hudHoverSlow) {
-            DrawUIElement(layerView, hudMvp, 0.08f, 0.16f, -0.425f, -0.385f, 1.0f, 1.0f, 1.0f, 0.2f, 0);
+            DrawUIElement(layerView, hudMvp, 0.14f, 0.22f, -0.425f, -0.385f, wR, wG, wB, 0.2f, 0);
         }
 
         // Favorite toast (double-trigger): gold star when on, dim outline when off
@@ -1585,6 +1634,69 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
         }
         outFavorite = fav == JNI_TRUE;
         return true;
+    }
+
+    void EnsureAdjacentAvailability() {
+        if (m_adjacentAvailCached) return;
+        m_hasPrevVideo = false;
+        m_hasNextVideo = false;
+        if (!m_options || !m_options->Activity) {
+            m_adjacentAvailCached = true;
+            return;
+        }
+        JNIEnv* env = GetJniEnv();
+        if (!env) {
+            m_adjacentAvailCached = true;
+            return;
+        }
+        jclass cls = env->GetObjectClass(m_options->Activity);
+        if (!cls) {
+            m_adjacentAvailCached = true;
+            return;
+        }
+        if (!m_hasPrevMid) m_hasPrevMid = env->GetMethodID(cls, "hasPrevVideo", "()Z");
+        if (!m_hasNextMid) m_hasNextMid = env->GetMethodID(cls, "hasNextVideo", "()Z");
+        if (m_hasPrevMid) {
+            m_hasPrevVideo = env->CallBooleanMethod(m_options->Activity, m_hasPrevMid) == JNI_TRUE;
+            if (env->ExceptionCheck()) {
+                env->ExceptionClear();
+                m_hasPrevVideo = false;
+            }
+        }
+        if (m_hasNextMid) {
+            m_hasNextVideo = env->CallBooleanMethod(m_options->Activity, m_hasNextMid) == JNI_TRUE;
+            if (env->ExceptionCheck()) {
+                env->ExceptionClear();
+                m_hasNextVideo = false;
+            }
+        }
+        env->DeleteLocalRef(cls);
+        m_adjacentAvailCached = true;
+    }
+
+    bool RequestPlayAdjacentViaJni(int delta) {
+        if (!m_options || !m_options->Activity) return false;
+        JNIEnv* env = GetJniEnv();
+        if (!env) return false;
+        if (!m_requestPlayAdjacentMid) {
+            jclass cls = env->GetObjectClass(m_options->Activity);
+            if (!cls) return false;
+            m_requestPlayAdjacentMid = env->GetMethodID(cls, "requestPlayAdjacent", "(I)Z");
+            env->DeleteLocalRef(cls);
+            if (!m_requestPlayAdjacentMid) return false;
+        }
+        jboolean ok = env->CallBooleanMethod(m_options->Activity, m_requestPlayAdjacentMid, (jint)delta);
+        if (env->ExceptionCheck()) {
+            env->ExceptionClear();
+            return false;
+        }
+        return ok == JNI_TRUE;
+    }
+
+    bool ConsumeExitPlaybackRequest() override {
+        const bool v = m_wantsExitPlayback;
+        m_wantsExitPlayback = false;
+        return v;
     }
 
     bool QueryBuffering(float& outMBps) {
@@ -1781,6 +1893,8 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
         m_lastViewPose = viewPose;
         m_hudHoverProgress = false;
         m_hudHoverPlayPause = false;
+        m_hudHoverPrev = false;
+        m_hudHoverNext = false;
         m_hudHoverSlow = false;
         m_hudHoverVolume = false;
         m_triggerHeld = m_triggerHeldThisFrame;
@@ -1801,11 +1915,13 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
             return;
         }
 
+        EnsureAdjacentAvailability();
+
         bool pressed = m_triggerPressedPending;
         m_triggerPressedPending = false;
 
         bool anyHit = false;
-        
+
         for (int i = 0; i < aimCount; i++) {
             if (!aimValid[i]) continue;
             float hx = 0.f, hy = 0.f;
@@ -1816,11 +1932,25 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
             const float tB = -0.45f;
             const float tT = -0.39f;
 
-            bool hitPlayPause = false;
-            bool hitSlow = false;
-            // Check Play/Pause hover first (highest priority)
-            if (hx >= -0.06f && hx <= 0.06f && hy >= tB && hy <= (tT + 0.02f)) {
-                hitPlayPause = true;
+            bool hitTransport = false;
+
+            // Previous video (left of play/pause)
+            if (hx >= -0.13f && hx <= -0.055f && hy >= tB && hy <= (tT + 0.02f)) {
+                hitTransport = true;
+                anyHit = true;
+                m_hudHoverPrev = true;
+                if (pressed && m_hasPrevVideo) {
+                    if (RequestPlayAdjacentViaJni(-1)) {
+                        m_wantsExitPlayback = true;
+                    }
+                    ShowPlaybackHud();
+                    pressed = false;
+                }
+            }
+
+            // Play/Pause
+            if (!hitTransport && hx >= -0.06f && hx <= 0.06f && hy >= tB && hy <= (tT + 0.02f)) {
+                hitTransport = true;
                 anyHit = true;
                 m_hudHoverPlayPause = true;
                 if (pressed) {
@@ -1830,8 +1960,23 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
                 }
             }
 
-            // Slow-mo 0.2x toggle next to play/pause
-            if (!hitPlayPause && hx >= 0.08f && hx <= 0.16f && hy >= tB && hy <= (tT + 0.02f)) {
+            // Next video (right of play/pause)
+            if (!hitTransport && hx >= 0.055f && hx <= 0.13f && hy >= tB && hy <= (tT + 0.02f)) {
+                hitTransport = true;
+                anyHit = true;
+                m_hudHoverNext = true;
+                if (pressed && m_hasNextVideo) {
+                    if (RequestPlayAdjacentViaJni(1)) {
+                        m_wantsExitPlayback = true;
+                    }
+                    ShowPlaybackHud();
+                    pressed = false;
+                }
+            }
+
+            // Slow-mo 0.2x further right
+            bool hitSlow = false;
+            if (!hitTransport && hx >= 0.14f && hx <= 0.22f && hy >= tB && hy <= (tT + 0.02f)) {
                 hitSlow = true;
                 anyHit = true;
                 m_hudHoverSlow = true;
@@ -1842,13 +1987,12 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
                 }
             }
 
-            // Expand hit area slightly vertically so it's easier to grab, but do not overlap play/pause
-            if (!hitPlayPause && !hitSlow && hx >= kHudProgressL && hx <= kHudProgressR && hy >= (pB - 0.04f) && hy <= (pT + 0.04f)) {
+            // Progress bar (avoid overlapping transport buttons)
+            if (!hitTransport && !hitSlow && hx >= kHudProgressL && hx <= kHudProgressR && hy >= (pB - 0.04f) && hy <= (pT + 0.04f)) {
                 anyHit = true;
                 const float t = (hx - kHudProgressL) / (kHudProgressR - kHudProgressL);
                 m_hudHoverProgress = true;
                 m_hudHoverT = std::max(0.f, std::min(1.f, t));
-                // Click or drag (trigger held) so the frame follows the bar while paused.
                 if (pressed || m_triggerHeld) {
                     const int64_t dur = m_player->getDurationUs();
                     if (dur > 0) {
@@ -2038,8 +2182,14 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
     std::chrono::steady_clock::time_point m_favToastUntil{};
     bool m_hudHoverProgress{false};
     bool m_hudHoverPlayPause{false};
+    bool m_hudHoverPrev{false};
+    bool m_hudHoverNext{false};
     bool m_hudHoverSlow{false};
     bool m_hudHoverVolume{false};
+    bool m_hasPrevVideo{false};
+    bool m_hasNextVideo{false};
+    bool m_adjacentAvailCached{false};
+    bool m_wantsExitPlayback{false};
     float m_hudHoverT{0.f};
     std::chrono::steady_clock::time_point m_hudVisibleUntil{};
     controllerInputAction m_lastInput[2];
@@ -2066,6 +2216,9 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
     jmethodID m_bufIsBufferingMid{nullptr};
     jmethodID m_bufSpeedMid{nullptr};
     jmethodID m_toggleFavoriteMid{nullptr};
+    jmethodID m_hasPrevMid{nullptr};
+    jmethodID m_hasNextMid{nullptr};
+    jmethodID m_requestPlayAdjacentMid{nullptr};
 
     XrMatrix4x4f m_hudModelMatrix;
     bool m_hudMatrixValid{false};

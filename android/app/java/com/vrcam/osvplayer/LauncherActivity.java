@@ -61,6 +61,8 @@ public class LauncherActivity extends Activity {
     private SmbPlayCache mSmbCache;
     private final ExecutorService mIo = Executors.newSingleThreadExecutor();
     private volatile boolean mScanning;
+    /** .osv entries from the last directory listing (browse order). */
+    private final List<BrowserEntry> mLastOsvPlaylist = new ArrayList<>();
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -340,6 +342,9 @@ public class LauncherActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
+        if (consumePendingAdjacentPlay()) {
+            return;
+        }
         // User may grant all-files access then return via Quest home / back.
         if (mPendingUri != null && !needStoragePermission() && !needManageStoragePermission()) {
             Uri pending = mPendingUri;
@@ -791,6 +796,13 @@ public class LauncherActivity extends Activity {
             Collections.sort(entries, (a, b) -> Long.compare(b.mtime, a.mtime));
         }
 
+        mLastOsvPlaylist.clear();
+        for (BrowserEntry e : entries) {
+            if (e.kind == BrowserEntry.Kind.OSV) {
+                mLastOsvPlaylist.add(e);
+            }
+        }
+
         final int gap = dp(14);
         final int icon = gridIconSize();
         final int cols = gridColumnCount(icon, gap);
@@ -1004,6 +1016,7 @@ public class LauncherActivity extends Activity {
     }
 
     private void playEntry(BrowserEntry entry) {
+        VrActivity.setPlayQueue(mLastOsvPlaylist, entry);
         VrActivity.videoKey = entry.prefsKey();
         if (!entry.smb) {
             playPath(entry.path);
@@ -1065,6 +1078,9 @@ public class LauncherActivity extends Activity {
     }
 
     private void playUri(Uri uri) {
+        // External VIEW has no folder playlist.
+        VrActivity.playQueue.clear();
+        VrActivity.playQueueIndex = -1;
         String path = tryResolvePath(uri);
         if (path != null && new File(path).exists()) {
             File f = new File(path);
@@ -1155,12 +1171,30 @@ public class LauncherActivity extends Activity {
         startActivity(intent);
     }
 
+    /** After HUD prev/next: open the adjacent .osv in the current folder queue. */
+    private boolean consumePendingAdjacentPlay() {
+        int delta = VrActivity.pendingPlayDelta.getAndSet(0);
+        if (delta == 0) return false;
+        int idx = VrActivity.playQueueIndex + delta;
+        if (idx < 0 || idx >= VrActivity.playQueue.size()) {
+            android.util.Log.w("OsvLauncher", "adjacent play out of range idx=" + idx);
+            return false;
+        }
+        BrowserEntry next = VrActivity.playQueue.get(idx);
+        mStatus.setText((delta > 0 ? "下一个: " : "上一个: ") + next.name);
+        playEntry(next);
+        return true;
+    }
+
     @Override
     protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
         setIntent(intent);
         // Do NOT release SMB here — VrActivity.onStop owns teardown. Releasing
         // early races with the still-stopping decoder and can wedge the next open.
+        if (consumePendingAdjacentPlay()) {
+            return;
+        }
         Uri uri = intent.getData();
         if (uri != null && Intent.ACTION_VIEW.equals(intent.getAction())) {
             SmbStreamingSession.releaseCurrent();

@@ -1086,6 +1086,11 @@ struct OpenXrProgram : IOpenXrProgram {
 
             m_graphicsPlugin->SetInputAction(hand, input);
         }
+
+        // HUD prev/next sets this after the previous frame's UpdateHudInteraction.
+        if (m_graphicsPlugin->ConsumeExitPlaybackRequest()) {
+            RequestExitPlayback();
+        }
     }
 
     void DestroyVideoEquirectSwapchains() {
