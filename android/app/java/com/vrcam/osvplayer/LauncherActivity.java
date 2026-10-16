@@ -69,8 +69,10 @@ public class LauncherActivity extends Activity {
     private SmbPlayCache mSmbCache;
     private final ExecutorService mIo = Executors.newSingleThreadExecutor();
     private volatile boolean mScanning;
-    /** .osv entries from the last directory listing (browse order). */
+    /** .osv / .mp4 entries from the last directory listing (browse order). */
     private final List<BrowserEntry> mLastOsvPlaylist = new ArrayList<>();
+    /** .jpg entries from the last directory listing. */
+    private final List<BrowserEntry> mLastPhotoPlaylist = new ArrayList<>();
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -726,7 +728,7 @@ public class LauncherActivity extends Activity {
         mIo.execute(() -> {
             List<BrowserEntry> entries = listLocal(dir);
             runOnUiThread(() -> showEntries(entries, String.format(Locale.CHINA,
-                    "本地 %d 项（文件夹、.osv、.mp4）", entries.size())));
+                    "本地 %d 项（文件夹、.osv、.mp4、.jpg）", entries.size())));
         });
     }
 
@@ -746,6 +748,9 @@ public class LauncherActivity extends Activity {
                         child.length(), child.lastModified(), false));
             } else if (name.toLowerCase(Locale.US).endsWith(".mp4")) {
                 out.add(new BrowserEntry(BrowserEntry.Kind.MP4, name, child.getAbsolutePath(),
+                        child.length(), child.lastModified(), false));
+            } else if (isJpegName(name)) {
+                out.add(new BrowserEntry(BrowserEntry.Kind.JPG, name, child.getAbsolutePath(),
                         child.length(), child.lastModified(), false));
             }
         }
@@ -808,7 +813,7 @@ public class LauncherActivity extends Activity {
                 SmbRepository.Parsed p = SmbRepository.parse(path);
                 List<BrowserEntry> entries = SmbRepository.get().list(p.share, p.relative);
                 runOnUiThread(() -> showEntries(entries, String.format(Locale.CHINA,
-                        "SMB %d 项（文件夹、.osv、.mp4）", entries.size())));
+                        "SMB %d 项（文件夹、.osv、.mp4、.jpg）", entries.size())));
             } catch (Exception e) {
                 runOnUiThread(() -> {
                     android.util.Log.w("OsvSmb", "list failed, fallback: " + e.getMessage());
@@ -899,7 +904,7 @@ public class LauncherActivity extends Activity {
         mFileList.removeAllViews();
         if (entries.isEmpty()) {
             TextView empty = new TextView(this);
-            empty.setText("此目录下没有文件夹、.osv 或 .mp4");
+            empty.setText("此目录下没有文件夹、视频或 jpg");
             empty.setTextColor(0xFF9AA0A6);
             empty.setTextSize(15);
             mFileList.addView(empty);
@@ -908,7 +913,7 @@ public class LauncherActivity extends Activity {
         // Newest-first for folder/file listings; keep host/share order from source
         boolean sortByMtime = false;
         for (BrowserEntry e : entries) {
-            if (e.kind == BrowserEntry.Kind.DIR || e.isVideo()) {
+            if (e.kind == BrowserEntry.Kind.DIR || e.isVideo() || e.isPhoto()) {
                 sortByMtime = true;
                 break;
             }
@@ -918,10 +923,10 @@ public class LauncherActivity extends Activity {
         }
 
         mLastOsvPlaylist.clear();
+        mLastPhotoPlaylist.clear();
         for (BrowserEntry e : entries) {
-            if (e.isVideo()) {
-                mLastOsvPlaylist.add(e);
-            }
+            if (e.isVideo()) mLastOsvPlaylist.add(e);
+            else if (e.isPhoto()) mLastPhotoPlaylist.add(e);
         }
 
         final int gap = dp(10);
@@ -1134,10 +1139,20 @@ public class LauncherActivity extends Activity {
         return cell;
     }
 
+    private static boolean isJpegName(String name) {
+        String s = name == null ? "" : name.toLowerCase(Locale.US);
+        return s.endsWith(".jpg") || s.endsWith(".jpeg");
+    }
+
     private void playEntry(BrowserEntry entry) {
-        VrActivity.setPlayQueue(mLastOsvPlaylist, entry);
+        VrActivity.photoMode = entry.isPhoto();
+        VrActivity.setPlayQueue(entry.isPhoto() ? mLastPhotoPlaylist : mLastOsvPlaylist, entry);
         VrActivity.videoMode = entry.videoMode();
         VrActivity.videoKey = entry.prefsKey();
+        if (entry.isPhoto()) {
+            startVr(entry.name, -1);
+            return;
+        }
         if (!entry.smb) {
             playPath(entry.path);
             return;

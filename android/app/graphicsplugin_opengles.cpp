@@ -359,6 +359,8 @@ static const char* s_fragmentShader = R"_(
     in vec2 vTexCoord;
     in vec3 vObjPos;
     uniform samplerExternalOES videoTex;
+    uniform sampler2D uStillTex;
+    uniform int uUseStill;
     uniform mat4 uTexMatrix;
     uniform int uFisheye;
     uniform int uColorMode;
@@ -453,8 +455,15 @@ static const char* s_fragmentShader = R"_(
             uv = vec2(0.5) + 0.5 * r * vec2(cos(phi), sin(phi));
         }
         uv = uv * uUvScale + uUvOffset;
-        uv = (uTexMatrix * vec4(uv, 0.0, 1.0)).xy;
-        outColor = vec4(clamp(applyColor(texture(videoTex, uv).rgb), 0.0, 1.0), 1.0);
+        vec3 rgb;
+        if (uUseStill != 0) {
+            uv.y = 1.0 - uv.y;
+            rgb = texture(uStillTex, uv).rgb;
+        } else {
+            uv = (uTexMatrix * vec4(uv, 0.0, 1.0)).xy;
+            rgb = texture(videoTex, uv).rgb;
+        }
+        outColor = vec4(clamp(applyColor(rgb), 0.0, 1.0), 1.0);
     }
 )_";
 
@@ -774,6 +783,8 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
         m_videoTexLocation = glGetUniformLocation(m_program, "videoTex");
         m_texMatrixLocation = glGetUniformLocation(m_program, "uTexMatrix");
         m_fisheyeLocation = glGetUniformLocation(m_program, "uFisheye");
+        m_stillTexLoc = glGetUniformLocation(m_program, "uStillTex");
+        m_useStillLoc = glGetUniformLocation(m_program, "uUseStill");
         m_uvScaleLocation = glGetUniformLocation(m_program, "uUvScale");
         m_uvOffsetLocation = glGetUniformLocation(m_program, "uUvOffset");
         m_colorModeLocation = glGetUniformLocation(m_program, "uColorMode");
@@ -1239,7 +1250,8 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
         XrMatrix4x4f_CreateTranslationRotationScale(&model, &m_pose.position, &m_pose.orientation, &m_scale);
         XrMatrix4x4f_Multiply(&mvp, &vp, &model);
 
-        if (m_oesTex[0] != 0) {
+        DrainStillUpload();
+        if (m_oesTex[0] != 0 || m_stillReady) {
             if (m_options->VideoMode == "3D-SBS" || m_options->VideoMode == "3D-OU") {
                 GLuint aTexCoord = (GLuint) glGetAttribLocation(m_program, "aTexCoord");
                 int32_t offset = 3 + (eye * 2);
@@ -1257,9 +1269,23 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
                 }
             }
             glActiveTexture(GL_TEXTURE0);
-            glBindTexture(GL_TEXTURE_EXTERNAL_OES, m_oesTex[eyeIndex]);
+            if (m_oesTex[eyeIndex] != 0) {
+                glBindTexture(GL_TEXTURE_EXTERNAL_OES, m_oesTex[eyeIndex]);
+            }
             glUniform1i(m_videoTexLocation, 0);
             glUniform1i(m_fisheyeLocation, m_options->VideoMode == "190-FISHEYE" ? 1 : 0);
+            if (m_stillTex == 0) {
+                glGenTextures(1, &m_stillTex);
+                glBindTexture(GL_TEXTURE_2D, m_stillTex);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+                const uint8_t black[4] = {0, 0, 0, 255};
+                glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, black);
+            }
+            glActiveTexture(GL_TEXTURE1);
+            glBindTexture(GL_TEXTURE_2D, m_stillTex);
+            glUniform1i(m_stillTexLoc, 1);
+            glUniform1i(m_useStillLoc, m_stillReady ? 1 : 0);
             if (sbsErp) {
                 glUniform2f(m_uvScaleLocation, 0.5f, 1.f);
                 glUniform2f(m_uvOffsetLocation, eye == 0 ? 0.f : 0.5f, 0.f);
@@ -1733,6 +1759,37 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
         return v;
     }
 
+    void DrainStillUpload() {
+        std::vector<uint8_t> rgba;
+        int w = 0, h = 0;
+        if (!TakePendingStillImage(rgba, w, h)) return;
+        if (m_stillTex == 0) glGenTextures(1, &m_stillTex);
+        glBindTexture(GL_TEXTURE_2D, m_stillTex);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, rgba.data());
+        m_stillReady = true;
+        m_photoMode = true;
+        Log::Write(Log::Level::Info, Fmt("still photo %dx%d", w, h));
+    }
+
+    void ShiftPhotoViaJni(int delta) {
+        if (!m_options || !m_options->Activity) return;
+        JNIEnv* env = GetJniEnv();
+        if (!env) return;
+        if (!m_shiftPhotoMid) {
+            jclass cls = env->GetObjectClass(m_options->Activity);
+            if (!cls) return;
+            m_shiftPhotoMid = env->GetMethodID(cls, "shiftPhoto", "(I)V");
+            env->DeleteLocalRef(cls);
+            if (!m_shiftPhotoMid) return;
+        }
+        env->CallVoidMethod(m_options->Activity, m_shiftPhotoMid, (jint)delta);
+        if (env->ExceptionCheck()) env->ExceptionClear();
+    }
+
     bool QueryBuffering(float& outMBps) {
         outMBps = 0.f;
         if (!m_options || !m_options->Activity) return false;
@@ -1948,6 +2005,13 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
     }
 
     void SetPlayer(CPlayer* player) override { m_player = player; }
+    void SetPhotoMode(bool photo) override {
+        m_photoMode = photo;
+        if (!photo) {
+            m_stillReady = false;
+            m_photoStickLatched = false;
+        }
+    }
 
     void SetColorKnobs(int mode, float exposure, float contrast, float gamma, float saturation,
                        bool limitedExpand) override {
@@ -2180,7 +2244,18 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
         const float kDeadzoneY = 0.25f;
 
         // 如果我们在进行快进/快退 (优先权高于其他图像调节)
-        if (fabsf(input.x) > kDeadzoneX && (m_seekingHand == -1 || m_seekingHand == hand)) {
+        if (m_photoMode) {
+            if (fabsf(input.x) > 0.65f) {
+                if (!m_photoStickLatched) {
+                    m_photoStickLatched = true;
+                    m_photoStickHand = hand;
+                    ShiftPhotoViaJni(input.x > 0.f ? 1 : -1);
+                }
+            } else if (m_photoStickLatched && m_photoStickHand == hand && fabsf(input.x) < 0.3f) {
+                m_photoStickLatched = false;
+                m_photoStickHand = -1;
+            }
+        } else if (m_player && fabsf(input.x) > kDeadzoneX && (m_seekingHand == -1 || m_seekingHand == hand)) {
             // 开始或继续连续快进/快退
             if (m_seekingHand == -1) {
                 m_seekingHand = hand;
@@ -2217,7 +2292,7 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
                 }
                 ShowPlaybackHud(100.f);
             }
-        } else if (m_seekingHand == hand && fabsf(input.x) < 0.2f) {
+        } else if (!m_photoMode && m_seekingHand == hand && fabsf(input.x) < 0.2f) {
             // 停止连续快进/快退，执行实际的跳转
             if (m_pendingSeekTargetUs >= 0) {
                 m_player->seekToUs(m_pendingSeekTargetUs);
@@ -2314,6 +2389,14 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
     GLint m_fisheyeLocation{0};
     GLint m_uvScaleLocation{-1};
     GLint m_uvOffsetLocation{-1};
+    GLint m_stillTexLoc{-1};
+    GLint m_useStillLoc{-1};
+    GLuint m_stillTex{0};
+    bool m_stillReady{false};
+    bool m_photoMode{false};
+    bool m_photoStickLatched{false};
+    int m_photoStickHand{-1};
+    jmethodID m_shiftPhotoMid{nullptr};
     GLint m_colorModeLocation{0};
     GLint m_limitedLocation{0};
     GLint m_exposureLocation{0};

@@ -2,7 +2,7 @@ package com.vrcam.osvplayer;
 
 /** Folder / host / share / video item in local / SMB browser. */
 public final class BrowserEntry {
-    public enum Kind { HOST, SHARE, DIR, OSV, MP4 }
+    public enum Kind { HOST, SHARE, DIR, OSV, MP4, JPG }
 
     public final Kind kind;
     public final String name;
@@ -28,9 +28,13 @@ public final class BrowserEntry {
         return kind == Kind.OSV || kind == Kind.MP4;
     }
 
-    /** .mp4 opens as side-by-side equirectangular VR180; .osv stays dual-fisheye. */
+    public boolean isPhoto() {
+        return kind == Kind.JPG;
+    }
+
+    /** .mp4 and .jpg open as side-by-side equirectangular VR180; .osv stays dual-fisheye. */
     public String videoMode() {
-        return kind == Kind.MP4 ? "SBS-ERP-VR180" : "190-FISHEYE";
+        return kind == Kind.MP4 || kind == Kind.JPG ? "SBS-ERP-VR180" : "190-FISHEYE";
     }
 
     public String thumbKey() {

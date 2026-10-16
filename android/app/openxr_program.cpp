@@ -1538,6 +1538,51 @@ struct OpenXrProgram : IOpenXrProgram {
     }
 
     bool StartPlayer() override {
+        bool photo = false;
+        if (JNIEnv* env = GetJniEnv()) {
+            if (m_options.Activity) {
+                jclass cls = env->GetObjectClass(m_options.Activity);
+                if (cls) {
+                    jmethodID mid = env->GetMethodID(cls, "isPhotoMode", "()Z");
+                    if (mid) {
+                        photo = env->CallBooleanMethod(m_options.Activity, mid) == JNI_TRUE;
+                        if (env->ExceptionCheck()) {
+                            env->ExceptionClear();
+                            photo = false;
+                        }
+                    }
+                    env->DeleteLocalRef(cls);
+                }
+            }
+        }
+        if (photo) {
+            m_player = nullptr;
+            m_graphicsPlugin->SetPhotoMode(true);
+            m_videoWidth = 16;
+            m_videoHeight = 16;
+            m_graphicsPlugin->SetVideoWidthHeight(m_videoWidth, m_videoHeight);
+            if (!m_graphicsPlugin->CreateVideoSurfaces(m_videoWidth, m_videoHeight)) {
+                Log::Write(Log::Level::Error, "CreateVideoSurfaces failed for photo");
+                return false;
+            }
+            m_prefsSaved = true;
+            if (JNIEnv* env = GetJniEnv()) {
+                if (m_options.Activity) {
+                    jclass cls = env->GetObjectClass(m_options.Activity);
+                    if (cls) {
+                        jmethodID mid = env->GetMethodID(cls, "beginPhotoBrowse", "()V");
+                        if (mid) {
+                            env->CallVoidMethod(m_options.Activity, mid);
+                            if (env->ExceptionCheck()) env->ExceptionClear();
+                        }
+                        env->DeleteLocalRef(cls);
+                    }
+                }
+            }
+            Log::Write(Log::Level::Info, "photo browse SBS-ERP-VR180");
+            return true;
+        }
+        m_graphicsPlugin->SetPhotoMode(false);
         m_player = new CPlayer();
         if (m_player == nullptr) {
             Log::Write(Log::Level::Error, Fmt("new CPlayer error"));

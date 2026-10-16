@@ -6,6 +6,7 @@ import android.os.Bundle;
 import android.os.ParcelFileDescriptor;
 import android.util.Log;
 
+import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -26,8 +27,10 @@ public class VrActivity extends NativeActivity {
     public static int videoFd = -1;
     /** Stable prefs key: (smb|local):path|size — set by Launcher before VR. */
     public static String videoKey = "";
-    /** 190-FISHEYE for .osv, SBS-ERP-VR180 for .mp4. */
+    /** 190-FISHEYE for .osv, SBS-ERP-VR180 for .mp4 and .jpg. */
     public static String videoMode = "190-FISHEYE";
+    /** Still SBS ERP VR180 photo instead of a video decoder. */
+    public static boolean photoMode = false;
 
     /** Current-folder .osv playlist (browse order). Set by Launcher before VR. */
     public static final List<BrowserEntry> playQueue = new ArrayList<>();
@@ -146,6 +149,22 @@ public class VrActivity extends NativeActivity {
     public String getVideoMode() {
         return videoMode != null && !videoMode.isEmpty() ? videoMode : "190-FISHEYE";
     }
+
+    public boolean isPhotoMode() {
+        return photoMode;
+    }
+
+    /** Called from native once the photo VR session is up. */
+    public void beginPhotoBrowse() {
+        PhotoSession.openCurrent(this);
+    }
+
+    /** Joystick left/right while viewing photos. */
+    public void shiftPhoto(int delta) {
+        PhotoSession.shift(this, delta);
+    }
+
+    public static native void nativeSubmitStillImage(int w, int h, ByteBuffer rgba);
 
     /**
      * Resume position in microseconds. -1 = start from beginning (no saved mid-point).

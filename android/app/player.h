@@ -10,6 +10,8 @@
 #include <media/NdkMediaFormat.h>
 #include <android/native_window.h>
 #include "oboe/Oboe.h"
+#include <cstdint>
+#include <vector>
 
 typedef struct MediaFrame_tag {
     MediaFrame_tag() : pts(0), width(0), height(0), data(nullptr) {}
@@ -85,3 +87,8 @@ private:
     int32_t mAudioTrack;
     int mHevcCount;
 };
+
+/** VR180 still photo (RGBA, top row first). Copied; safe to call off the GL thread. */
+void EnqueueStillImage(int w, int h, const uint8_t* rgba, size_t bytes);
+/** Returns true once. Graphics thread uploads the pixels. */
+bool TakePendingStillImage(std::vector<uint8_t>& rgba, int& w, int& h);

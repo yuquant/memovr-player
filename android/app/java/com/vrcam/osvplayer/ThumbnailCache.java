@@ -174,7 +174,28 @@ public final class ThumbnailCache {
         });
     }
 
+    static Bitmap extractJpegBytes(byte[] jpeg) {
+        Bitmap b = PhotoSession.decodeThumb(jpeg);
+        if (b == null) return null;
+        return processFrame(b);
+    }
+
+    private static boolean isJpegPath(String path) {
+        if (path == null) return false;
+        String s = path.toLowerCase(Locale.US);
+        return s.endsWith(".jpg") || s.endsWith(".jpeg");
+    }
+
     static Bitmap extractFile(String localPath) {
+        if (isJpegPath(localPath)) {
+            try {
+                byte[] data = java.nio.file.Files.readAllBytes(new File(localPath).toPath());
+                return extractJpegBytes(data);
+            } catch (Exception e) {
+                Log.w(TAG, "extract jpeg failed: " + e.getMessage());
+                return null;
+            }
+        }
         MediaMetadataRetriever r = new MediaMetadataRetriever();
         try {
             r.setDataSource(localPath);

@@ -23,6 +23,7 @@ final class SmbThumbFetcher {
 
     static Bitmap fetch(Context context, BrowserEntry entry, SmbPlayCache playCache) {
         if (entry == null || entry.isDir()) return null;
+        if (entry.isPhoto()) return fetchJpeg(entry);
         if (playCache != null && playCache.isReady(entry)) {
             return ThumbnailCache.extractFile(playCache.resolve(entry).getAbsolutePath());
         }
@@ -92,6 +93,42 @@ final class SmbThumbFetcher {
             }
             if (thread != null) {
                 thread.quitSafely();
+            }
+        }
+    }
+
+    private static Bitmap fetchJpeg(BrowserEntry entry) {
+        LocalRangeProxy.ContentSource src = null;
+        try {
+            src = SmbRepository.get().openContentSource(entry.path);
+            long size = src.length() > 0 ? src.length() : entry.size;
+            if (size <= 0 || size > Integer.MAX_VALUE) return null;
+            byte[] data = new byte[(int) size];
+            byte[] chunk = new byte[256 * 1024];
+            int off = 0;
+            while (off < data.length) {
+                int want = Math.min(chunk.length, data.length - off);
+                int n = src.readAt(off, chunk, 0, want);
+                if (n <= 0) break;
+                System.arraycopy(chunk, 0, data, off, n);
+                off += n;
+            }
+            if (off <= 0) return null;
+            if (off < data.length) {
+                byte[] trimmed = new byte[off];
+                System.arraycopy(data, 0, trimmed, 0, off);
+                data = trimmed;
+            }
+            return ThumbnailCache.extractJpegBytes(data);
+        } catch (Exception e) {
+            Log.w(TAG, "jpeg thumb failed " + entry.path + ": " + e.getMessage());
+            return null;
+        } finally {
+            if (src != null) {
+                try {
+                    src.close();
+                } catch (Exception ignored) {
+                }
             }
         }
     }

@@ -53,6 +53,7 @@ struct IGraphicsPlugin {
     virtual void SetVideoWidthHeight(int32_t videoWidth, int32_t videoHeight) {};
 
     virtual void SetPlayer(CPlayer* player) {}
+    virtual void SetPhotoMode(bool photo) { (void)photo; }
 
     virtual void SetColorKnobs(int mode, float exposure, float contrast, float gamma, float saturation,
                                bool limitedExpand) {}

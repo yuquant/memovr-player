@@ -9,6 +9,34 @@
 #include <chrono>
 #include <cstring>
 #include <string>
+#include <mutex>
+#include <vector>
+
+static std::mutex gStillMu;
+static std::vector<uint8_t> gStillRgba;
+static int gStillW = 0;
+static int gStillH = 0;
+static bool gStillPending = false;
+
+void EnqueueStillImage(int w, int h, const uint8_t* rgba, size_t bytes) {
+    if (!rgba || w <= 0 || h <= 0 || bytes < (size_t)w * (size_t)h * 4u) return;
+    std::lock_guard<std::mutex> lock(gStillMu);
+    gStillRgba.assign(rgba, rgba + (size_t)w * (size_t)h * 4u);
+    gStillW = w;
+    gStillH = h;
+    gStillPending = true;
+}
+
+bool TakePendingStillImage(std::vector<uint8_t>& rgba, int& w, int& h) {
+    std::lock_guard<std::mutex> lock(gStillMu);
+    if (!gStillPending) return false;
+    rgba.swap(gStillRgba);
+    w = gStillW;
+    h = gStillH;
+    gStillPending = false;
+    gStillRgba.clear();
+    return w > 0 && h > 0 && rgba.size() >= (size_t)w * (size_t)h * 4u;
+}
 
 static std::atomic<CPlayer*> gLivePlayer{nullptr};
 static JavaVM* gBufVm = nullptr;
@@ -206,6 +234,15 @@ void CPlayer::snapClockToPosition() {
     double r = (double)mRate.load();
     if (r < 0.01) r = 0.01;
     mClockT0Us.store(NowUs() - (int64_t)((double)mPositionUs.load() / r));
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_vrcam_osvplayer_VrActivity_nativeSubmitStillImage(JNIEnv* env, jclass, jint w, jint h, jobject buffer) {
+    if (!buffer || w <= 0 || h <= 0) return;
+    void* ptr = env->GetDirectBufferAddress(buffer);
+    jlong cap = env->GetDirectBufferCapacity(buffer);
+    if (!ptr || cap <= 0) return;
+    EnqueueStillImage((int)w, (int)h, static_cast<const uint8_t*>(ptr), (size_t)cap);
 }
 
 extern "C" JNIEXPORT void JNICALL
