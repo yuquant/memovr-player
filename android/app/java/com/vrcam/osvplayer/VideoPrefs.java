@@ -24,6 +24,8 @@ public final class VideoPrefs {
         public float gamma = 1.f;
         public float saturation = 1.08f;
         public boolean limitedExpand;
+        /** Left/right eyes swapped for this file. */
+        public boolean swapEyes;
     }
 
     private VideoPrefs() {}
@@ -53,6 +55,7 @@ public final class VideoPrefs {
             s.durationUs = o.optLong("dur", 0);
             s.played = o.optBoolean("played", s.positionUs > 0);
             s.favorite = o.optBoolean("fav", false);
+            s.swapEyes = o.optBoolean("swap", false);
             s.hasColor = o.has("mode");
             if (s.hasColor) {
                 s.colorMode = o.optInt("mode", 1);
@@ -88,6 +91,21 @@ public final class VideoPrefs {
         return s.favorite;
     }
 
+    public static boolean isSwapEyes(Context ctx, String key) {
+        State s = load(ctx, key);
+        return s != null && s.swapEyes;
+    }
+
+    /** Persist left/right eye swap for this file. Returns the stored state. */
+    public static boolean setSwapEyes(Context ctx, String key, boolean swap) {
+        if (ctx == null || key == null || key.isEmpty()) return false;
+        State s = load(ctx, key);
+        if (s == null) s = new State();
+        s.swapEyes = swap;
+        save(ctx, key, s);
+        return s.swapEyes;
+    }
+
     public static void setFavorite(Context ctx, String key, boolean favorite) {
         if (ctx == null || key == null || key.isEmpty()) return;
         State s = load(ctx, key);
@@ -117,6 +135,7 @@ public final class VideoPrefs {
             o.put("dur", Math.max(0L, state.durationUs));
             o.put("played", state.played);
             o.put("fav", state.favorite);
+            o.put("swap", state.swapEyes);
             if (state.hasColor) {
                 o.put("mode", state.colorMode);
                 o.put("exp", state.exposure);

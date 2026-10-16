@@ -1259,9 +1259,14 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
                 glEnableVertexAttribArray(aTexCoord);
             }
 
+            EnsureSwapEyesLoaded();
             const bool sbsErp = m_options->VideoMode == "SBS-ERP-VR180";
             // One decoded SBS frame; both eyes sample the left or right half.
-            const int eyeIndex = sbsErp ? 0 : ((eye == 1 && m_oesTex[1] != 0) ? 1 : 0);
+            int contentEye = eye;
+            if (m_swapEyes && !sbsErp && m_oesTex[0] != 0 && m_oesTex[1] != 0) {
+                contentEye = eye == 0 ? 1 : 0;
+            }
+            const int eyeIndex = sbsErp ? 0 : ((contentEye == 1 && m_oesTex[1] != 0) ? 1 : 0);
             if (m_videoReady && !(sbsErp && eye == 1)) {
                 JNIEnv* env = GetJniEnv();
                 if (env) {
@@ -1287,8 +1292,9 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
             glUniform1i(m_stillTexLoc, 1);
             glUniform1i(m_useStillLoc, m_stillReady ? 1 : 0);
             if (sbsErp) {
+                const bool leftHalf = m_swapEyes ? (eye != 0) : (eye == 0);
                 glUniform2f(m_uvScaleLocation, 0.5f, 1.f);
-                glUniform2f(m_uvOffsetLocation, eye == 0 ? 0.f : 0.5f, 0.f);
+                glUniform2f(m_uvOffsetLocation, leftHalf ? 0.f : 0.5f, 0.f);
             } else {
                 glUniform2f(m_uvScaleLocation, 1.f, 1.f);
                 glUniform2f(m_uvOffsetLocation, 0.f, 0.f);
@@ -1782,11 +1788,49 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
         if (!m_shiftPhotoMid) {
             jclass cls = env->GetObjectClass(m_options->Activity);
             if (!cls) return;
-            m_shiftPhotoMid = env->GetMethodID(cls, "shiftPhoto", "(I)V");
+            m_shiftPhotoMid = env->GetMethodID(cls, "shiftPhoto", "(I)Z");
             env->DeleteLocalRef(cls);
             if (!m_shiftPhotoMid) return;
         }
-        env->CallVoidMethod(m_options->Activity, m_shiftPhotoMid, (jint)delta);
+        jboolean swap = env->CallBooleanMethod(m_options->Activity, m_shiftPhotoMid, (jint)delta);
+        if (env->ExceptionCheck()) {
+            env->ExceptionClear();
+            return;
+        }
+        m_swapEyes = swap == JNI_TRUE;
+        m_swapEyesLoaded = true;
+    }
+
+    void EnsureSwapEyesLoaded() {
+        if (m_swapEyesLoaded || !m_options || !m_options->Activity) return;
+        JNIEnv* env = GetJniEnv();
+        if (!env) return;
+        jclass cls = env->GetObjectClass(m_options->Activity);
+        if (!cls) return;
+        jmethodID mid = env->GetMethodID(cls, "isSwapEyes", "()Z");
+        env->DeleteLocalRef(cls);
+        if (!mid) return;
+        jboolean swap = env->CallBooleanMethod(m_options->Activity, mid);
+        if (env->ExceptionCheck()) {
+            env->ExceptionClear();
+            return;
+        }
+        m_swapEyes = swap == JNI_TRUE;
+        m_swapEyesLoaded = true;
+    }
+
+    void SaveSwapEyesViaJni(bool swap) {
+        if (!m_options || !m_options->Activity) return;
+        JNIEnv* env = GetJniEnv();
+        if (!env) return;
+        if (!m_setSwapEyesMid) {
+            jclass cls = env->GetObjectClass(m_options->Activity);
+            if (!cls) return;
+            m_setSwapEyesMid = env->GetMethodID(cls, "setSwapEyes", "(Z)V");
+            env->DeleteLocalRef(cls);
+            if (!m_setSwapEyesMid) return;
+        }
+        env->CallVoidMethod(m_options->Activity, m_setSwapEyesMid, swap ? JNI_TRUE : JNI_FALSE);
         if (env->ExceptionCheck()) env->ExceptionClear();
     }
 
@@ -2215,6 +2259,12 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
 
         m_lastInput[hand] = input;
 
+        if (input.stickPressed) {
+            m_swapEyes = !m_swapEyes;
+            m_swapEyesLoaded = true;
+            SaveSwapEyesViaJni(m_swapEyes);
+            Log::Write(Log::Level::Info, Fmt("swap eyes %s", m_swapEyes ? "on" : "off"));
+        }
         if (input.aPressed) {
             m_colorMode = (m_colorMode + 1) % 6;
             LogColorState();
@@ -2396,7 +2446,10 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
     bool m_photoMode{false};
     bool m_photoStickLatched{false};
     int m_photoStickHand{-1};
+    bool m_swapEyes{false};
+    bool m_swapEyesLoaded{false};
     jmethodID m_shiftPhotoMid{nullptr};
+    jmethodID m_setSwapEyesMid{nullptr};
     GLint m_colorModeLocation{0};
     GLint m_limitedLocation{0};
     GLint m_exposureLocation{0};

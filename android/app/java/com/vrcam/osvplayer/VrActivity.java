@@ -159,9 +159,18 @@ public class VrActivity extends NativeActivity {
         PhotoSession.openCurrent(this);
     }
 
-    /** Joystick left/right while viewing photos. */
-    public void shiftPhoto(int delta) {
+    /** Joystick left/right while viewing photos. Returns this file's saved eye swap. */
+    public boolean shiftPhoto(int delta) {
         PhotoSession.shift(this, delta);
+        return VideoPrefs.isSwapEyes(this, videoKey);
+    }
+
+    public boolean isSwapEyes() {
+        return VideoPrefs.isSwapEyes(this, videoKey);
+    }
+
+    public void setSwapEyes(boolean swap) {
+        VideoPrefs.setSwapEyes(this, videoKey, swap);
     }
 
     public static native void nativeSubmitStillImage(int w, int h, ByteBuffer rgba);
@@ -208,6 +217,7 @@ public class VrActivity extends NativeActivity {
         s.durationUs = Math.max(0L, durUs);
         s.played = true;
         s.favorite = prev != null && prev.favorite;
+        s.swapEyes = prev != null && prev.swapEyes;
         s.hasColor = true;
         s.colorMode = colorMode;
         s.exposure = exposure;

@@ -962,6 +962,7 @@ struct OpenXrProgram : IOpenXrProgram {
             if ((joystickClickValue.isActive == XR_TRUE) && (joystickClickValue.changedSinceLastSync == XR_TRUE)) {
                 if(joystickClickValue.currentState == XR_TRUE) {
                     Log::Write(Log::Level::Error, Fmt("pico keyevent joystickClick pressed %d",hand));
+                    input.stickPressed = true;
                 } else {
                     Log::Write(Log::Level::Error, Fmt("pico keyevent joystickClick released %d",hand));
                 }

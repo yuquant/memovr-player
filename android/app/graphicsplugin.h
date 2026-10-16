@@ -76,6 +76,7 @@ struct IGraphicsPlugin {
         bool xPressed = false;
         bool yPressed = false;
         bool triggerPressed = false;
+        bool stickPressed = false;
         float triggerValue = 0.f;
     };
     virtual void SetInputAction(int hand /*0-left, 1-right*/, controllerInputAction &input) {};
