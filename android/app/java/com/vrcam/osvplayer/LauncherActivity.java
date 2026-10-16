@@ -5,8 +5,14 @@ import android.app.Activity;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
+import android.graphics.Canvas;
 import android.graphics.Color;
+import android.graphics.ColorFilter;
+import android.graphics.Paint;
+import android.graphics.Path;
+import android.graphics.PixelFormat;
 import android.graphics.Typeface;
+import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
 import android.net.Uri;
 import android.os.Build;
@@ -42,6 +48,8 @@ public class LauncherActivity extends Activity {
     private static final int REQ_MANAGE_STORAGE = 1002;
     private static final int MODE_LOCAL = 0;
     private static final int MODE_SMB = 1;
+    private static final int ICON_LOCAL = 0;
+    private static final int ICON_SMB = 1;
 
     private LinearLayout mFileList;
     private TextView mStatus;
@@ -72,87 +80,81 @@ public class LauncherActivity extends Activity {
         mLocalDir = Environment.getExternalStorageDirectory();
 
         LinearLayout root = new LinearLayout(this);
-        root.setOrientation(LinearLayout.VERTICAL);
+        root.setOrientation(LinearLayout.HORIZONTAL);
         root.setBackgroundColor(0xFF101018);
-        int pad = dp(20);
+        int pad = dp(6);
         root.setPadding(pad, pad, pad, pad);
 
-        TextView title = new TextView(this);
-        title.setText("OSV VR 播放器");
-        title.setTextColor(Color.WHITE);
-        title.setTextSize(26);
-        title.setTypeface(Typeface.DEFAULT_BOLD);
-        root.addView(title);
-
-        TextView subtitle = new TextView(this);
-        subtitle.setText("仅显示文件夹与 .osv · 本地 / SMB");
-        subtitle.setTextColor(0xFFB0B8C8);
-        subtitle.setTextSize(14);
-        subtitle.setPadding(0, 0, 0, dp(12));
-        root.addView(subtitle);
-
-        LinearLayout tabs = new LinearLayout(this);
-        tabs.setOrientation(LinearLayout.HORIZONTAL);
-        mTabLocal = makeTab("本地浏览", true);
-        mTabSmb = makeTab("SMB", false);
-        LinearLayout.LayoutParams tlp = new LinearLayout.LayoutParams(0, dp(48), 1f);
-        tlp.rightMargin = dp(8);
-        mTabLocal.setLayoutParams(tlp);
-        LinearLayout.LayoutParams tlp2 = new LinearLayout.LayoutParams(0, dp(48), 1f);
-        mTabSmb.setLayoutParams(tlp2);
+        LinearLayout side = new LinearLayout(this);
+        side.setOrientation(LinearLayout.VERTICAL);
+        side.setGravity(Gravity.CENTER_HORIZONTAL);
+        mTabLocal = makeSideNav("本地视频", ICON_LOCAL, true);
+        mTabSmb = makeSideNav("SMB", ICON_SMB, false);
+        LinearLayout.LayoutParams navLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        navLp.bottomMargin = dp(8);
+        mTabLocal.setLayoutParams(navLp);
+        mTabSmb.setLayoutParams(new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         mTabLocal.setOnClickListener(v -> setMode(MODE_LOCAL));
         mTabSmb.setOnClickListener(v -> setMode(MODE_SMB));
-        tabs.addView(mTabLocal);
-        tabs.addView(mTabSmb);
-        root.addView(tabs);
+        side.addView(mTabLocal);
+        side.addView(mTabSmb);
+        root.addView(side, new LinearLayout.LayoutParams(sideNavWidth(), ViewGroup.LayoutParams.MATCH_PARENT));
+
+        LinearLayout main = new LinearLayout(this);
+        main.setOrientation(LinearLayout.VERTICAL);
+        main.setPadding(dp(8), 0, 0, 0);
 
         mStatus = new TextView(this);
         mStatus.setTextColor(0xFF8AB4F8);
-        mStatus.setTextSize(14);
-        mStatus.setPadding(0, dp(12), 0, dp(8));
+        mStatus.setTextSize(12);
+        mStatus.setPadding(0, 0, 0, dp(4));
         mStatus.setText("正在准备…");
-        root.addView(mStatus);
+        main.addView(mStatus);
 
         LinearLayout pathRow = new LinearLayout(this);
         pathRow.setOrientation(LinearLayout.HORIZONTAL);
         pathRow.setGravity(Gravity.CENTER_VERTICAL);
 
         Button up = makeButton("上级", 0xFF3C4043);
-        LinearLayout.LayoutParams upLp = new LinearLayout.LayoutParams(dp(96), dp(44));
-        up.setLayoutParams(upLp);
+        compactToolbarButton(up);
+        up.setLayoutParams(toolbarButtonLp(false));
         up.setOnClickListener(v -> goUp());
         pathRow.addView(up);
 
         mPathView = new TextView(this);
         mPathView.setTextColor(0xFFE8EAED);
-        mPathView.setTextSize(13);
-        mPathView.setPadding(dp(12), 0, 0, 0);
-        mPathView.setMaxLines(2);
+        mPathView.setTextSize(12);
+        mPathView.setPadding(dp(8), 0, 0, 0);
+        mPathView.setMaxLines(1);
+        mPathView.setEllipsize(android.text.TextUtils.TruncateAt.MIDDLE);
         pathRow.addView(mPathView, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
         Button refresh = makeButton("刷新", 0xFF1A73E8);
-        LinearLayout.LayoutParams rLp = new LinearLayout.LayoutParams(dp(96), dp(44));
-        rLp.leftMargin = dp(8);
-        refresh.setLayoutParams(rLp);
+        compactToolbarButton(refresh);
+        refresh.setLayoutParams(toolbarButtonLp(true));
         refresh.setOnClickListener(v -> reload());
         pathRow.addView(refresh);
 
         mAddHostBtn = makeButton("添加", 0xFF3C4043);
-        LinearLayout.LayoutParams aLp = new LinearLayout.LayoutParams(dp(96), dp(44));
-        aLp.leftMargin = dp(8);
-        mAddHostBtn.setLayoutParams(aLp);
+        compactToolbarButton(mAddHostBtn);
+        mAddHostBtn.setLayoutParams(toolbarButtonLp(true));
         mAddHostBtn.setVisibility(View.GONE);
         mAddHostBtn.setOnClickListener(v -> promptAddHost());
         pathRow.addView(mAddHostBtn);
-        root.addView(pathRow);
+        main.addView(pathRow);
 
         ScrollView scroll = new ScrollView(this);
-        scroll.setPadding(0, dp(12), 0, 0);
+        scroll.setPadding(0, dp(6), 0, 0);
+        scroll.setFillViewport(true);
+        scroll.setClipToPadding(true);
         mFileList = new LinearLayout(this);
         mFileList.setOrientation(LinearLayout.VERTICAL);
         scroll.addView(mFileList);
-        root.addView(scroll, new LinearLayout.LayoutParams(
+        main.addView(scroll, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+        root.addView(main, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f));
 
         setContentView(root);
 
@@ -188,9 +190,125 @@ public class LauncherActivity extends Activity {
         return e;
     }
 
-    private Button makeTab(String text, boolean active) {
-        Button b = makeButton(text, active ? 0xFF1A73E8 : 0xFF3C4043);
+    private Button makeSideNav(String text, int iconKind, boolean active) {
+        Button b = new Button(this);
+        b.setText(text);
+        b.setTextColor(Color.WHITE);
+        b.setTextSize(11);
+        b.setAllCaps(false);
+        b.setGravity(Gravity.CENTER);
+        b.setMinWidth(0);
+        b.setMinimumWidth(0);
+        b.setMinHeight(0);
+        b.setMinimumHeight(0);
+        b.setPadding(dp(4), dp(10), dp(4), dp(8));
+        int icon = dp(22);
+        Drawable d = navIcon(iconKind);
+        d.setBounds(0, 0, icon, icon);
+        b.setCompoundDrawables(null, d, null, null);
+        b.setCompoundDrawablePadding(dp(4));
+        GradientDrawable bg = new GradientDrawable();
+        bg.setColor(active ? 0xFF1A73E8 : 0xFF2A2A36);
+        bg.setCornerRadius(dp(10));
+        b.setBackground(bg);
         return b;
+    }
+
+    /** White stroke icon: local video (screen + play) or SMB (share nodes). */
+    private Drawable navIcon(int kind) {
+        final float sw = dp(2);
+        return new Drawable() {
+            private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+
+            @Override
+            public void draw(Canvas canvas) {
+                float w = getBounds().width();
+                float h = getBounds().height();
+                if (w <= 0 || h <= 0) return;
+                paint.setColor(Color.WHITE);
+                paint.setStrokeCap(Paint.Cap.ROUND);
+                paint.setStrokeJoin(Paint.Join.ROUND);
+                paint.setStrokeWidth(sw);
+                if (kind == ICON_LOCAL) {
+                    paint.setStyle(Paint.Style.STROKE);
+                    canvas.drawRoundRect(w * 0.10f, h * 0.16f, w * 0.90f, h * 0.84f,
+                            w * 0.10f, w * 0.10f, paint);
+                    paint.setStyle(Paint.Style.FILL);
+                    Path tri = new Path();
+                    tri.moveTo(w * 0.40f, h * 0.34f);
+                    tri.lineTo(w * 0.40f, h * 0.66f);
+                    tri.lineTo(w * 0.68f, h * 0.50f);
+                    tri.close();
+                    canvas.drawPath(tri, paint);
+                } else {
+                    float ax = w * 0.26f, ay = h * 0.30f;
+                    float bx = w * 0.74f, by = h * 0.30f;
+                    float cx = w * 0.50f, cy = h * 0.74f;
+                    paint.setStyle(Paint.Style.STROKE);
+                    canvas.drawLine(ax, ay, bx, by, paint);
+                    canvas.drawLine(ax, ay, cx, cy, paint);
+                    canvas.drawLine(bx, by, cx, cy, paint);
+                    paint.setStyle(Paint.Style.FILL);
+                    float r = w * 0.11f;
+                    canvas.drawCircle(ax, ay, r, paint);
+                    canvas.drawCircle(bx, by, r, paint);
+                    canvas.drawCircle(cx, cy, r, paint);
+                }
+            }
+
+            @Override
+            public void setAlpha(int alpha) {
+                paint.setAlpha(alpha);
+            }
+
+            @Override
+            public void setColorFilter(ColorFilter colorFilter) {
+                paint.setColorFilter(colorFilter);
+            }
+
+            @Override
+            public int getOpacity() {
+                return PixelFormat.TRANSLUCENT;
+            }
+
+            @Override
+            public int getIntrinsicWidth() {
+                return dp(22);
+            }
+
+            @Override
+            public int getIntrinsicHeight() {
+                return dp(22);
+            }
+        };
+    }
+
+    private int sideNavWidth() {
+        return dp(80);
+    }
+
+    /** Width available to the thumbnail grid (screen minus sidebar and padding). */
+    private int browseContentWidth() {
+        int screen = getResources().getDisplayMetrics().widthPixels;
+        int w = screen - sideNavWidth() - dp(6) * 2 - dp(8);
+        return Math.max(dp(240), w);
+    }
+
+    /** Toolbar buttons (上级 / 刷新 / 添加) at half the previous 96×44 size. */
+    private LinearLayout.LayoutParams toolbarButtonLp(boolean leftMargin) {
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(dp(48), dp(22));
+        if (leftMargin) lp.leftMargin = dp(6);
+        return lp;
+    }
+
+    private void compactToolbarButton(Button b) {
+        b.setTextSize(11);
+        b.setMinWidth(0);
+        b.setMinimumWidth(0);
+        b.setMinHeight(0);
+        b.setMinimumHeight(0);
+        b.setPadding(dp(2), 0, dp(2), 0);
+        b.setIncludeFontPadding(false);
     }
 
     private Button makeButton(String text, int color) {
@@ -223,8 +341,8 @@ public class LauncherActivity extends Activity {
 
     private void styleTab(Button b, boolean on) {
         GradientDrawable bg = new GradientDrawable();
-        bg.setColor(on ? 0xFF1A73E8 : 0xFF3C4043);
-        bg.setCornerRadius(dp(8));
+        bg.setColor(on ? 0xFF1A73E8 : 0xFF2A2A36);
+        bg.setCornerRadius(dp(10));
         b.setBackground(bg);
     }
 
@@ -803,11 +921,12 @@ public class LauncherActivity extends Activity {
             }
         }
 
-        final int gap = dp(14);
+        final int gap = dp(10);
+        final int usable = browseContentWidth();
         final int icon = gridIconSize();
-        final int cols = gridColumnCount(icon, gap);
-        final int cellW = (getResources().getDisplayMetrics().widthPixels
-                - dp(20) * 2 - gap * (cols - 1)) / cols;
+        final int cols = gridColumnCount(usable, icon, gap);
+        final int cellW = Math.max(dp(72), (usable - gap * (cols - 1)) / cols);
+        final int thumbPx = Math.max(dp(56), Math.min(icon, cellW - dp(12)));
 
         LinearLayout row = null;
         for (int i = 0; i < entries.size(); i++) {
@@ -821,7 +940,7 @@ public class LauncherActivity extends Activity {
                 mFileList.addView(row);
             }
             BrowserEntry e = entries.get(i);
-            View cell = makeGridCell(e, cellW, icon);
+            View cell = makeGridCell(e, cellW, thumbPx);
             LinearLayout.LayoutParams cellLp = new LinearLayout.LayoutParams(cellW, ViewGroup.LayoutParams.WRAP_CONTENT);
             if (i % cols < cols - 1) cellLp.rightMargin = gap;
             cell.setLayoutParams(cellLp);
@@ -831,25 +950,22 @@ public class LauncherActivity extends Activity {
     }
 
     private int gridIconSize() {
-        // Extra-large tiles for Pico 2D panel
-        float wDp = getResources().getDisplayMetrics().widthPixels
-                / getResources().getDisplayMetrics().density;
-        if (wDp >= 1000) return dp(220);
-        if (wDp >= 700) return dp(200);
-        return dp(168);
+        float wDp = browseContentWidth() / getResources().getDisplayMetrics().density;
+        if (wDp >= 900) return dp(156);
+        if (wDp >= 640) return dp(136);
+        return dp(112);
     }
 
-    private int gridColumnCount(int iconPx, int gapPx) {
-        int usable = getResources().getDisplayMetrics().widthPixels - dp(40);
-        int cols = Math.max(2, usable / (iconPx + gapPx));
-        return Math.min(cols, 4);
+    private int gridColumnCount(int usablePx, int iconPx, int gapPx) {
+        int cols = Math.max(2, usablePx / (iconPx + gapPx));
+        return Math.min(cols, 5);
     }
 
     private View makeGridCell(BrowserEntry entry, int cellW, int iconPx) {
         LinearLayout cell = new LinearLayout(this);
         cell.setOrientation(LinearLayout.VERTICAL);
         cell.setGravity(Gravity.CENTER_HORIZONTAL);
-        cell.setPadding(dp(8), dp(10), dp(8), dp(10));
+        cell.setPadding(dp(6), dp(6), dp(6), dp(6));
         GradientDrawable bg = new GradientDrawable();
         bg.setColor(0xFF1E1E28);
         bg.setCornerRadius(dp(12));
