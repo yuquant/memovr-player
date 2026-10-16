@@ -72,6 +72,20 @@ public final class ThumbnailCache {
         return diskFile(key).exists();
     }
 
+    /** Memory or disk thumbnail only. Does not decode the media file. */
+    public Bitmap loadCached(BrowserEntry entry) {
+        if (entry == null || entry.isDir()) return null;
+        String key = cacheKey(entry);
+        Bitmap mem = memory.get(key);
+        if (mem != null && !mem.isRecycled()) return mem;
+        File disk = diskFile(key);
+        if (!disk.exists()) return null;
+        Bitmap b = BitmapFactory.decodeFile(disk.getAbsolutePath());
+        if (b == null) return null;
+        memory.put(key, b);
+        return b;
+    }
+
     public void bind(ImageView view, BrowserEntry entry, String playUrlOrNull) {
         final String key = cacheKey(entry);
         view.setTag(key);

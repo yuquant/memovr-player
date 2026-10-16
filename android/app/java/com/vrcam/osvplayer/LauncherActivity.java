@@ -5,6 +5,7 @@ import android.app.Activity;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
+import android.graphics.Bitmap;
 import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.ColorFilter;
@@ -969,6 +970,92 @@ public class LauncherActivity extends Activity {
         return Math.min(cols, 5);
     }
 
+    /** 2×2 of already-cached video/photo thumbs. Empty slots stay blank. */
+    private View makeFolderMosaic(BrowserEntry entry, int iconPx) {
+        int gap = dp(2);
+        FrameLayout wrap = new FrameLayout(this);
+        wrap.setLayoutParams(new LinearLayout.LayoutParams(iconPx, iconPx));
+        GradientDrawable plate = new GradientDrawable();
+        plate.setColor(0xFF3C4043);
+        plate.setCornerRadius(dp(10));
+        wrap.setBackground(plate);
+        wrap.setClipToOutline(true);
+
+        LinearLayout grid = new LinearLayout(this);
+        grid.setOrientation(LinearLayout.VERTICAL);
+        ImageView[] slots = new ImageView[4];
+        for (int row = 0; row < 2; row++) {
+            LinearLayout line = new LinearLayout(this);
+            line.setOrientation(LinearLayout.HORIZONTAL);
+            for (int col = 0; col < 2; col++) {
+                ImageView iv = new ImageView(this);
+                iv.setScaleType(ImageView.ScaleType.CENTER_CROP);
+                iv.setBackgroundColor(0xFF2A2A36);
+                LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f);
+                if (col == 0) lp.rightMargin = gap;
+                line.addView(iv, lp);
+                slots[row * 2 + col] = iv;
+            }
+            LinearLayout.LayoutParams rowLp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f);
+            if (row == 0) rowLp.bottomMargin = gap;
+            grid.addView(line, rowLp);
+        }
+        wrap.addView(grid, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
+        TextView label = new TextView(this);
+        label.setText("DIR");
+        label.setTextColor(0xFFB0B8C8);
+        label.setTextSize(22);
+        label.setTypeface(Typeface.DEFAULT_BOLD);
+        label.setGravity(Gravity.CENTER);
+        wrap.addView(label, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
+        final String tag = entry.path;
+        wrap.setTag(tag);
+        mIo.execute(() -> {
+            List<Bitmap> pics = cachedFolderThumbs(entry);
+            runOnUiThread(() -> {
+                if (!tag.equals(wrap.getTag())) return;
+                for (int i = 0; i < slots.length && i < pics.size(); i++) {
+                    slots[i].setImageBitmap(pics.get(i));
+                }
+                if (!pics.isEmpty()) label.setVisibility(View.GONE);
+            });
+        });
+        return wrap;
+    }
+
+    private List<Bitmap> cachedFolderThumbs(BrowserEntry dir) {
+        List<Bitmap> out = new ArrayList<>();
+        if (dir == null || dir.kind != BrowserEntry.Kind.DIR) return out;
+        List<BrowserEntry> children;
+        try {
+            if (dir.smb) {
+                if (!SmbRepository.get().isConnected()) return out;
+                SmbRepository.Parsed p = SmbRepository.parse(dir.path);
+                children = SmbRepository.get().list(p.share, p.relative);
+            } else {
+                children = listLocal(new File(dir.path));
+            }
+        } catch (Exception e) {
+            return out;
+        }
+        List<BrowserEntry> media = new ArrayList<>();
+        for (BrowserEntry e : children) {
+            if (e.isVideo() || e.isPhoto()) media.add(e);
+        }
+        Collections.shuffle(media);
+        for (BrowserEntry e : media) {
+            if (out.size() >= 4) break;
+            Bitmap b = mThumbs.loadCached(e);
+            if (b != null) out.add(b);
+        }
+        return out;
+    }
+
     private View makeGridCell(BrowserEntry entry, int cellW, int iconPx) {
         LinearLayout cell = new LinearLayout(this);
         cell.setOrientation(LinearLayout.VERTICAL);
@@ -1010,15 +1097,7 @@ public class LauncherActivity extends Activity {
             shareIcon.setBackground(ph);
             cell.addView(shareIcon);
         } else if (entry.isDir()) {
-            TextView folderIcon = new TextView(this);
-            folderIcon.setText("DIR");
-            folderIcon.setTextColor(0xFFB0B8C8);
-            folderIcon.setTextSize(22);
-            folderIcon.setTypeface(Typeface.DEFAULT_BOLD);
-            folderIcon.setGravity(Gravity.CENTER);
-            folderIcon.setLayoutParams(new LinearLayout.LayoutParams(iconPx, iconPx));
-            folderIcon.setBackground(ph);
-            cell.addView(folderIcon);
+            cell.addView(makeFolderMosaic(entry, iconPx));
         } else {
             FrameLayout thumbWrap = new FrameLayout(this);
             thumbWrap.setLayoutParams(new LinearLayout.LayoutParams(iconPx, iconPx));
