@@ -54,6 +54,11 @@ struct IGraphicsPlugin {
 
     virtual void SetPlayer(CPlayer* player) {}
 
+    virtual void SetColorKnobs(int mode, float exposure, float contrast, float gamma, float saturation,
+                               bool limitedExpand) {}
+    virtual void GetColorKnobs(int& mode, float& exposure, float& contrast, float& gamma, float& saturation,
+                               bool& limitedExpand) const {}
+
     // Head/view used for HUD hit-test (call once per frame before draw).
     virtual void UpdateHudInteraction(const XrPosef& viewPose, const XrFovf& fov,
                                       const XrPosef* aimPose, const bool* aimValid, int aimCount) {}

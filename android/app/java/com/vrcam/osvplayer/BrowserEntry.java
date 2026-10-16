@@ -27,4 +27,9 @@ public final class BrowserEntry {
     public String thumbKey() {
         return (smb ? "smb:" : "local:") + path + "|" + size + "|" + mtime;
     }
+
+    /** Stable id for resume prefs (path+size; mtime omitted — SMB mtime jitters). */
+    public String prefsKey() {
+        return VideoPrefs.keyFor(this);
+    }
 }

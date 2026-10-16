@@ -1711,6 +1711,26 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
 
     void SetPlayer(CPlayer* player) override { m_player = player; }
 
+    void SetColorKnobs(int mode, float exposure, float contrast, float gamma, float saturation,
+                       bool limitedExpand) override {
+        m_colorMode = std::max(0, std::min(mode, 5));
+        m_exposure = std::max(0.2f, std::min(3.0f, exposure));
+        m_contrast = std::max(0.05f, std::min(3.0f, contrast));
+        m_gamma = std::max(0.4f, std::min(2.2f, gamma));
+        m_saturation = std::max(0.0f, std::min(3.0f, saturation));
+        m_limitedExpand = limitedExpand;
+    }
+
+    void GetColorKnobs(int& mode, float& exposure, float& contrast, float& gamma, float& saturation,
+                       bool& limitedExpand) const override {
+        mode = m_colorMode;
+        exposure = m_exposure;
+        contrast = m_contrast;
+        gamma = m_gamma;
+        saturation = m_saturation;
+        limitedExpand = m_limitedExpand;
+    }
+
     void UpdateHudInteraction(const XrPosef& viewPose, const XrFovf& fov, const XrPosef* aimPose, const bool* aimValid,
                               int aimCount) override {
         m_lastViewPose = viewPose;

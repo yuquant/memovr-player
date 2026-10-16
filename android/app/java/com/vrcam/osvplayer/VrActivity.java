@@ -21,6 +21,8 @@ public class VrActivity extends NativeActivity {
     /** Set by Launcher before startActivity (same process). */
     public static String videoPath = "";
     public static int videoFd = -1;
+    /** Stable prefs key: (smb|local):path|size — set by Launcher before VR. */
+    public static String videoKey = "";
 
     /** Native android_main still running — Launcher must wait before next startVr. */
     private static final AtomicBoolean sNativeLoopRunning = new AtomicBoolean(false);
@@ -121,6 +123,62 @@ public class VrActivity extends NativeActivity {
 
     public int getVideoFd() {
         return videoFd;
+    }
+
+    public String getVideoKey() {
+        return videoKey != null ? videoKey : "";
+    }
+
+    /**
+     * Resume position in microseconds. -1 = start from beginning (no saved mid-point).
+     * Near end of file returns 0 so the next open restarts.
+     */
+    public long getResumePositionUs() {
+        VideoPrefs.State s = VideoPrefs.load(this, videoKey);
+        if (s == null || s.positionUs <= 0) return -1L;
+        if (s.durationUs > 0) {
+            if (s.positionUs >= s.durationUs * 95L / 100L) return 0L;
+            if (s.durationUs - s.positionUs < 5_000_000L) return 0L;
+        }
+        return s.positionUs;
+    }
+
+    /**
+     * Color knobs: [mode, exposure, contrast, gamma, saturation, limited(0/1)].
+     * null if this video has never saved color.
+     */
+    public float[] getColorPrefs() {
+        VideoPrefs.State s = VideoPrefs.load(this, videoKey);
+        if (s == null || !s.hasColor) return null;
+        return new float[]{
+                (float) s.colorMode,
+                s.exposure,
+                s.contrast,
+                s.gamma,
+                s.saturation,
+                s.limitedExpand ? 1.f : 0.f
+        };
+    }
+
+    /** Called from native before stopping the decoder. */
+    public void savePlaybackState(long posUs, long durUs, int colorMode,
+                                  float exposure, float contrast, float gamma,
+                                  float saturation, boolean limited) {
+        if (videoKey == null || videoKey.isEmpty()) return;
+        VideoPrefs.State s = new VideoPrefs.State();
+        s.positionUs = Math.max(0L, posUs);
+        s.durationUs = Math.max(0L, durUs);
+        s.played = true;
+        s.hasColor = true;
+        s.colorMode = colorMode;
+        s.exposure = exposure;
+        s.contrast = contrast;
+        s.gamma = gamma;
+        s.saturation = saturation;
+        s.limitedExpand = limited;
+        VideoPrefs.save(this, videoKey, s);
+        Log.i(TAG, "saved prefs key=" + videoKey + " pos=" + posUs + " dur=" + durUs
+                + " mode=" + colorMode);
     }
 
     public boolean isBuffering() {

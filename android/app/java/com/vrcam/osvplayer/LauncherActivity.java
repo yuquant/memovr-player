@@ -22,6 +22,7 @@ import android.view.View;
 import android.view.ViewGroup;
 import android.widget.Button;
 import android.widget.EditText;
+import android.widget.FrameLayout;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
@@ -882,12 +883,45 @@ public class LauncherActivity extends Activity {
             folderIcon.setBackground(ph);
             cell.addView(folderIcon);
         } else {
-            cell.addView(thumb);
+            FrameLayout thumbWrap = new FrameLayout(this);
+            thumbWrap.setLayoutParams(new LinearLayout.LayoutParams(iconPx, iconPx));
+            FrameLayout.LayoutParams tipFull = new FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT);
+            thumb.setLayoutParams(tipFull);
+            thumbWrap.addView(thumb);
             if (entry.smb) {
                 mThumbs.bindSmb(thumb, entry, mSmbCache);
             } else {
                 mThumbs.bind(thumb, entry, null);
             }
+            String prefsKey = entry.prefsKey();
+            if (VideoPrefs.isPlayed(this, prefsKey)) {
+                float frac = VideoPrefs.progressFraction(this, prefsKey);
+                if (frac > 0.01f && frac < 0.98f) {
+                    View track = new View(this);
+                    GradientDrawable trackBg = new GradientDrawable();
+                    trackBg.setColor(0x66000000);
+                    trackBg.setCornerRadius(dp(2));
+                    track.setBackground(trackBg);
+                    FrameLayout.LayoutParams tp = new FrameLayout.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT, dp(4));
+                    tp.gravity = Gravity.BOTTOM;
+                    tp.setMargins(dp(6), 0, dp(6), dp(6));
+                    thumbWrap.addView(track, tp);
+
+                    View fill = new View(this);
+                    GradientDrawable fillBg = new GradientDrawable();
+                    fillBg.setColor(0xFF8AB4F8);
+                    fillBg.setCornerRadius(dp(2));
+                    fill.setBackground(fillBg);
+                    FrameLayout.LayoutParams fp = new FrameLayout.LayoutParams(
+                            Math.max(dp(4), (int) (iconPx * frac) - dp(12)), dp(4));
+                    fp.gravity = Gravity.BOTTOM | Gravity.START;
+                    fp.setMargins(dp(6), 0, dp(6), dp(6));
+                    thumbWrap.addView(fill, fp);
+                }
+            }
+            cell.addView(thumbWrap);
         }
 
         TextView name = new TextView(this);
@@ -909,7 +943,13 @@ public class LauncherActivity extends Activity {
         } else if (entry.isDir()) {
             meta.setText("文件夹");
         } else {
-            meta.setText(String.format(Locale.CHINA, "%.1f MB", entry.size / (1024f * 1024f)));
+            String sizeStr = String.format(Locale.CHINA, "%.1f MB", entry.size / (1024f * 1024f));
+            float frac = VideoPrefs.progressFraction(this, entry.prefsKey());
+            if (frac >= 0.f && VideoPrefs.isPlayed(this, entry.prefsKey())) {
+                meta.setText(String.format(Locale.CHINA, "%s · %d%%", sizeStr, Math.round(frac * 100f)));
+            } else {
+                meta.setText(sizeStr);
+            }
         }
         meta.setTextColor(0xFF9AA0A6);
         meta.setTextSize(12);
@@ -940,6 +980,7 @@ public class LauncherActivity extends Activity {
     }
 
     private void playEntry(BrowserEntry entry) {
+        VrActivity.videoKey = entry.prefsKey();
         if (!entry.smb) {
             playPath(entry.path);
             return;
@@ -977,6 +1018,9 @@ public class LauncherActivity extends Activity {
         try {
             File f = new File(path);
             if (f.isFile()) {
+                if (VrActivity.videoKey == null || VrActivity.videoKey.isEmpty()) {
+                    VrActivity.videoKey = VideoPrefs.keyForPath(path, f.length(), false);
+                }
                 ParcelFileDescriptor pfd =
                         ParcelFileDescriptor.open(f, ParcelFileDescriptor.MODE_READ_ONLY);
                 startVr(path, pfd.detachFd());
@@ -984,6 +1028,10 @@ public class LauncherActivity extends Activity {
             }
         } catch (Exception e) {
             android.util.Log.w("OsvLauncher", "open FD failed for " + path + ": " + e.getMessage());
+        }
+        if ((VrActivity.videoKey == null || VrActivity.videoKey.isEmpty()) && path != null) {
+            File f = new File(path);
+            VrActivity.videoKey = VideoPrefs.keyForPath(path, f.isFile() ? f.length() : 0L, false);
         }
         startVr(path, -1);
     }
@@ -995,6 +1043,8 @@ public class LauncherActivity extends Activity {
     private void playUri(Uri uri) {
         String path = tryResolvePath(uri);
         if (path != null && new File(path).exists()) {
+            File f = new File(path);
+            VrActivity.videoKey = VideoPrefs.keyForPath(path, f.length(), false);
             playPath(path);
             return;
         }
@@ -1004,7 +1054,9 @@ public class LauncherActivity extends Activity {
                 Toast.makeText(this, "无法打开文件", Toast.LENGTH_LONG).show();
                 return;
             }
-            startVr(queryDisplayName(uri), pfd.detachFd());
+            String name = queryDisplayName(uri);
+            VrActivity.videoKey = VideoPrefs.keyForPath("uri:" + uri, 0L, false);
+            startVr(name, pfd.detachFd());
         } catch (Exception e) {
             Toast.makeText(this, "打开失败: " + e.getMessage(), Toast.LENGTH_LONG).show();
         }

@@ -96,6 +96,7 @@ struct OpenXrProgram : IOpenXrProgram {
         : m_options(*options), m_platformPlugin(platformPlugin), m_graphicsPlugin(graphicsPlugin) {}
 
     ~OpenXrProgram() override {
+        SavePlaybackPrefs();
         m_graphicsPlugin->EndVideoFrame();
         if (m_player) {
             m_player->stop();
@@ -1458,6 +1459,79 @@ struct OpenXrProgram : IOpenXrProgram {
         return true;
     }
 
+    JNIEnv* GetJniEnv() {
+        if (!m_options.Vm || !m_options.Activity) return nullptr;
+        JNIEnv* env = nullptr;
+        if (m_options.Vm->GetEnv(reinterpret_cast<void**>(&env), JNI_VERSION_1_6) != JNI_OK) {
+            if (m_options.Vm->AttachCurrentThread(&env, nullptr) != JNI_OK) return nullptr;
+        }
+        return env;
+    }
+
+    void ApplyResumePrefs() {
+        JNIEnv* env = GetJniEnv();
+        if (!env || !m_options.Activity || !m_player || !m_graphicsPlugin) return;
+        jobject act = m_options.Activity;
+        jclass cls = env->GetObjectClass(act);
+        if (!cls) return;
+
+        jmethodID getColor = env->GetMethodID(cls, "getColorPrefs", "()[F");
+        if (getColor) {
+            jfloatArray arr = (jfloatArray)env->CallObjectMethod(act, getColor);
+            if (env->ExceptionCheck()) {
+                env->ExceptionClear();
+            } else if (arr) {
+                jsize n = env->GetArrayLength(arr);
+                if (n >= 6) {
+                    jfloat vals[6]{};
+                    env->GetFloatArrayRegion(arr, 0, 6, vals);
+                    m_graphicsPlugin->SetColorKnobs((int)vals[0], vals[1], vals[2], vals[3], vals[4], vals[5] >= 0.5f);
+                    Log::Write(Log::Level::Info,
+                               Fmt("resume color mode=%d exp=%.3f con=%.3f gam=%.3f sat=%.3f lim=%d", (int)vals[0],
+                                   vals[1], vals[2], vals[3], vals[4], vals[5] >= 0.5f ? 1 : 0));
+                }
+                env->DeleteLocalRef(arr);
+            }
+        }
+
+        jmethodID getPos = env->GetMethodID(cls, "getResumePositionUs", "()J");
+        if (getPos) {
+            jlong pos = env->CallLongMethod(act, getPos);
+            if (env->ExceptionCheck()) {
+                env->ExceptionClear();
+            } else if (pos > 0) {
+                m_player->seekToUs((int64_t)pos);
+                Log::Write(Log::Level::Info, Fmt("resume seek to %lld us", (long long)pos));
+            }
+        }
+        env->DeleteLocalRef(cls);
+    }
+
+    void SavePlaybackPrefs() {
+        if (m_prefsSaved || !m_player || !m_graphicsPlugin) return;
+        JNIEnv* env = GetJniEnv();
+        if (!env || !m_options.Activity) return;
+        jobject act = m_options.Activity;
+        jclass cls = env->GetObjectClass(act);
+        if (!cls) return;
+        jmethodID save = env->GetMethodID(cls, "savePlaybackState", "(JJIFFFFZ)V");
+        if (!save) {
+            env->DeleteLocalRef(cls);
+            return;
+        }
+        int mode = 0;
+        float exp = 1.f, con = 1.f, gam = 1.f, sat = 1.f;
+        bool lim = false;
+        m_graphicsPlugin->GetColorKnobs(mode, exp, con, gam, sat, lim);
+        const int64_t pos = m_player->getPositionUs();
+        const int64_t dur = m_player->getDurationUs();
+        env->CallVoidMethod(act, save, (jlong)pos, (jlong)dur, (jint)mode, (jfloat)exp, (jfloat)con, (jfloat)gam,
+                            (jfloat)sat, lim ? JNI_TRUE : JNI_FALSE);
+        if (env->ExceptionCheck()) env->ExceptionClear();
+        env->DeleteLocalRef(cls);
+        m_prefsSaved = true;
+    }
+
     bool StartPlayer() override {
         m_player = new CPlayer();
         if (m_player == nullptr) {
@@ -1489,7 +1563,27 @@ struct OpenXrProgram : IOpenXrProgram {
         ANativeWindow* leftWin = m_graphicsPlugin->GetVideoWindow(0);
         ANativeWindow* rightWin = m_graphicsPlugin->GetVideoWindow(1);
         m_graphicsPlugin->SetPlayer(m_player);
+        m_prefsSaved = false;
+        ApplyResumePrefs();  // color before first frame; seek queued for worker
         m_player->start(leftWin, rightWin, m_graphicsPlugin->GetVideoSync());
+        // Seek again after start so the worker loop picks it up (race with applySeek(0)).
+        {
+            JNIEnv* env = GetJniEnv();
+            if (env && m_options.Activity) {
+                jclass cls = env->GetObjectClass(m_options.Activity);
+                if (cls) {
+                    jmethodID getPos = env->GetMethodID(cls, "getResumePositionUs", "()J");
+                    if (getPos) {
+                        jlong pos = env->CallLongMethod(m_options.Activity, getPos);
+                        if (!env->ExceptionCheck() && pos > 0) {
+                            m_player->seekToUs((int64_t)pos);
+                        }
+                        if (env->ExceptionCheck()) env->ExceptionClear();
+                    }
+                    env->DeleteLocalRef(cls);
+                }
+            }
+        }
         Log::Write(Log::Level::Error, Fmt("m_videoWidth:%d, m_videoHeight:%d", m_videoWidth, m_videoHeight));
         return true;
     }
@@ -1498,6 +1592,8 @@ struct OpenXrProgram : IOpenXrProgram {
         if (m_requestExit) {
             return;  // idempotent — B + session EXITING both call this
         }
+        // Persist progress/color while decoder is still alive.
+        SavePlaybackPrefs();
         // Unblock decoder, stop codecs, drop heavy layers + surfaces ASAP so the
         // launcher process does not ANR under GPU memory pressure.
         m_graphicsPlugin->EndVideoFrame();
@@ -1540,6 +1636,7 @@ struct OpenXrProgram : IOpenXrProgram {
     InputState m_input;
 
     CPlayer* m_player{nullptr};
+    bool m_prefsSaved{false};
     int32_t m_videoWidth{0};
     int32_t m_videoHeight{0};
     bool m_hasColorSpaceExt{false};
