@@ -81,6 +81,7 @@ private:
     std::atomic<oboe::AudioStream*> mActiveAudioStream{nullptr};
     VideoSurfaceSync* mSync;
     int32_t mHevcTrack[2];
+    std::string mVideoMime[2];
     int32_t mAudioTrack;
     int mHevcCount;
 };

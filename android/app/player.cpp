@@ -155,8 +155,9 @@ bool CPlayer::scanTracks(int32_t& videoWidth, int32_t& videoHeight) {
         const char* mime = nullptr;
         AMediaFormat_getString(format, AMEDIAFORMAT_KEY_MIME, &mime);
         Log::Write(Log::Level::Error, Fmt("track %zu mime=%s", i, mime ? mime : "null"));
-        if (mime && (strstr(mime, "video/hevc") || strstr(mime, "video/h265")) && mHevcCount < 2) {
+        if (mime && strncmp(mime, "video/", 6) == 0 && mHevcCount < 2) {
             mHevcTrack[mHevcCount] = (int32_t)i;
+            mVideoMime[mHevcCount] = mime;
             if (mHevcCount == 0) {
                 AMediaFormat_getInt32(format, AMEDIAFORMAT_KEY_WIDTH, &videoWidth);
                 AMediaFormat_getInt32(format, AMEDIAFORMAT_KEY_HEIGHT, &videoHeight);
@@ -370,11 +371,17 @@ void CPlayer::runStereo(ANativeWindow* leftWin, ANativeWindow* rightWin) {
         ANativeWindow* w = win[eye] ? win[eye] : win[0];
         if (!w) continue;
         AMediaFormat* vf = AMediaExtractor_getTrackFormat(ex, mHevcTrack[i]);
-        AMediaCodec* codec = AMediaCodec_createDecoderByType("video/hevc");
+        const char* vmime = mVideoMime[i].empty() ? "video/hevc" : mVideoMime[i].c_str();
+        AMediaCodec* codec = AMediaCodec_createDecoderByType(vmime);
+        if (!codec) {
+            Log::Write(Log::Level::Error, Fmt("eye %d no decoder for %s", eye, vmime));
+            AMediaFormat_delete(vf);
+            continue;
+        }
         media_status_t st = AMediaCodec_configure(codec, vf, w, nullptr, 0);
         AMediaFormat_delete(vf);
         if (st != AMEDIA_OK) {
-            Log::Write(Log::Level::Error, Fmt("eye %d codec configure %d (hevc track %d)", eye, st, mHevcTrack[i]));
+            Log::Write(Log::Level::Error, Fmt("eye %d codec configure %d mime=%s track %d", eye, st, vmime, mHevcTrack[i]));
             AMediaCodec_delete(codec);
             continue;
         }
@@ -390,7 +397,12 @@ void CPlayer::runStereo(ANativeWindow* leftWin, ANativeWindow* rightWin) {
         if (!w) continue;
         std::this_thread::sleep_for(std::chrono::milliseconds(80));
         AMediaFormat* vf = AMediaExtractor_getTrackFormat(ex, mHevcTrack[i]);
-        AMediaCodec* codec = AMediaCodec_createDecoderByType("video/hevc");
+        const char* vmime = mVideoMime[i].empty() ? "video/hevc" : mVideoMime[i].c_str();
+        AMediaCodec* codec = AMediaCodec_createDecoderByType(vmime);
+        if (!codec) {
+            AMediaFormat_delete(vf);
+            continue;
+        }
         media_status_t st = AMediaCodec_configure(codec, vf, w, nullptr, 0);
         AMediaFormat_delete(vf);
         if (st != AMEDIA_OK) {

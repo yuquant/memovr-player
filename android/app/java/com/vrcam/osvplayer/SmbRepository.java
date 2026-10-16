@@ -334,6 +334,9 @@ public final class SmbRepository {
             } else if (name.toLowerCase(Locale.US).endsWith(".osv")) {
                 out.add(new BrowserEntry(BrowserEntry.Kind.OSV, name, shareName + "/" + childPath.replace('\\', '/'),
                         f.getEndOfFile(), f.getLastWriteTime() != null ? f.getLastWriteTime().toEpochMillis() : 0, true));
+            } else if (name.toLowerCase(Locale.US).endsWith(".mp4")) {
+                out.add(new BrowserEntry(BrowserEntry.Kind.MP4, name, shareName + "/" + childPath.replace('\\', '/'),
+                        f.getEndOfFile(), f.getLastWriteTime() != null ? f.getLastWriteTime().toEpochMillis() : 0, true));
             }
         }
         Collections.sort(out, (a, b) -> Long.compare(b.mtime, a.mtime));

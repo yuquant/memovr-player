@@ -26,6 +26,8 @@ public class VrActivity extends NativeActivity {
     public static int videoFd = -1;
     /** Stable prefs key: (smb|local):path|size — set by Launcher before VR. */
     public static String videoKey = "";
+    /** 190-FISHEYE for .osv, SBS-ERP-VR180 for .mp4. */
+    public static String videoMode = "190-FISHEYE";
 
     /** Current-folder .osv playlist (browse order). Set by Launcher before VR. */
     public static final List<BrowserEntry> playQueue = new ArrayList<>();
@@ -139,6 +141,10 @@ public class VrActivity extends NativeActivity {
 
     public String getVideoKey() {
         return videoKey != null ? videoKey : "";
+    }
+
+    public String getVideoMode() {
+        return videoMode != null && !videoMode.isEmpty() ? videoMode : "190-FISHEYE";
     }
 
     /**

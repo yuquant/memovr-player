@@ -26,7 +26,7 @@ public final class ThumbnailCache {
     private static final String TAG = "OsvThumb";
     private static final int MAX_EDGE = 384;
     /** Bump to invalidate previously saved bad SMB/local thumbs. */
-    private static final String KEY_VER = "v4:";
+    private static final String KEY_VER = "v5:";
     /** Center crop relative to fisheye diameter (keep inside the circle). */
     private static final float FISHEYE_CROP_FRAC = 0.58f;
 
@@ -293,6 +293,15 @@ public final class ThumbnailCache {
         Bitmap work = src;
         if (looksLikeFisheye(src)) {
             work = cropFisheyeCenter(src);
+        } else if (src.getWidth() > src.getHeight() * 3 / 2) {
+            // MP4 SBS: left eye, then the center strip at half that width.
+            int leftW = src.getWidth() / 2;
+            int cropW = Math.max(1, leftW / 2);
+            int x = Math.max(0, (leftW - cropW) / 2);
+            if (x + cropW > src.getWidth()) cropW = src.getWidth() - x;
+            Bitmap center = Bitmap.createBitmap(src, x, 0, cropW, src.getHeight());
+            if (center != src) src.recycle();
+            work = center;
         }
         return scaleDown(work);
     }

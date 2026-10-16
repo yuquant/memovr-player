@@ -367,6 +367,8 @@ static const char* s_fragmentShader = R"_(
     uniform float uContrast;
     uniform float uGamma;
     uniform float uSat;
+    uniform vec2 uUvScale;
+    uniform vec2 uUvOffset;
     layout(location = 0) out vec4 outColor;
 
     // Pocket 3 D-Log M (Thatcher Freeman). 40% IRE -> 0.18 linear.
@@ -450,6 +452,7 @@ static const char* s_fragmentShader = R"_(
             }
             uv = vec2(0.5) + 0.5 * r * vec2(cos(phi), sin(phi));
         }
+        uv = uv * uUvScale + uUvOffset;
         uv = (uTexMatrix * vec4(uv, 0.0, 1.0)).xy;
         outColor = vec4(clamp(applyColor(texture(videoTex, uv).rgb), 0.0, 1.0), 1.0);
     }
@@ -771,6 +774,8 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
         m_videoTexLocation = glGetUniformLocation(m_program, "videoTex");
         m_texMatrixLocation = glGetUniformLocation(m_program, "uTexMatrix");
         m_fisheyeLocation = glGetUniformLocation(m_program, "uFisheye");
+        m_uvScaleLocation = glGetUniformLocation(m_program, "uUvScale");
+        m_uvOffsetLocation = glGetUniformLocation(m_program, "uUvOffset");
         m_colorModeLocation = glGetUniformLocation(m_program, "uColorMode");
         m_limitedLocation = glGetUniformLocation(m_program, "uLimited");
         m_exposureLocation = glGetUniformLocation(m_program, "uExposure");
@@ -819,11 +824,29 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
         glEnableVertexAttribArray(apos);
         glEnableVertexAttribArray(atex);
 
+        if (m_options && m_options->VideoMode == "SBS-ERP-VR180") {
+            // Rec.709 MP4: skip the D-Log grade used for Osmo .osv.
+            m_colorMode = 0;
+            m_contrast = 1.f;
+            m_saturation = 1.f;
+            m_exposure = 1.f;
+            m_gamma = 1.f;
+        }
+
         if (m_options->VideoMode == "190-FISHEYE") {
             m_pose = Translation({0.f, 0.f, 0.0f});
             m_scale = XrVector3f{1.0f, 1.0f, 1.0f};
             m_disdance = 0.0f;
             calculateFisheyeAttribute();
+            glBufferData(GL_ARRAY_BUFFER, m_vertexCoordData.size() * sizeof(float), m_vertexCoordData.data(), GL_STATIC_DRAW);
+            glBufferData(GL_ELEMENT_ARRAY_BUFFER, m_indices.size() * sizeof(GLuint), m_indices.data(), GL_STATIC_DRAW);
+            glVertexAttribPointer(apos, 3, GL_FLOAT, GL_FALSE, 5 * sizeof(float), (void*)0);
+            glVertexAttribPointer(atex, 2, GL_FLOAT, GL_FALSE, 5 * sizeof(float), (void*)(3 * sizeof(float)));
+        } else if (m_options->VideoMode == "SBS-ERP-VR180") {
+            m_pose = Translation({0.f, 0.f, 0.0f});
+            m_scale = XrVector3f{1.0f, 1.0f, 1.0f};
+            m_disdance = 0.0f;
+            calculateErpVr180Attribute();
             glBufferData(GL_ARRAY_BUFFER, m_vertexCoordData.size() * sizeof(float), m_vertexCoordData.data(), GL_STATIC_DRAW);
             glBufferData(GL_ELEMENT_ARRAY_BUFFER, m_indices.size() * sizeof(GLuint), m_indices.data(), GL_STATIC_DRAW);
             glVertexAttribPointer(apos, 3, GL_FLOAT, GL_FALSE, 5 * sizeof(float), (void*)0);
@@ -1174,7 +1197,7 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
         glDisable(GL_BLEND);
         glFrontFace(GL_CW);
         glCullFace(GL_BACK);
-        if (m_options->VideoMode == "190-FISHEYE") {
+        if (m_options->VideoMode == "190-FISHEYE" || m_options->VideoMode == "SBS-ERP-VR180") {
             glDisable(GL_CULL_FACE);
         } else {
             glEnable(GL_CULL_FACE);
@@ -1206,7 +1229,8 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
         XrMatrix4x4f_Multiply(&vp, &proj, &view);
 
         //modify screen position
-        if (m_options->VideoMode != "190-FISHEYE" && m_options->VideoMode != "360") {
+        if (m_options->VideoMode != "190-FISHEYE" && m_options->VideoMode != "360" &&
+            m_options->VideoMode != "SBS-ERP-VR180") {
             m_pose.position.z = m_disdance;
         }
 
@@ -1223,8 +1247,10 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
                 glEnableVertexAttribArray(aTexCoord);
             }
 
-            const int eyeIndex = (eye == 1 && m_oesTex[1] != 0) ? 1 : 0;
-            if (m_videoReady) {
+            const bool sbsErp = m_options->VideoMode == "SBS-ERP-VR180";
+            // One decoded SBS frame; both eyes sample the left or right half.
+            const int eyeIndex = sbsErp ? 0 : ((eye == 1 && m_oesTex[1] != 0) ? 1 : 0);
+            if (m_videoReady && !(sbsErp && eye == 1)) {
                 JNIEnv* env = GetJniEnv();
                 if (env) {
                     UpdateOneEyeTexture(eyeIndex, env);
@@ -1234,6 +1260,13 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
             glBindTexture(GL_TEXTURE_EXTERNAL_OES, m_oesTex[eyeIndex]);
             glUniform1i(m_videoTexLocation, 0);
             glUniform1i(m_fisheyeLocation, m_options->VideoMode == "190-FISHEYE" ? 1 : 0);
+            if (sbsErp) {
+                glUniform2f(m_uvScaleLocation, 0.5f, 1.f);
+                glUniform2f(m_uvOffsetLocation, eye == 0 ? 0.f : 0.5f, 0.f);
+            } else {
+                glUniform2f(m_uvScaleLocation, 1.f, 1.f);
+                glUniform2f(m_uvOffsetLocation, 0.f, 0.f);
+            }
             glUniform1i(m_colorModeLocation, m_colorMode);
             glUniform1i(m_limitedLocation, m_limitedExpand ? 1 : 0);
             glUniform1f(m_exposureLocation, m_exposure);
@@ -1245,7 +1278,8 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
 
             if (m_options->VideoMode == "3D-SBS" || m_options->VideoMode == "3D-OU" || m_options->VideoMode == "2D") {
                 glDrawElements(GL_TRIANGLES, 6, GL_UNSIGNED_INT, 0);
-            } else if (m_options->VideoMode == "360" || m_options->VideoMode == "190-FISHEYE") {
+            } else if (m_options->VideoMode == "360" || m_options->VideoMode == "190-FISHEYE" ||
+                       m_options->VideoMode == "SBS-ERP-VR180") {
                 glDrawElements(GL_TRIANGLES, m_indices.size(), GL_UNSIGNED_INT, 0);
             }
         }
@@ -1754,6 +1788,53 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
     //------------------------------------------------------------------
     #define PI 3.1415926535
     #define RADIAN(x) ((x) * PI / 180)
+    // Front hemisphere, equirect UV 0..1. SBS halves are applied with uUvScale/Offset.
+    void calculateErpVr180Attribute() {
+        m_vertexCoordData.clear();
+        m_indices.clear();
+        m_vertexCount = 0;
+        const float radius = 12.0f;
+        m_radius = radius;
+        const float span = 2.0f;
+        const int hSteps = (int)(180.0f / span);
+        const int vSteps = (int)(180.0f / span);
+        for (int iv = 0; iv <= vSteps; iv++) {
+            float vAngle = iv * span;
+            if (vAngle > 180.f) vAngle = 180.f;
+            for (int ih = 0; ih <= hSteps; ih++) {
+                float hAngle = 90.f + ih * span;
+                if (hAngle > 270.f) hAngle = 270.f;
+                float x = radius * sinf(RADIAN(vAngle)) * sinf(RADIAN(hAngle));
+                float y = radius * cosf(RADIAN(vAngle));
+                float z = radius * sinf(RADIAN(vAngle)) * cosf(RADIAN(hAngle));
+                // h=270 (viewer left) → u=0, h=90 (viewer right) → u=1. v=0 is the top.
+                float u = 1.f - (hAngle - 90.f) / 180.f;
+                float v = 1.f - vAngle / 180.f;
+                m_vertexCoordData.push_back(x);
+                m_vertexCoordData.push_back(y);
+                m_vertexCoordData.push_back(z);
+                m_vertexCoordData.push_back(u);
+                m_vertexCoordData.push_back(v);
+                m_vertexCount++;
+            }
+        }
+        const int stride = hSteps + 1;
+        for (int iv = 0; iv < vSteps; iv++) {
+            for (int ih = 0; ih < hSteps; ih++) {
+                int i0 = iv * stride + ih;
+                int i1 = i0 + 1;
+                int i2 = i0 + stride;
+                int i3 = i2 + 1;
+                m_indices.push_back(i3);
+                m_indices.push_back(i2);
+                m_indices.push_back(i0);
+                m_indices.push_back(i3);
+                m_indices.push_back(i0);
+                m_indices.push_back(i1);
+            }
+        }
+    }
+
     void calculateAttribute() {
         m_vertexCount = 0;
         float angle_span = 1;
@@ -2153,7 +2234,8 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
             if (input.hand == 1) {
                 // 右摇杆上下：调节曝光
                 m_exposure = std::max(0.2f, std::min(3.0f, m_exposure + sy * 0.006f));
-            } else if (m_options->VideoMode == "190-FISHEYE" || m_options->VideoMode == "360") {
+            } else if (m_options->VideoMode == "190-FISHEYE" || m_options->VideoMode == "360" ||
+                       m_options->VideoMode == "SBS-ERP-VR180") {
                 // 左摇杆上下 (特殊模式)：调节伽马
                 m_gamma = std::max(0.4f, std::min(2.2f, m_gamma + sy * -0.004f));
             } else {
@@ -2230,6 +2312,8 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
     GLint m_videoTexLocation{0};
     GLint m_texMatrixLocation{0};
     GLint m_fisheyeLocation{0};
+    GLint m_uvScaleLocation{-1};
+    GLint m_uvOffsetLocation{-1};
     GLint m_colorModeLocation{0};
     GLint m_limitedLocation{0};
     GLint m_exposureLocation{0};

@@ -726,7 +726,7 @@ public class LauncherActivity extends Activity {
         mIo.execute(() -> {
             List<BrowserEntry> entries = listLocal(dir);
             runOnUiThread(() -> showEntries(entries, String.format(Locale.CHINA,
-                    "本地 %d 项（仅文件夹与 .osv）", entries.size())));
+                    "本地 %d 项（文件夹、.osv、.mp4）", entries.size())));
         });
     }
 
@@ -743,6 +743,9 @@ public class LauncherActivity extends Activity {
                         0, child.lastModified(), false));
             } else if (name.toLowerCase(Locale.US).endsWith(".osv")) {
                 out.add(new BrowserEntry(BrowserEntry.Kind.OSV, name, child.getAbsolutePath(),
+                        child.length(), child.lastModified(), false));
+            } else if (name.toLowerCase(Locale.US).endsWith(".mp4")) {
+                out.add(new BrowserEntry(BrowserEntry.Kind.MP4, name, child.getAbsolutePath(),
                         child.length(), child.lastModified(), false));
             }
         }
@@ -805,7 +808,7 @@ public class LauncherActivity extends Activity {
                 SmbRepository.Parsed p = SmbRepository.parse(path);
                 List<BrowserEntry> entries = SmbRepository.get().list(p.share, p.relative);
                 runOnUiThread(() -> showEntries(entries, String.format(Locale.CHINA,
-                        "SMB %d 项（仅文件夹与 .osv）", entries.size())));
+                        "SMB %d 项（文件夹、.osv、.mp4）", entries.size())));
             } catch (Exception e) {
                 runOnUiThread(() -> {
                     android.util.Log.w("OsvSmb", "list failed, fallback: " + e.getMessage());
@@ -896,7 +899,7 @@ public class LauncherActivity extends Activity {
         mFileList.removeAllViews();
         if (entries.isEmpty()) {
             TextView empty = new TextView(this);
-            empty.setText("此目录下没有文件夹或 .osv 文件");
+            empty.setText("此目录下没有文件夹、.osv 或 .mp4");
             empty.setTextColor(0xFF9AA0A6);
             empty.setTextSize(15);
             mFileList.addView(empty);
@@ -905,7 +908,7 @@ public class LauncherActivity extends Activity {
         // Newest-first for folder/file listings; keep host/share order from source
         boolean sortByMtime = false;
         for (BrowserEntry e : entries) {
-            if (e.kind == BrowserEntry.Kind.DIR || e.kind == BrowserEntry.Kind.OSV) {
+            if (e.kind == BrowserEntry.Kind.DIR || e.isVideo()) {
                 sortByMtime = true;
                 break;
             }
@@ -916,7 +919,7 @@ public class LauncherActivity extends Activity {
 
         mLastOsvPlaylist.clear();
         for (BrowserEntry e : entries) {
-            if (e.kind == BrowserEntry.Kind.OSV) {
+            if (e.isVideo()) {
                 mLastOsvPlaylist.add(e);
             }
         }
@@ -1133,6 +1136,7 @@ public class LauncherActivity extends Activity {
 
     private void playEntry(BrowserEntry entry) {
         VrActivity.setPlayQueue(mLastOsvPlaylist, entry);
+        VrActivity.videoMode = entry.videoMode();
         VrActivity.videoKey = entry.prefsKey();
         if (!entry.smb) {
             playPath(entry.path);
@@ -1165,7 +1169,13 @@ public class LauncherActivity extends Activity {
         });
     }
 
+    private static void applyVideoMode(String nameOrPath) {
+        String s = nameOrPath == null ? "" : nameOrPath.toLowerCase(Locale.US);
+        VrActivity.videoMode = s.endsWith(".mp4") ? "SBS-ERP-VR180" : "190-FISHEYE";
+    }
+
     private void playPath(String path) {
+        applyVideoMode(path);
         SmbStreamingSession.releaseCurrent();
         // Quest / scoped storage: prefer a read-only FD for MediaExtractor.
         try {
@@ -1190,6 +1200,7 @@ public class LauncherActivity extends Activity {
     }
 
     private void playFd(String displayName, int fd) {
+        applyVideoMode(displayName);
         startVr(displayName != null ? displayName : "", fd);
     }
 

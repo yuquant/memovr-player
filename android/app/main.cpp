@@ -148,6 +148,7 @@ void android_main(struct android_app* app) {
         jclass activityClass = Env->GetObjectClass(app->activity->clazz);
         jmethodID getPath = Env->GetMethodID(activityClass, "getVideoPath", "()Ljava/lang/String;");
         jmethodID getFd = Env->GetMethodID(activityClass, "getVideoFd", "()I");
+        jmethodID getMode = Env->GetMethodID(activityClass, "getVideoMode", "()Ljava/lang/String;");
         if (getPath) {
             jstring jpath = (jstring)Env->CallObjectMethod(app->activity->clazz, getPath);
             if (jpath) {
@@ -160,6 +161,17 @@ void android_main(struct android_app* app) {
         }
         if (getFd) {
             options->VideoFd = Env->CallIntMethod(app->activity->clazz, getFd);
+        }
+        if (getMode) {
+            jstring jmode = (jstring)Env->CallObjectMethod(app->activity->clazz, getMode);
+            if (jmode) {
+                const char* cmode = Env->GetStringUTFChars(jmode, nullptr);
+                if (cmode && cmode[0] != '\0') {
+                    options->VideoMode = cmode;
+                }
+                Env->ReleaseStringUTFChars(jmode, cmode);
+                Env->DeleteLocalRef(jmode);
+            }
         }
         options->Vm = app->activity->vm;
         options->Activity = Env->NewGlobalRef(app->activity->clazz);
