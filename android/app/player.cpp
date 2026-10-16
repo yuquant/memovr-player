@@ -548,6 +548,16 @@ void CPlayer::runStereo(ANativeWindow* leftWin, ANativeWindow* rightWin) {
     // After seek while paused, keep decoding until one frame is shown on the surface.
     bool scrubPreview = false;
     int64_t scrubPreviewSinceUs = 0;
+    // Startup / seek: decode the picture at the new position even while SMB is
+    // still filling the 10s cushion, then freeze on that frame until playback may run.
+    bool previewPending = true;
+    bool shownDuringHold = false;
+    // Report the bar position while the seek picture is held, so the keyframe's
+    // earlier PTS is not treated as a second seek.
+    int64_t holdReportUs = -1;
+    int previewFed[2] = {0, 0};
+    int previewBudget = 1;
+    int previewWait = 0;
 
     int stallRecoverCount = 0;
     // Not static: a previous clip must not leave this thread believing it is still held.
@@ -563,14 +573,36 @@ void CPlayer::runStereo(ANativeWindow* leftWin, ANativeWindow* rightWin) {
             mSync->drain = false;
             mSync->inStereoRender = false;
         }
-        AMediaExtractor_seekTo(ex, targetUs, AMEDIAEXTRACTOR_SEEK_CLOSEST_SYNC);
         mClockOn = false;
         mPositionUs = targetUs;
         fedSample = false;
         eosSinceUs = 0;
         stallRecoverCount = 0; // reset stall counter
-        lastPollUs = 0;
-        bufferHold = true; // poll before the next read so a seek cannot block on SMB
+        lastPollUs = NowUs();
+        holdReportUs = targetUs;
+        // Startup calls seek(0) while the resume position is already queued.
+        // Reading 0 here would learn the wrong byte correction.
+        if (mSeekTargetUs.load() >= 0) {
+            bufferHold = true;
+            previewPending = true;
+            shownDuringHold = false;
+            previewFed[0] = previewFed[1] = 0;
+            previewBudget = 1;
+            previewWait = 0;
+            pendingIdx[0] = -1;
+            pendingIdx[1] = -1;
+            Log::Write(Log::Level::Info, Fmt("seek to %lld us (deferred)", (long long)targetUs));
+            return;
+        }
+        // Retarget SMB before the extractor reads, so the keyframe is not stuck
+        // behind a 10s download of the old or estimated offset.
+        bufferHold = PollBufferHold(targetUs);
+        AMediaExtractor_seekTo(ex, targetUs, AMEDIAEXTRACTOR_SEEK_CLOSEST_SYNC);
+        previewPending = true;
+        shownDuringHold = false;
+        previewFed[0] = previewFed[1] = 0;
+        previewBudget = 1;
+        previewWait = 0;
         Log::Write(Log::Level::Info, Fmt("seek to %lld us", (long long)targetUs));
         // clear internal queue states manually since MediaCodec_flush doesn't clear our custom pending buffer refs if they were somehow missed
         pendingIdx[0] = -1;
@@ -590,7 +622,7 @@ void CPlayer::runStereo(ANativeWindow* leftWin, ANativeWindow* rightWin) {
             continue;
         }
 
-        if (mPaused.load() && !scrubPreview) {
+        if (mPaused.load() && !scrubPreview && !previewPending) {
             if (mClockOn.load()) {
                 mClockT0Us.store(clockT0ForPts(mPositionUs.load())); // keep clock frozen at current pos
             }
@@ -598,44 +630,82 @@ void CPlayer::runStereo(ANativeWindow* leftWin, ANativeWindow* rightWin) {
             continue;
         }
 
-        // Give up scrub preview after 2s so a bad seek cannot spin forever.
-        if (scrubPreview && scrubPreviewSinceUs > 0 && NowUs() - scrubPreviewSinceUs > 2000000) {
+        // Give up scrub preview after 20s so a bad seek cannot spin forever.
+        // A slow SMB keyframe still has time to land and be shown.
+        if (scrubPreview && scrubPreviewSinceUs > 0 && NowUs() - scrubPreviewSinceUs > 20000000) {
             Log::Write(Log::Level::Info, "scrub preview timed out");
             scrubPreview = false;
             scrubPreviewSinceUs = 0;
+            previewPending = false;
             continue;
         }
 
-        const bool presented = presentPaired(scrubPreview);
+        // SMB: poll often enough that a keyframe cannot cross the cache edge between checks.
+        {
+            const int64_t nowUs = NowUs();
+            if (bufferHold || previewPending || nowUs - lastPollUs > 20000) {
+                int64_t report = mPositionUs.load();
+                if (holdReportUs >= 0 && (previewPending || shownDuringHold)) report = holdReportUs;
+                bufferHold = PollBufferHold(report);
+                lastPollUs = nowUs;
+            }
+        }
+
+        // First picture of this seek is already on screen. Keep it there until the
+        // cushion is ready — do not play the next frames into an empty cache.
+        if (shownDuringHold) {
+            if (!bufferHold) {
+                shownDuringHold = false;
+                holdReportUs = -1;
+            } else {
+                if (mClockOn.load()) {
+                    mClockT0Us.store(clockT0ForPts(mPositionUs.load()));
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(15));
+                continue;
+            }
+        }
+
+        const bool forcePreview = previewPending || scrubPreview;
+        const bool presented = presentPaired(forcePreview);
+        if (presented && previewPending) {
+            previewPending = false;
+            if (mClockOn.load()) {
+                mClockT0Us.store(clockT0ForPts(mPositionUs.load()));
+            }
+            Log::Write(Log::Level::Info,
+                       Fmt("preview frame pts=%lld hold=%d", (long long)mPositionUs.load(), bufferHold ? 1 : 0));
+            if (bufferHold && !scrubPreview) shownDuringHold = true;
+            else holdReportUs = -1;
+        }
         if (scrubPreview && presented) {
             scrubPreview = false;
             scrubPreviewSinceUs = 0;
+            shownDuringHold = false;
+            holdReportUs = -1;
             if (mClockOn.load()) {
                 mClockT0Us.store(clockT0ForPts(mPositionUs.load()));
             }
             // Stay paused: do not advance further until the next seek/unpause.
             continue;
         }
+        if (shownDuringHold) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(15));
+            continue;
+        }
 
-        // SMB: poll often enough that a keyframe cannot cross the cache edge between checks.
-        // Hold skips the read only. Already-decoded frames still present; the clock freezes
-        // once those frames are gone, until 10s is buffered ahead of the demuxer.
-        {
-            const int64_t nowUs = NowUs();
-            if (bufferHold || nowUs - lastPollUs > 20000) {
-                bufferHold = PollBufferHold(mPositionUs.load());
-                lastPollUs = nowUs;
+        // Hold skips further reads. Already-decoded frames still present above; the clock
+        // freezes once those frames are gone, until 10s is buffered ahead of the demuxer.
+        // previewPending bypasses this so the current picture can be read and shown first.
+        if (!scrubPreview && bufferHold && !previewPending) {
+            const bool noFrame = pendingIdx[0] < 0 && pendingIdx[1] < 0;
+            if (!presented && noFrame && mClockOn.load()) {
+                mClockT0Us.store(clockT0ForPts(mPositionUs.load()));
             }
-            if (!scrubPreview && bufferHold) {
-                const bool noFrame = pendingIdx[0] < 0 && pendingIdx[1] < 0;
-                if (!presented && noFrame && mClockOn.load()) {
-                    mClockT0Us.store(clockT0ForPts(mPositionUs.load()));
-                }
-                if (!presented) {
-                    std::this_thread::sleep_for(std::chrono::milliseconds(noFrame ? 15 : 2));
-                }
-                continue;
+            if (!presented) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(noFrame ? 15 : 2));
             }
+            continue;
         }
 
         if (!mPaused.load() && mClockOn.load() && mPositionUs.load() > 0 && fedSample && stallRecoverCount < 5) {
@@ -714,13 +784,16 @@ void CPlayer::runStereo(ANativeWindow* leftWin, ANativeWindow* rightWin) {
         eosSinceUs = 0;
 
         AMediaCodec* target = nullptr;
+        int previewEye = -1;
         if (index == mHevcTrack[0]) {
             target = codecs[hevcToEye[0]];
+            previewEye = hevcToEye[0];
         } else if (mHevcCount > 1 && index == mHevcTrack[1]) {
             target = codecs[hevcToEye[1]];
+            previewEye = hevcToEye[1];
         } else if (index == mAudioTrack) {
-            // Skip audio while scrubbing / slow-mo — video frames first, no stretched PCM.
-            if (scrubPreview || mRate.load() < 0.99f) {
+            // Skip audio while showing the first picture / scrubbing / slow-mo.
+            if (scrubPreview || previewPending || mRate.load() < 0.99f) {
                 AMediaExtractor_advance(ex);
                 continue;
             }
@@ -729,6 +802,18 @@ void CPlayer::runStereo(ANativeWindow* leftWin, ANativeWindow* rightWin) {
         if (!target) {
             AMediaExtractor_advance(ex);
             continue;
+        }
+
+        // One keyframe per eye is enough to show the seek picture. Reading further
+        // ate the cushion and started a second 10s prefetch before playback.
+        if (previewPending && previewEye >= 0 && previewFed[previewEye] >= previewBudget) {
+            if (++previewWait > 10 && previewBudget < 3) {
+                previewBudget++;
+                previewWait = 0;
+            } else {
+                std::this_thread::sleep_for(std::chrono::milliseconds(2));
+                continue;
+            }
         }
 
         ssize_t inIdx = AMediaCodec_dequeueInputBuffer(target, 0);
@@ -743,6 +828,10 @@ void CPlayer::runStereo(ANativeWindow* leftWin, ANativeWindow* rightWin) {
             AMediaCodec_queueInputBuffer(target, inIdx, 0, sz, pts, 0);
             AMediaExtractor_advance(ex);
             fedSample = true;
+            if (previewPending && previewEye >= 0 && previewEye < 2) {
+                previewFed[previewEye]++;
+                previewWait = 0;
+            }
         } else {
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
         }
