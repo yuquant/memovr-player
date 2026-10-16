@@ -15,6 +15,9 @@ import java.io.File;
 import java.io.FileDescriptor;
 import java.io.FileOutputStream;
 import java.security.MessageDigest;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.List;
 import java.util.Locale;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -25,6 +28,8 @@ import java.util.concurrent.Executors;
 public final class ThumbnailCache {
     private static final String TAG = "OsvThumb";
     private static final int MAX_EDGE = 384;
+    /** Disk thumbnail directory cap. Oldest last-used files are deleted past this. */
+    private static final long MAX_DISK_BYTES = 200L * 1024L * 1024L;
     /** Bump to invalidate previously saved bad SMB/local thumbs. */
     private static final String KEY_VER = "v5:";
     /** Center crop relative to fisheye diameter (keep inside the circle). */
@@ -35,6 +40,7 @@ public final class ThumbnailCache {
     private final LruCache<String, Bitmap> memory;
     private final ExecutorService pool = Executors.newFixedThreadPool(2);
     private final Handler main = new Handler(Looper.getMainLooper());
+    private final Object diskMu = new Object();
 
     public ThumbnailCache(Context context) {
         appCtx = context.getApplicationContext();
@@ -58,6 +64,7 @@ public final class ThumbnailCache {
                 return value.getByteCount() / 1024;
             }
         };
+        pool.execute(this::trimDiskIfNeeded);
     }
 
     private String cacheKey(BrowserEntry entry) {
@@ -77,11 +84,15 @@ public final class ThumbnailCache {
         if (entry == null || entry.isDir()) return null;
         String key = cacheKey(entry);
         Bitmap mem = memory.get(key);
-        if (mem != null && !mem.isRecycled()) return mem;
+        if (mem != null && !mem.isRecycled()) {
+            touch(diskFile(key));
+            return mem;
+        }
         File disk = diskFile(key);
         if (!disk.exists()) return null;
         Bitmap b = BitmapFactory.decodeFile(disk.getAbsolutePath());
         if (b == null) return null;
+        touch(disk);
         memory.put(key, b);
         return b;
     }
@@ -91,6 +102,7 @@ public final class ThumbnailCache {
         view.setTag(key);
         Bitmap mem = memory.get(key);
         if (mem != null && !mem.isRecycled()) {
+            touch(diskFile(key));
             view.setImageBitmap(mem);
             return;
         }
@@ -101,6 +113,7 @@ public final class ThumbnailCache {
             pool.execute(() -> {
                 Bitmap b = BitmapFactory.decodeFile(disk.getAbsolutePath());
                 if (b != null && isUsefulFrame(b)) {
+                    touch(disk);
                     memory.put(key, b);
                     main.post(() -> {
                         if (key.equals(view.getTag())) view.setImageBitmap(b);
@@ -122,6 +135,7 @@ public final class ThumbnailCache {
         view.setTag(key);
         Bitmap mem = memory.get(key);
         if (mem != null && !mem.isRecycled()) {
+            touch(diskFile(key));
             view.setImageBitmap(mem);
             return;
         }
@@ -132,6 +146,7 @@ public final class ThumbnailCache {
             pool.execute(() -> {
                 Bitmap b = BitmapFactory.decodeFile(disk.getAbsolutePath());
                 if (b != null && isUsefulFrame(b)) {
+                    touch(disk);
                     memory.put(key, b);
                     main.post(() -> {
                         if (key.equals(view.getTag())) view.setImageBitmap(b);
@@ -377,12 +392,56 @@ public final class ThumbnailCache {
         return new File(dir, md5(key) + ".jpg");
     }
 
-    private void saveDisk(String key, Bitmap b) {
-        try (FileOutputStream fos = new FileOutputStream(diskFile(key))) {
-            b.compress(Bitmap.CompressFormat.JPEG, 85, fos);
-        } catch (Exception e) {
-            Log.w(TAG, "save thumb: " + e.getMessage());
+    private void touch(File disk) {
+        if (disk == null) return;
+        synchronized (diskMu) {
+            if (!disk.exists()) return;
+            //noinspection ResultOfMethodCallIgnored
+            disk.setLastModified(System.currentTimeMillis());
         }
+    }
+
+    private void saveDisk(String key, Bitmap b) {
+        synchronized (diskMu) {
+            try (FileOutputStream fos = new FileOutputStream(diskFile(key))) {
+                b.compress(Bitmap.CompressFormat.JPEG, 85, fos);
+            } catch (Exception e) {
+                Log.w(TAG, "save thumb: " + e.getMessage());
+                return;
+            }
+            trimDiskIfNeeded();
+        }
+    }
+
+    /** Delete least-recently-used thumbnails until the directory is within {@link #MAX_DISK_BYTES}. */
+    private void trimDiskIfNeeded() {
+        synchronized (diskMu) {
+            trimDiskLocked();
+        }
+    }
+
+    private void trimDiskLocked() {
+        File[] files = dir.listFiles();
+        if (files == null || files.length == 0) return;
+        long total = 0;
+        List<File> thumbs = new ArrayList<>();
+        for (File f : files) {
+            if (f == null || !f.isFile()) continue;
+            total += f.length();
+            thumbs.add(f);
+        }
+        if (total <= MAX_DISK_BYTES) return;
+        Collections.sort(thumbs, (a, b) -> Long.compare(a.lastModified(), b.lastModified()));
+        int removed = 0;
+        for (File f : thumbs) {
+            if (total <= MAX_DISK_BYTES) break;
+            long len = f.length();
+            if (f.delete()) {
+                total -= len;
+                removed++;
+            }
+        }
+        Log.i(TAG, "trimmed thumbs removed=" + removed + " remainBytes=" + total);
     }
 
     private static void releaseQuiet(MediaMetadataRetriever r) {
