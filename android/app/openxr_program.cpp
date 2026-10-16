@@ -1550,6 +1550,19 @@ struct OpenXrProgram : IOpenXrProgram {
             Log::Write(Log::Level::Error, "failed to open osv file");
             return false;
         }
+        if (JNIEnv* env = GetJniEnv()) {
+            if (m_options.Activity) {
+                jclass cls = env->GetObjectClass(m_options.Activity);
+                if (cls) {
+                    jmethodID mid = env->GetMethodID(cls, "setMediaDurationUs", "(J)V");
+                    if (mid) {
+                        env->CallVoidMethod(m_options.Activity, mid, (jlong)m_player->getDurationUs());
+                        if (env->ExceptionCheck()) env->ExceptionClear();
+                    }
+                    env->DeleteLocalRef(cls);
+                }
+            }
+        }
         m_graphicsPlugin->SetVideoWidthHeight(m_videoWidth, m_videoHeight);
         if (!m_graphicsPlugin->CreateVideoSurfaces(m_videoWidth, m_videoHeight)) {
             Log::Write(Log::Level::Error, "CreateVideoSurfaces failed");

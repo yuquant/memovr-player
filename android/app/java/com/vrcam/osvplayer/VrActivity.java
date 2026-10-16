@@ -181,6 +181,20 @@ public class VrActivity extends NativeActivity {
                 + " mode=" + colorMode);
     }
 
+    public static native void nativeSnapPlaybackClock();
+    private native void nativeBindBufferClock();
+
+    /** Average bitrate for the SMB time cushion. Safe to call with 0. */
+    public void setMediaDurationUs(long us) {
+        if (us > 0) SmbStreamingSession.setMediaDurationUs(us);
+        nativeBindBufferClock();
+    }
+
+    /** Decoder thread: report media position and learn whether to freeze the picture. */
+    public boolean pollBufferHold(long positionUs) {
+        return SmbStreamingSession.pollPlayback(positionUs);
+    }
+
     public boolean isBuffering() {
         return SmbStreamingSession.isBuffering();
     }

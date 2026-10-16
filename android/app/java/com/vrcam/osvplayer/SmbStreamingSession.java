@@ -26,21 +26,21 @@ import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * Instant SMB play via {@link StorageManager#openProxyFileDescriptor}.
- * Continuous multi-worker prefetch keeps a stable ahead-buffer so playback
- * does not restart the downloader on every MediaExtractor read.
- * On stall, expands the ahead window and holds the player until a cushion
- * is filled so SMB jitter does not cause frequent underruns.
+ * Prefetch is measured in media seconds (file size / duration):
+ * keep filling while fewer than 10s remain, up to a 20s cushion.
+ * Playback is held on the current frame only when a read hits the cache end,
+ * and resumes once 10s are buffered.
  */
 public final class SmbStreamingSession {
     private static final String TAG = "OsvSmbStream";
     /** Contiguous head filled before handing FD to the player (~8MB). */
     private static final int INITIAL_BUFFER_BLOCKS = 8;
-    /** Steady-state ahead window (~128MB with 1MB blocks). */
-    private static final int PREFETCH_AHEAD_BLOCKS = 128;
-    /** After a stall, keep prefetching this far (~256MB). */
-    private static final int REBUFFER_AHEAD_BLOCKS = 256;
-    /** Contiguous ahead required before leaving rebuffer (~64MB). */
-    private static final int REBUFFER_MIN_BLOCKS = 64;
+    /** Resume playback after a cache-end pause once this much media is ahead. */
+    private static final double RESUME_AHEAD_SEC = 10.0;
+    /** Keep prefetching up to this much media ahead, then idle until under 10s. */
+    private static final double TARGET_AHEAD_SEC = 20.0;
+    /** Used only until the player reports duration (~40 Mbps). */
+    private static final double FALLBACK_BYTES_PER_SEC = 5.0 * 1024 * 1024;
     private static final int PREFETCH_WORKERS = 4;
     /** Prefer 1MB blocks: lower stall latency than 4–8MB chunks. */
     private static final int PREFERRED_BLOCK = 1024 * 1024;
@@ -63,11 +63,16 @@ public final class SmbStreamingSession {
     private ParcelFileDescriptor proxyPfd;
     private volatile boolean closed;
     private final AtomicLong playheadOffset = new AtomicLong(0);
+    private final AtomicLong playbackUs = new AtomicLong(0);
+    private final AtomicLong mediaDurationUs = new AtomicLong(0);
     private final AtomicBoolean prefetchRunning = new AtomicBoolean(false);
-    /** Dynamic ahead target; raised after stalls. */
-    private final AtomicInteger aheadTargetBlocks = new AtomicInteger(PREFETCH_AHEAD_BLOCKS);
-    /** True while we hold the player until REBUFFER_MIN_BLOCKS are contiguous ahead. */
-    private final AtomicBoolean rebufferHold = new AtomicBoolean(false);
+    /** True while topping the cushion back up to {@link #TARGET_AHEAD_SEC}. */
+    private final AtomicBoolean fillingToTarget = new AtomicBoolean(true);
+    /** True while the picture is held (startup cushion or playback reached cache end). */
+    private final AtomicBoolean rebufferHold = new AtomicBoolean(true);
+    /** False until the first 10s are buffered, so playback does not start into a hole. */
+    private final AtomicBoolean playbackPrimed = new AtomicBoolean(false);
+    private long lastStatusLogNs;
 
     private SmbStreamingSession(LocalRangeProxy.ContentSource source, File cacheFile,
                                 long size, SmbPlayCache playCache, int blockSize) throws IOException {
@@ -145,17 +150,14 @@ public final class SmbStreamingSession {
         }
     }
 
-    private void onPlayerStall() {
-        int prev = aheadTargetBlocks.get();
-        if (prev < REBUFFER_AHEAD_BLOCKS) {
-            aheadTargetBlocks.set(REBUFFER_AHEAD_BLOCKS);
-            Log.i(TAG, "stall → expand ahead " + prev + "→" + REBUFFER_AHEAD_BLOCKS
-                    + " rebufferMin=" + REBUFFER_MIN_BLOCKS);
+    /** Player learned the clip length; switches the cushion from fallback bitrate to real time. */
+    public static void setMediaDurationUs(long us) {
+        SmbStreamingSession s = sCurrent;
+        if (s == null || us <= 0) return;
+        long prev = s.mediaDurationUs.getAndSet(us);
+        if (prev != us) {
+            Log.i(TAG, "media durationUs=" + us + " bytesPerSec=" + (long) s.bytesPerSecond());
         }
-        rebufferHold.set(true);
-        sBuffering.set(true);
-        sLastFetchNs = System.nanoTime();
-        publishHud();
     }
 
     private static void noteNetworkFetch(int bytes, boolean playerWait) {
@@ -296,9 +298,8 @@ public final class SmbStreamingSession {
             session.awaitInitialBuffer(INITIAL_BUFFER_BLOCKS);
             Log.i(TAG, "streaming " + entry.path + " size=" + size
                     + " block=" + blockSize + " init=" + INITIAL_BUFFER_BLOCKS
-                    + " ahead=" + PREFETCH_AHEAD_BLOCKS
-                    + " rebufferAhead=" + REBUFFER_AHEAD_BLOCKS
-                    + " rebufferMin=" + REBUFFER_MIN_BLOCKS
+                    + " resumeSec=" + (int) RESUME_AHEAD_SEC
+                    + " targetSec=" + (int) TARGET_AHEAD_SEC
                     + " workers=" + PREFETCH_WORKERS);
             return fd;
         } catch (Exception e) {
@@ -328,8 +329,7 @@ public final class SmbStreamingSession {
     private void awaitInitialBuffer(int blocks) {
         int need = Math.min(Math.max(1, blocks), blockCount);
         playheadOffset.set(0);
-        aheadTargetBlocks.set(Math.max(aheadTargetBlocks.get(),
-                Math.max(need, PREFETCH_AHEAD_BLOCKS)));
+        fillingToTarget.set(true);
         sBuffering.set(true);
         sLastFetchNs = System.nanoTime();
         publishHud();
@@ -376,12 +376,10 @@ public final class SmbStreamingSession {
             try {
                 int bi = claimNextPrefetchBlock();
                 if (bi < 0) {
-                    maybeFinishRebuffer();
                     Thread.sleep(rebufferHold.get() ? 8 : 30);
                     continue;
                 }
                 ensureBlock(bi, false);
-                maybeFinishRebuffer();
             } catch (InterruptedException ie) {
                 Thread.currentThread().interrupt();
                 return;
@@ -397,12 +395,150 @@ public final class SmbStreamingSession {
         }
     }
 
-    /** Pick the nearest unfilled block within the current ahead window. */
+    private double bytesPerSecond() {
+        long durUs = mediaDurationUs.get();
+        if (durUs > 500_000L && size > 0) {
+            return size * 1_000_000.0 / (double) durUs;
+        }
+        return FALLBACK_BYTES_PER_SEC;
+    }
+
+    private long bytesForSeconds(double sec) {
+        return (long) Math.ceil(bytesPerSecond() * Math.max(0, sec));
+    }
+
+    /**
+     * Byte offset of the frame on screen. Prefetch and the 10s/20s cushion are
+     * measured from here, not from the demuxer read cursor (that runs ahead and
+     * made playback look like it hit the cache end after a second or two).
+     */
+    private long playbackAnchorByte() {
+        long dur = mediaDurationUs.get();
+        long pos = playbackUs.get();
+        if (dur > 500_000L && size > 0) {
+            if (pos < 0) pos = 0;
+            if (pos > dur) pos = dur;
+            return (long) ((double) size * ((double) pos / (double) dur));
+        }
+        return 0;
+    }
+
+    private long contiguousAheadBytesFrom(long head) {
+        if (head < 0) head = 0;
+        if (head >= size) return 0;
+        int start = (int) (head / blockSize);
+        int n = 0;
+        synchronized (metaLock) {
+            for (int bi = start; bi < blockCount; bi++) {
+                if (!filled.get(bi)) break;
+                n++;
+            }
+        }
+        if (n <= 0) return 0;
+        long end = Math.min(size, (long) (start + n) * blockSize);
+        return Math.max(0, end - head);
+    }
+
+    private double aheadSecondsFrom(long head) {
+        double bps = bytesPerSecond();
+        if (bps < 1) return 0;
+        return contiguousAheadBytesFrom(head) / bps;
+    }
+
+    /** True when contiguous cache covers {@code seconds} from {@code head}, or the rest of the file. */
+    private boolean aheadSatisfiedFrom(long head, double seconds) {
+        long remain = Math.max(0, size - Math.max(0, head));
+        if (remain <= blockSize) return true;
+        long need = Math.min(remain, bytesForSeconds(seconds));
+        return contiguousAheadBytesFrom(head) >= need;
+    }
+
+    /**
+     * Called from the decoder thread with the current media position.
+     * @return true to freeze on the current frame
+     */
+    public static boolean pollPlayback(long positionUs) {
+        SmbStreamingSession s = sCurrent;
+        if (s == null || s.closed) return false;
+        if (positionUs >= 0) s.playbackUs.set(positionUs);
+        return s.refreshHold();
+    }
+
+    private boolean refreshHold() {
+        long anchor = playbackAnchorByte();
+        boolean restCached = aheadSatisfiedFrom(anchor, 1.0e9);
+        double ahead = aheadSecondsFrom(anchor);
+        long now = System.nanoTime();
+        if (now - lastStatusLogNs > 2_000_000_000L) {
+            lastStatusLogNs = now;
+            Log.i(TAG, "buf aheadSec=" + String.format(java.util.Locale.US, "%.1f", ahead)
+                    + " held=" + rebufferHold.get()
+                    + " primed=" + playbackPrimed.get()
+                    + " posUs=" + playbackUs.get()
+                    + " bps=" + (long) bytesPerSecond());
+        }
+        if (!playbackPrimed.get()) {
+            if (aheadSatisfiedFrom(anchor, RESUME_AHEAD_SEC) || restCached) {
+                playbackPrimed.set(true);
+                rebufferHold.set(false);
+                sBuffering.set(false);
+                publishHud();
+                Log.i(TAG, "prime ready, start playback aheadSec="
+                        + String.format(java.util.Locale.US, "%.1f", ahead));
+                return false;
+            }
+            rebufferHold.set(true);
+            fillingToTarget.set(true);
+            if (!sBuffering.get()) {
+                sBuffering.set(true);
+                publishHud();
+            }
+            return true;
+        }
+        if (rebufferHold.get()) {
+            if (aheadSatisfiedFrom(anchor, RESUME_AHEAD_SEC) || restCached) {
+                rebufferHold.set(false);
+                sBuffering.set(false);
+                publishHud();
+                Log.i(TAG, "resume playback aheadSec="
+                        + String.format(java.util.Locale.US, "%.1f", ahead));
+                return false;
+            }
+            return true;
+        }
+        // Still short of the cache end: keep playing. Only hold when we actually arrive.
+        if (!restCached && ahead < 0.4) {
+            rebufferHold.set(true);
+            fillingToTarget.set(true);
+            sBuffering.set(true);
+            publishHud();
+            Log.i(TAG, "cache end → hold until " + (int) RESUME_AHEAD_SEC + "s aheadSec="
+                    + String.format(java.util.Locale.US, "%.1f", ahead));
+            return true;
+        }
+        return false;
+    }
+
+    /**
+     * Next hole inside the 20s window ahead of the on-screen position.
+     * Below 10s (or already topping up): keep filling until 20s.
+     * At or above 20s: stop until playback falls back under 10s.
+     */
     private int claimNextPrefetchBlock() {
-        long head = playheadOffset.get();
+        long head = playbackAnchorByte();
         int start = Math.max(0, (int) (head / blockSize));
-        int ahead = aheadTargetBlocks.get();
-        int limit = Math.min(blockCount, start + ahead);
+        if (aheadSatisfiedFrom(head, TARGET_AHEAD_SEC)) {
+            fillingToTarget.set(false);
+            return -1;
+        }
+        if (!aheadSatisfiedFrom(head, RESUME_AHEAD_SEC)) {
+            fillingToTarget.set(true);
+        } else if (!fillingToTarget.get()) {
+            return -1;
+        }
+        long limitOff = Math.min(size, head + bytesForSeconds(TARGET_AHEAD_SEC) + blockSize);
+        int limit = (int) ((limitOff + blockSize - 1) / blockSize);
+        limit = Math.min(blockCount, Math.max(start + 1, limit));
         for (int bi = start; bi < limit; bi++) {
             synchronized (metaLock) {
                 if (filled.get(bi)) continue;
@@ -430,68 +566,11 @@ public final class SmbStreamingSession {
         return n;
     }
 
-    private void maybeFinishRebuffer() {
-        if (!rebufferHold.get()) return;
-        int need = Math.min(REBUFFER_MIN_BLOCKS,
-                Math.max(0, blockCount - (int) (playheadOffset.get() / blockSize)));
-        if (need <= 0 || contiguousAheadBlocks(need) >= need) {
-            if (rebufferHold.compareAndSet(true, false)) {
-                Log.i(TAG, "rebuffer cushion ready ahead="
-                        + contiguousAheadBlocks(REBUFFER_AHEAD_BLOCKS)
-                        + " target=" + aheadTargetBlocks.get());
-            }
-            sBuffering.set(false);
-            publishHud();
-        }
-    }
-
-    /**
-     * After an underrun: hold this {@code onRead} until we have a large contiguous
-     * cushion, while workers fill the expanded ahead window. Reduces stutter bursts.
-     */
-    private void waitForRebufferCushion() throws IOException {
-        if (!rebufferHold.get()) return;
-        int need = Math.min(REBUFFER_MIN_BLOCKS,
-                Math.max(0, blockCount - (int) (playheadOffset.get() / blockSize)));
-        if (need <= 0) {
-            maybeFinishRebuffer();
-            return;
-        }
-        Log.i(TAG, "rebuffer hold until " + need + "MB ahead (target="
-                + aheadTargetBlocks.get() + ")");
-        long deadline = System.nanoTime() + 120_000_000_000L;
-        while (!closed && rebufferHold.get()) {
-            int have = contiguousAheadBlocks(need);
-            if (have >= need) {
-                maybeFinishRebuffer();
-                return;
-            }
-            long head = playheadOffset.get();
-            int start = Math.max(0, (int) (head / blockSize));
-            int hole = start + have;
-            if (hole < blockCount) {
-                ensureBlock(hole, true);
-            } else {
-                maybeFinishRebuffer();
-                return;
-            }
-            if (System.nanoTime() > deadline) {
-                Log.w(TAG, "rebuffer timeout have=" + contiguousAheadBlocks(need) + "/" + need);
-                rebufferHold.set(false);
-                sBuffering.set(false);
-                publishHud();
-                return;
-            }
-        }
-    }
-
     private void ensureBlock(int blockIndex, boolean playerWait) throws IOException {
         synchronized (metaLock) {
             if (closed) throw new IOException("closed");
             if (filled.get(blockIndex)) return;
         }
-        if (playerWait) onPlayerStall();
-
         Object gate = new Object();
         Object existing = inflight.putIfAbsent(blockIndex, gate);
         if (existing != null) {
@@ -502,7 +581,6 @@ public final class SmbStreamingSession {
                         if (filled.get(blockIndex) || closed) return;
                     }
                     if (!inflight.containsKey(blockIndex)) break;
-                    if (playerWait) onPlayerStall();
                     long remainMs = (deadline - System.nanoTime()) / 1_000_000L;
                     if (remainMs <= 0) break;
                     try {
@@ -599,6 +677,7 @@ public final class SmbStreamingSession {
         // Large jump: only follow bulky sequential reads (not tiny A/V peeks)
         if (readSize >= 256 * 1024) {
             playheadOffset.set(offset);
+            fillingToTarget.set(true);
         }
     }
 
@@ -615,13 +694,9 @@ public final class SmbStreamingSession {
                 if (offset >= SmbStreamingSession.this.size) return 0;
                 int want = (int) Math.min(size, SmbStreamingSession.this.size - offset);
                 notePlayhead(offset, want);
-                boolean missed = ensureRange(offset, want);
-                // Underrun: pause this read until ~64MB cushion is back (HUD buffering)
-                if (missed) {
-                    waitForRebufferCushion();
-                } else {
-                    maybeFinishRebuffer();
-                }
+                // Fetch only the bytes this read needs. Holding here for a 10s
+                // cushion froze the picture every time the demuxer stepped one block ahead.
+                ensureRange(offset, want);
                 ByteBuffer bb = ByteBuffer.wrap(data, 0, want);
                 int n = cacheCh.read(bb, offset);
                 return Math.max(n, 0);

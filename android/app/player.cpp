@@ -1,6 +1,7 @@
 #include "player.h"
 #include "pch.h"
 #include "common.h"
+#include <jni.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #include <fcntl.h>
@@ -8,6 +9,35 @@
 #include <chrono>
 #include <cstring>
 #include <string>
+
+static std::atomic<CPlayer*> gLivePlayer{nullptr};
+static JavaVM* gBufVm = nullptr;
+static jobject gBufActivity = nullptr;
+static jmethodID gPollHold = nullptr;
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_vrcam_osvplayer_VrActivity_nativeBindBufferClock(JNIEnv* env, jobject thiz) {
+    env->GetJavaVM(&gBufVm);
+    if (gBufActivity) env->DeleteGlobalRef(gBufActivity);
+    gBufActivity = env->NewGlobalRef(thiz);
+    jclass cls = env->GetObjectClass(thiz);
+    gPollHold = cls ? env->GetMethodID(cls, "pollBufferHold", "(J)Z") : nullptr;
+    if (cls) env->DeleteLocalRef(cls);
+}
+
+static bool PollBufferHold(int64_t positionUs) {
+    if (!gBufVm || !gBufActivity || !gPollHold) return false;
+    JNIEnv* env = nullptr;
+    if (gBufVm->GetEnv(reinterpret_cast<void**>(&env), JNI_VERSION_1_6) != JNI_OK) {
+        if (gBufVm->AttachCurrentThread(&env, nullptr) != JNI_OK) return false;
+    }
+    jboolean hold = env->CallBooleanMethod(gBufActivity, gPollHold, (jlong)positionUs);
+    if (env->ExceptionCheck()) {
+        env->ExceptionClear();
+        return false;
+    }
+    return hold == JNI_TRUE;
+}
 
 static int64_t NowUs() {
     return std::chrono::duration_cast<std::chrono::microseconds>(
@@ -170,6 +200,19 @@ void CPlayer::seekRelativeUs(int64_t deltaUs) {
     seekToUs(mPositionUs.load() + deltaUs);
 }
 
+void CPlayer::snapClockToPosition() {
+    if (!mClockOn.load()) return;
+    double r = (double)mRate.load();
+    if (r < 0.01) r = 0.01;
+    mClockT0Us.store(NowUs() - (int64_t)((double)mPositionUs.load() / r));
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_vrcam_osvplayer_VrActivity_nativeSnapPlaybackClock(JNIEnv*, jclass) {
+    CPlayer* player = gLivePlayer.load();
+    if (player) player->snapClockToPosition();
+}
+
 void CPlayer::togglePause() {
     mPaused.store(!mPaused.load());
     if (!mPaused.load()) {
@@ -231,6 +274,10 @@ bool CPlayer::stop() {
 }
 
 void CPlayer::runStereo(ANativeWindow* leftWin, ANativeWindow* rightWin) {
+    gLivePlayer.store(this);
+    struct ClearLive {
+        ~ClearLive() { gLivePlayer.store(nullptr); }
+    } clearLive;
     if (leftWin) ANativeWindow_acquire(leftWin);
     if (rightWin) ANativeWindow_acquire(rightWin);
 
@@ -544,6 +591,25 @@ void CPlayer::runStereo(ANativeWindow* leftWin, ANativeWindow* rightWin) {
             }
             std::this_thread::sleep_for(std::chrono::milliseconds(10));
             continue;
+        }
+
+        // SMB: freeze on the current frame until 10s is buffered ahead of this position.
+        // Do not block inside a read — that stalled the picture after a second or two.
+        {
+            static int64_t lastPollUs = 0;
+            static bool hold = false;
+            const int64_t nowUs = NowUs();
+            if (hold || nowUs - lastPollUs > 100000) {
+                hold = PollBufferHold(mPositionUs.load());
+                lastPollUs = nowUs;
+            }
+            if (!scrubPreview && hold) {
+                if (mClockOn.load()) {
+                    mClockT0Us.store(clockT0ForPts(mPositionUs.load()));
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(15));
+                continue;
+            }
         }
 
         // Give up scrub preview after 2s so a bad seek cannot spin forever.

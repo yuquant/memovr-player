@@ -52,6 +52,8 @@ public:
     void setVolume(float v);
     void seekToUs(int64_t us);
     void seekRelativeUs(int64_t deltaUs);
+    /** Pin the media clock to the current frame (used while SMB rebuffer holds a read). */
+    void snapClockToPosition();
 
 private:
     bool openExtractor(int fd, int64_t offset, int64_t length, int32_t& videoWidth, int32_t& videoHeight);
