@@ -29,6 +29,7 @@ CPlayer::CPlayer()
       mPositionUs(0),
       mSeekTargetUs(-1),
       mPaused(false),
+      mRate(1.0f),
       mVolume(1.0f),
       mSync(nullptr),
       mAudioTrack(-1),
@@ -173,9 +174,22 @@ void CPlayer::togglePause() {
     mPaused.store(!mPaused.load());
     if (!mPaused.load()) {
         if (mClockOn.load()) {
-            mClockT0Us.store(NowUs() - mPositionUs.load());
+            double r = (double)mRate.load();
+            if (r < 0.01) r = 0.01;
+            mClockT0Us.store(NowUs() - (int64_t)((double)mPositionUs.load() / r));
         }
     }
+}
+
+void CPlayer::toggleSlowMotion() {
+    const float next = isSlowMotion() ? 1.0f : 0.2f;
+    mRate.store(next);
+    if (mClockOn.load()) {
+        double r = (double)next;
+        if (r < 0.01) r = 0.01;
+        mClockT0Us.store(NowUs() - (int64_t)((double)mPositionUs.load() / r));
+    }
+    Log::Write(Log::Level::Info, Fmt("playback rate=%.2f", next));
 }
 
 bool CPlayer::start(ANativeWindow* leftWin, ANativeWindow* rightWin, VideoSurfaceSync* sync) {
@@ -390,6 +404,17 @@ void CPlayer::runStereo(ANativeWindow* leftWin, ANativeWindow* rightWin) {
         return d <= kPairSlackUs && d >= -kPairSlackUs;
     };
 
+    auto rateSafe = [&]() -> double {
+        double r = (double)mRate.load();
+        return r < 0.01 ? 0.01 : r;
+    };
+    auto clockT0ForPts = [&](int64_t pts) -> int64_t {
+        return NowUs() - (int64_t)((double)pts / rateSafe());
+    };
+    auto mediaNowUs = [&]() -> int64_t {
+        return (int64_t)((double)(NowUs() - mClockT0Us.load()) * rateSafe());
+    };
+
     // Returns true when a frame was released to the surface (visible update).
     auto presentPaired = [&](bool forcePresent) -> bool {
         const bool dual = codecs[0] && codecs[1];
@@ -423,11 +448,11 @@ void CPlayer::runStereo(ANativeWindow* leftWin, ANativeWindow* rightWin) {
 
             const int64_t pairPts = (pendingPts[0] < pendingPts[1]) ? pendingPts[1] : pendingPts[0];
             if (!mClockOn.load()) {
-                mClockT0Us = NowUs() - pairPts;
+                mClockT0Us = clockT0ForPts(pairPts);
                 mClockOn = true;
                 Log::Write(Log::Level::Info, Fmt("stereo clock on. pairPts=%lld", (long long)pairPts));
             }
-            const int64_t late = (NowUs() - mClockT0Us.load()) - pairPts;
+            const int64_t late = mediaNowUs() - pairPts;
             if (!forcePresent && late < -8000) return false;
             
             // Drop heavily late frames on sync check (keep presenting while scrubbing)
@@ -435,7 +460,7 @@ void CPlayer::runStereo(ANativeWindow* leftWin, ANativeWindow* rightWin) {
                 dropPending(0);
                 dropPending(1);
                 mPositionUs = pairPts;
-                mClockT0Us = NowUs() - pairPts; // reset clock T0 to recover smoothly
+                mClockT0Us = clockT0ForPts(pairPts); // reset clock T0 to recover smoothly
                 return false;
             }
 
@@ -450,18 +475,18 @@ void CPlayer::runStereo(ANativeWindow* leftWin, ANativeWindow* rightWin) {
         if (pendingIdx[eye] < 0) return false;
         if (!forcePresent && mSync && mSync->inStereoRender.load() && mClockOn.load()) return false;
         if (!mClockOn.load()) {
-            mClockT0Us = NowUs() - pendingPts[eye];
+            mClockT0Us = clockT0ForPts(pendingPts[eye]);
             mClockOn = true;
             Log::Write(Log::Level::Info, Fmt("mono clock on. eye=%d pts=%lld", eye, (long long)pendingPts[eye]));
         }
-        const int64_t late = (NowUs() - mClockT0Us.load()) - pendingPts[eye];
+        const int64_t late = mediaNowUs() - pendingPts[eye];
         if (!forcePresent && late < -8000) return false;
         
         // Drop heavily late frames
         if (!forcePresent && late > 80000) {
             dropPending(eye);
             mPositionUs = pendingPts[eye];
-            mClockT0Us = NowUs() - pendingPts[eye]; // reset clock T0
+            mClockT0Us = clockT0ForPts(pendingPts[eye]); // reset clock T0
             return false;
         }
 
@@ -515,7 +540,7 @@ void CPlayer::runStereo(ANativeWindow* leftWin, ANativeWindow* rightWin) {
 
         if (mPaused.load() && !scrubPreview) {
             if (mClockOn.load()) {
-                mClockT0Us.store(NowUs() - mPositionUs.load()); // keep clock frozen at current pos
+                mClockT0Us.store(clockT0ForPts(mPositionUs.load())); // keep clock frozen at current pos
             }
             std::this_thread::sleep_for(std::chrono::milliseconds(10));
             continue;
@@ -534,14 +559,14 @@ void CPlayer::runStereo(ANativeWindow* leftWin, ANativeWindow* rightWin) {
             scrubPreview = false;
             scrubPreviewSinceUs = 0;
             if (mClockOn.load()) {
-                mClockT0Us.store(NowUs() - mPositionUs.load());
+                mClockT0Us.store(clockT0ForPts(mPositionUs.load()));
             }
             // Stay paused: do not advance further until the next seek/unpause.
             continue;
         }
 
         if (!mPaused.load() && mClockOn.load() && mPositionUs.load() > 0 && fedSample && stallRecoverCount < 5) {
-            const int64_t diff = NowUs() - mClockT0Us.load() - mPositionUs.load();
+            const int64_t diff = mediaNowUs() - mPositionUs.load();
             if (diff > 5000000) {
                 // If it's been 5 seconds stuck, force a re-seek to unstuck MediaCodec
                 Log::Write(Log::Level::Info, Fmt("Stall detected, auto recover %d. pos=%lld diff=%lld", stallRecoverCount, (long long)mPositionUs.load(), (long long)diff));
@@ -551,7 +576,8 @@ void CPlayer::runStereo(ANativeWindow* leftWin, ANativeWindow* rightWin) {
             }
         }
 
-        // Skip audio while paused scrub-preview to avoid blips.
+        // Mute audio while slow-mo (no pitch-preserving stretch).
+        const bool playAudio = mRate.load() >= 0.99f;
         if (!mPaused.load() && audioCodec && audioStream) {
             // Drain several audio buffers per loop so SMB/video stalls don't starve PCM.
             for (int ai = 0; ai < 8; ai++) {
@@ -576,7 +602,7 @@ void CPlayer::runStereo(ANativeWindow* leftWin, ANativeWindow* rightWin) {
                 uint32_t samples = (ainfo.size > 0) ? (uint32_t)(ainfo.size / (ch * 2)) : 0;
                 // Always play PCM — do not wait for video clock. Waiting caused
                 // permanent silence when SMB stalls keep resetting the clock.
-                if (data && samples > 0) {
+                if (playAudio && data && samples > 0) {
                     const float vol = mVolume.load();
                     if (vol < 0.999f) {
                         int16_t* pcm = reinterpret_cast<int16_t*>(data);
@@ -620,8 +646,8 @@ void CPlayer::runStereo(ANativeWindow* leftWin, ANativeWindow* rightWin) {
         } else if (mHevcCount > 1 && index == mHevcTrack[1]) {
             target = codecs[hevcToEye[1]];
         } else if (index == mAudioTrack) {
-            // Skip audio while scrubbing under pause — get a video frame on screen faster.
-            if (scrubPreview) {
+            // Skip audio while scrubbing / slow-mo — video frames first, no stretched PCM.
+            if (scrubPreview || mRate.load() < 0.99f) {
                 AMediaExtractor_advance(ex);
                 continue;
             }

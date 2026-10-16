@@ -45,6 +45,10 @@ public:
     bool isPaused() const { return mPaused.load(); }
     void togglePause();
 
+    float getRate() const { return mRate.load(); }
+    bool isSlowMotion() const { return mRate.load() < 0.5f; }
+    void toggleSlowMotion();
+
     void setVolume(float v);
     void seekToUs(int64_t us);
     void seekRelativeUs(int64_t deltaUs);
@@ -70,6 +74,7 @@ private:
     std::atomic<int64_t> mPositionUs;
     std::atomic<int64_t> mSeekTargetUs;
     std::atomic<bool> mPaused;
+    std::atomic<float> mRate;  // 1.0 normal, 0.2 slow-mo
     std::atomic<float> mVolume;
     std::atomic<oboe::AudioStream*> mActiveAudioStream{nullptr};
     VideoSurfaceSync* mSync;

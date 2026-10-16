@@ -70,7 +70,7 @@ static const char* s_uiFragmentShader = R"_(
     uniform vec4 uRect; // L, R, B, T
     uniform float uRadius; // radius
     uniform float uAspect; // screen aspect
-    uniform int uMode; // 0=Rect, 1=Play, 2=Pause, 3=Time, 4=Speed MB/s
+    uniform int uMode; // 0=Rect, 1=Play, 2=Pause, 3=Time, 4=Speed MB/s, 5=0.2x label
     uniform int uTimeSec; 
     uniform int uTimeFmt; // 0=MM:SS, 1=HH:MM:SS, 2=speed (uTimeSec = MB/s * 10)
     layout(location = 0) out vec4 outColor;
@@ -252,6 +252,46 @@ static const char* s_uiFragmentShader = R"_(
                 if ((mask & 64) != 0) d = min(d, dSeg(cp, vec2(0.5, 2.5), vec2(2.5, 2.5)));
                 if ((mask & 2) != 0) d = min(d, dSeg(cp, vec2(2.5, 2.75), vec2(2.5, 4.25)));
                 if ((mask & 4) != 0) d = min(d, dSeg(cp, vec2(2.5, 0.75), vec2(2.5, 2.25)));
+            }
+            float thickness = 0.22;
+            float alpha = smoothstep(thickness, thickness - 0.12, d);
+            if (alpha < 0.01) discard;
+            outColor = vec4(uColor.rgb, uColor.a * alpha);
+        } else if (uMode == 5) {
+            // Slow-mo label "0.2x"
+            vec2 uv = (vPos - vec2(uRect.x, uRect.z)) / vec2(uRect.y - uRect.x, uRect.w - uRect.z);
+            int chars = 4;
+            float totalW = float(chars * 3 + (chars - 1));
+            vec2 px = uv * vec2(totalW, 5.0);
+            int charIdx = int(px.x / 4.0);
+            float localX = px.x - float(charIdx * 4);
+            if (localX > 3.0) discard;
+            if (charIdx >= chars) discard;
+
+            int c = 0; // 0-9 digit, 10=dot, 11=x
+            if (charIdx == 0) c = 0;
+            else if (charIdx == 1) c = 10;
+            else if (charIdx == 2) c = 2;
+            else c = 11;
+
+            float d = 100.0;
+            vec2 cp = vec2(localX, px.y);
+            if (c == 10) {
+                d = length(cp - vec2(1.5, 0.6));
+            } else if (c <= 9) {
+                int[] segs = int[](0x3F, 0x06, 0x5B, 0x4F, 0x66, 0x6D, 0x7D, 0x07, 0x7F, 0x6F);
+                int mask = segs[c];
+                if ((mask & 1) != 0) d = min(d, dSeg(cp, vec2(0.5, 4.5), vec2(2.5, 4.5)));
+                if ((mask & 2) != 0) d = min(d, dSeg(cp, vec2(2.5, 2.75), vec2(2.5, 4.25)));
+                if ((mask & 4) != 0) d = min(d, dSeg(cp, vec2(2.5, 0.75), vec2(2.5, 2.25)));
+                if ((mask & 8) != 0) d = min(d, dSeg(cp, vec2(0.5, 0.5), vec2(2.5, 0.5)));
+                if ((mask & 16) != 0) d = min(d, dSeg(cp, vec2(0.5, 0.75), vec2(0.5, 2.25)));
+                if ((mask & 32) != 0) d = min(d, dSeg(cp, vec2(0.5, 2.75), vec2(0.5, 4.25)));
+                if ((mask & 64) != 0) d = min(d, dSeg(cp, vec2(0.5, 2.5), vec2(2.5, 2.5)));
+            } else {
+                // x
+                d = min(d, dSeg(cp, vec2(0.5, 0.5), vec2(2.5, 4.5)));
+                d = min(d, dSeg(cp, vec2(0.5, 4.5), vec2(2.5, 0.5)));
             }
             float thickness = 0.22;
             float alpha = smoothstep(thickness, thickness - 0.12, d);
@@ -1488,6 +1528,18 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
             // Hover highlight for button
             DrawUIElement(layerView, hudMvp, -0.04f, 0.04f, -0.44f, -0.37f, 1.0f, 1.0f, 1.0f, 0.2f, 0);
         }
+
+        // Slow-mo toggle (0.2x) to the right of play/pause — smaller than play/pause icon
+        const bool slowOn = m_player->isSlowMotion();
+        if (slowOn) {
+            DrawUIElement(layerView, hudMvp, 0.085f, 0.155f, -0.422f, -0.388f, 1.0f, 0.75f, 0.2f, 0.35f, 0);
+            DrawUIElement(layerView, hudMvp, 0.09f, 0.15f, -0.42f, -0.39f, 1.0f, 0.85f, 0.25f, 1.0f, 5);
+        } else {
+            DrawUIElement(layerView, hudMvp, 0.09f, 0.15f, -0.42f, -0.39f, 0.65f, 0.65f, 0.7f, 0.85f, 5);
+        }
+        if (m_hudHoverSlow) {
+            DrawUIElement(layerView, hudMvp, 0.08f, 0.16f, -0.425f, -0.385f, 1.0f, 1.0f, 1.0f, 0.2f, 0);
+        }
     }
 
     bool QueryBuffering(float& outMBps) {
@@ -1664,6 +1716,7 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
         m_lastViewPose = viewPose;
         m_hudHoverProgress = false;
         m_hudHoverPlayPause = false;
+        m_hudHoverSlow = false;
         m_hudHoverVolume = false;
         m_triggerHeld = m_triggerHeldThisFrame;
         m_triggerHeldThisFrame = false;
@@ -1699,6 +1752,7 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
             const float tT = -0.39f;
 
             bool hitPlayPause = false;
+            bool hitSlow = false;
             // Check Play/Pause hover first (highest priority)
             if (hx >= -0.06f && hx <= 0.06f && hy >= tB && hy <= (tT + 0.02f)) {
                 hitPlayPause = true;
@@ -1711,8 +1765,20 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
                 }
             }
 
+            // Slow-mo 0.2x toggle next to play/pause
+            if (!hitPlayPause && hx >= 0.08f && hx <= 0.16f && hy >= tB && hy <= (tT + 0.02f)) {
+                hitSlow = true;
+                anyHit = true;
+                m_hudHoverSlow = true;
+                if (pressed) {
+                    m_player->toggleSlowMotion();
+                    ShowPlaybackHud();
+                    pressed = false;
+                }
+            }
+
             // Expand hit area slightly vertically so it's easier to grab, but do not overlap play/pause
-            if (!hitPlayPause && hx >= kHudProgressL && hx <= kHudProgressR && hy >= (pB - 0.04f) && hy <= (pT + 0.04f)) {
+            if (!hitPlayPause && !hitSlow && hx >= kHudProgressL && hx <= kHudProgressR && hy >= (pB - 0.04f) && hy <= (pT + 0.04f)) {
                 anyHit = true;
                 const float t = (hx - kHudProgressL) / (kHudProgressR - kHudProgressL);
                 m_hudHoverProgress = true;
@@ -1883,6 +1949,7 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
     bool m_triggerHeldThisFrame{false};
     bool m_hudHoverProgress{false};
     bool m_hudHoverPlayPause{false};
+    bool m_hudHoverSlow{false};
     bool m_hudHoverVolume{false};
     float m_hudHoverT{0.f};
     std::chrono::steady_clock::time_point m_hudVisibleUntil{};
