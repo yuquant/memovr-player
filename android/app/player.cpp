@@ -550,6 +550,9 @@ void CPlayer::runStereo(ANativeWindow* leftWin, ANativeWindow* rightWin) {
     int64_t scrubPreviewSinceUs = 0;
 
     int stallRecoverCount = 0;
+    // Not static: a previous clip must not leave this thread believing it is still held.
+    int64_t lastPollUs = 0;
+    bool bufferHold = false;
     auto applySeek = [&](int64_t targetUs) {
         dropPending(0);
         dropPending(1);
@@ -566,6 +569,8 @@ void CPlayer::runStereo(ANativeWindow* leftWin, ANativeWindow* rightWin) {
         fedSample = false;
         eosSinceUs = 0;
         stallRecoverCount = 0; // reset stall counter
+        lastPollUs = 0;
+        bufferHold = true; // poll before the next read so a seek cannot block on SMB
         Log::Write(Log::Level::Info, Fmt("seek to %lld us", (long long)targetUs));
         // clear internal queue states manually since MediaCodec_flush doesn't clear our custom pending buffer refs if they were somehow missed
         pendingIdx[0] = -1;
@@ -593,25 +598,6 @@ void CPlayer::runStereo(ANativeWindow* leftWin, ANativeWindow* rightWin) {
             continue;
         }
 
-        // SMB: freeze on the current frame until 10s is buffered ahead of this position.
-        // Do not block inside a read — that stalled the picture after a second or two.
-        {
-            static int64_t lastPollUs = 0;
-            static bool hold = false;
-            const int64_t nowUs = NowUs();
-            if (hold || nowUs - lastPollUs > 100000) {
-                hold = PollBufferHold(mPositionUs.load());
-                lastPollUs = nowUs;
-            }
-            if (!scrubPreview && hold) {
-                if (mClockOn.load()) {
-                    mClockT0Us.store(clockT0ForPts(mPositionUs.load()));
-                }
-                std::this_thread::sleep_for(std::chrono::milliseconds(15));
-                continue;
-            }
-        }
-
         // Give up scrub preview after 2s so a bad seek cannot spin forever.
         if (scrubPreview && scrubPreviewSinceUs > 0 && NowUs() - scrubPreviewSinceUs > 2000000) {
             Log::Write(Log::Level::Info, "scrub preview timed out");
@@ -629,6 +615,27 @@ void CPlayer::runStereo(ANativeWindow* leftWin, ANativeWindow* rightWin) {
             }
             // Stay paused: do not advance further until the next seek/unpause.
             continue;
+        }
+
+        // SMB: poll often enough that a keyframe cannot cross the cache edge between checks.
+        // Hold skips the read only. Already-decoded frames still present; the clock freezes
+        // once those frames are gone, until 10s is buffered ahead of the demuxer.
+        {
+            const int64_t nowUs = NowUs();
+            if (bufferHold || nowUs - lastPollUs > 20000) {
+                bufferHold = PollBufferHold(mPositionUs.load());
+                lastPollUs = nowUs;
+            }
+            if (!scrubPreview && bufferHold) {
+                const bool noFrame = pendingIdx[0] < 0 && pendingIdx[1] < 0;
+                if (!presented && noFrame && mClockOn.load()) {
+                    mClockT0Us.store(clockT0ForPts(mPositionUs.load()));
+                }
+                if (!presented) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(noFrame ? 15 : 2));
+                }
+                continue;
+            }
         }
 
         if (!mPaused.load() && mClockOn.load() && mPositionUs.load() > 0 && fedSample && stallRecoverCount < 5) {
