@@ -26,7 +26,9 @@ public final class ThumbnailCache {
     private static final String TAG = "OsvThumb";
     private static final int MAX_EDGE = 384;
     /** Bump to invalidate previously saved bad SMB/local thumbs. */
-    private static final String KEY_VER = "v3:";
+    private static final String KEY_VER = "v4:";
+    /** Center crop relative to fisheye diameter (keep inside the circle). */
+    private static final float FISHEYE_CROP_FRAC = 0.58f;
 
     private final Context appCtx;
     private final File dir;
@@ -229,7 +231,7 @@ public final class ThumbnailCache {
             } catch (Exception ignored) {
             }
             if (frame != null && isUsefulFrame(frame)) {
-                return scale(frame);
+                return processFrame(frame);
             }
             if (frame != null) frame.recycle();
         }
@@ -260,7 +262,62 @@ public final class ThumbnailCache {
         return avg > 12.0 && ratio > 0.08;
     }
 
-    private static Bitmap scale(Bitmap src) {
+    /** Dark corners + brighter center ≈ circular fisheye in a rectangular frame. */
+    private static boolean looksLikeFisheye(Bitmap b) {
+        int w = b.getWidth();
+        int h = b.getHeight();
+        if (w < 32 || h < 32) return false;
+        int inset = Math.max(1, Math.min(w, h) / 32);
+        int[] corners = new int[]{
+                lumAt(b, inset, inset),
+                lumAt(b, w - 1 - inset, inset),
+                lumAt(b, inset, h - 1 - inset),
+                lumAt(b, w - 1 - inset, h - 1 - inset)
+        };
+        int cornerAvg = (corners[0] + corners[1] + corners[2] + corners[3]) / 4;
+        int center = lumAt(b, w / 2, h / 2);
+        // Typical OSV: near-black outside the circle, content in the middle.
+        return cornerAvg < 28 && center > cornerAvg + 25;
+    }
+
+    private static int lumAt(Bitmap b, int x, int y) {
+        int c = b.getPixel(x, y);
+        return (Color.red(c) * 3 + Color.green(c) * 6 + Color.blue(c)) / 10;
+    }
+
+    /**
+     * Crop a rectangle from the fisheye circle center (least distortion), then downscale.
+     * Non-fisheye frames are only scaled.
+     */
+    private static Bitmap processFrame(Bitmap src) {
+        Bitmap work = src;
+        if (looksLikeFisheye(src)) {
+            work = cropFisheyeCenter(src);
+        }
+        return scaleDown(work);
+    }
+
+    /**
+     * Take a landscape rectangle inside the inscribed fisheye circle.
+     * Diameter ≈ min(w,h); crop ~58% of that as width, 3:4 aspect (fills square cells well).
+     */
+    private static Bitmap cropFisheyeCenter(Bitmap src) {
+        int w = src.getWidth();
+        int h = src.getHeight();
+        int diam = Math.min(w, h);
+        int cropW = Math.max(16, Math.round(diam * FISHEYE_CROP_FRAC));
+        // Slightly taller than wide so the square thumb cell stays filled after CENTER_CROP.
+        int cropH = Math.max(16, Math.round(cropW * 0.85f));
+        if (cropW > w) cropW = w;
+        if (cropH > h) cropH = h;
+        int left = (w - cropW) / 2;
+        int top = (h - cropH) / 2;
+        Bitmap cropped = Bitmap.createBitmap(src, left, top, cropW, cropH);
+        if (cropped != src) src.recycle();
+        return cropped;
+    }
+
+    private static Bitmap scaleDown(Bitmap src) {
         int w = src.getWidth();
         int h = src.getHeight();
         float scale = Math.min(1f, MAX_EDGE / (float) Math.max(w, h));

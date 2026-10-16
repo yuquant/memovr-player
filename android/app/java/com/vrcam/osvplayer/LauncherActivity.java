@@ -844,7 +844,8 @@ public class LauncherActivity extends Activity {
         cell.setBackground(bg);
 
         ImageView thumb = new ImageView(this);
-        thumb.setScaleType(entry.isDir() ? ImageView.ScaleType.CENTER_INSIDE : ImageView.ScaleType.FIT_CENTER);
+        // Fisheye center-crop thumbs fill the square cell better with CENTER_CROP.
+        thumb.setScaleType(entry.isDir() ? ImageView.ScaleType.CENTER_INSIDE : ImageView.ScaleType.CENTER_CROP);
         LinearLayout.LayoutParams tip = new LinearLayout.LayoutParams(iconPx, iconPx);
         tip.gravity = Gravity.CENTER_HORIZONTAL;
         thumb.setLayoutParams(tip);
