@@ -740,7 +740,7 @@ public class LauncherActivity extends Activity {
         pass.setInputType(android.text.InputType.TYPE_CLASS_TEXT
                 | android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD);
         TextView tip = new TextView(this);
-        tip.setText("首次连接需登录，账号将自动保存到本机");
+        tip.setText("账号和密码会记住；主机离线时不出现在列表里，上线后自动显示");
         tip.setTextColor(0xFF9AA0A6);
         tip.setTextSize(13);
         tip.setPadding(0, 0, 0, dp(8));
@@ -779,6 +779,12 @@ public class LauncherActivity extends Activity {
             try {
                 SmbNetwork.bindProcessToWifi(this);
                 SmbRepository.get().connect(host, user, pass, "");
+                // Persist / refresh so the next scan still knows this account.
+                if (!SmbCredentials.has(sp, host)) {
+                    SmbCredentials.save(sp, host, user, pass);
+                } else {
+                    SmbCredentials.markUsed(sp, host);
+                }
                 List<BrowserEntry> shares = SmbRepository.get().listShares();
                 mSmbHost = host;
                 mSmbPath = "";
@@ -794,7 +800,7 @@ public class LauncherActivity extends Activity {
                 runOnUiThread(() -> {
                     mStatus.setText("连接失败: " + e.getMessage());
                     Toast.makeText(this, "连接失败，请检查账号或重新输入", Toast.LENGTH_LONG).show();
-                    // Allow re-entering credentials
+                    // Allow re-entering credentials (previous save is kept until overwritten)
                     promptCredentials(host, () -> connectAndShowShares(host));
                 });
             }
@@ -1014,14 +1020,17 @@ public class LauncherActivity extends Activity {
                             String.format(Locale.CHINA, "扫描 Wi‑Fi 局域网 %d/%d …", done, total)));
                 }
             });
-            // Merge remembered hosts (saved accounts / last used)
-            for (String h : SmbDiscovery.rememberedHosts(getPrefs())) {
-                if (h != null && !h.isEmpty() && !hosts.contains(h)) {
-                    hosts.add(0, h);
-                }
+            // Remembered accounts stay on disk; only show hosts whose SMB port is up.
+            Set<String> scanned = new LinkedHashSet<>(hosts);
+            runOnUiThread(() -> mStatus.setText("正在确认已保存主机是否在线…"));
+            List<String> rememberedOnline = SmbDiscovery.filterOnline(
+                    this, SmbDiscovery.rememberedHosts(getPrefs()), scanned);
+            for (int i = rememberedOnline.size() - 1; i >= 0; i--) {
+                String h = rememberedOnline.get(i);
+                if (!hosts.contains(h)) hosts.add(0, h);
             }
             String last = getPrefs().getString("smb_last_host", "");
-            if (last != null && !last.isEmpty()) {
+            if (last != null && !last.isEmpty() && hosts.contains(last)) {
                 hosts.remove(last);
                 hosts.add(0, last);
             }
@@ -1034,8 +1043,8 @@ public class LauncherActivity extends Activity {
             mScanning = false;
             runOnUiThread(() -> {
                 if (entries.isEmpty()) {
-                    String hint = "未发现 SMB 主机。若开着 Clash：请开启「绕过局域网/私有地址」，"
-                            + "或对本应用直连；也可点「添加」手动输入 IP";
+                    String hint = "当前没有在线的 SMB 主机（已保存账号的离线主机不会显示）。"
+                            + "若开着 Clash：请开启「绕过局域网/私有地址」，或点「添加」手动输入 IP";
                     mStatus.setText(hint);
                     mVisibleEntries.clear();
                     mSelectedPaths.clear();

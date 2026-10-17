@@ -175,6 +175,63 @@ public final class SmbDiscovery {
         return new ArrayList<>(set);
     }
 
+    /**
+     * TCP/445 open with the same Wi‑Fi bind path as {@link #scan}.
+     * Slightly longer timeout than a full LAN sweep so slow NAS still count.
+     */
+    public static boolean isSmbOpen(Context context, String host) {
+        return isSmbOpen(context, host, 600);
+    }
+
+    public static boolean isSmbOpen(Context context, String host, int timeoutMs) {
+        if (host == null || host.isEmpty()) return false;
+        SmbNetwork.bindProcessToWifi(context);
+        Network net = SmbNetwork.wifiNetwork();
+        InetAddress local = SmbNetwork.wifiIpv4();
+        String localIp = local != null ? local.getHostAddress() : null;
+        int ms = Math.max(200, timeoutMs);
+        if (localIp != null && tryOpen(null, localIp, host, SMB_PORT, ms)) return true;
+        if (net != null && tryOpen(net, null, host, SMB_PORT, ms)) return true;
+        return false;
+    }
+
+    /**
+     * Among {@code candidates}, keep only hosts with SMB port open.
+     * Already-known online hosts in {@code alreadyOnline} are kept without a second probe.
+     */
+    public static List<String> filterOnline(Context context, List<String> candidates, Set<String> alreadyOnline) {
+        List<String> out = new ArrayList<>();
+        if (candidates == null) return out;
+        Set<String> seen = new LinkedHashSet<>();
+        List<String> needProbe = new ArrayList<>();
+        for (String h : candidates) {
+            if (h == null || h.isEmpty()) continue;
+            String host = h.trim();
+            if (!seen.add(host)) continue;
+            if (alreadyOnline != null && alreadyOnline.contains(host)) {
+                out.add(host);
+            } else {
+                needProbe.add(host);
+            }
+        }
+        if (needProbe.isEmpty()) return out;
+        ExecutorService pool = Executors.newFixedThreadPool(Math.min(8, needProbe.size()));
+        List<Future<String>> futs = new ArrayList<>();
+        for (String h : needProbe) {
+            futs.add(pool.submit(() -> isSmbOpen(context, h) ? h : null));
+        }
+        for (Future<String> f : futs) {
+            try {
+                String h = f.get(8, TimeUnit.SECONDS);
+                if (h != null) out.add(h);
+            } catch (Exception e) {
+                Log.w(TAG, "remembered host probe: " + e.getMessage());
+            }
+        }
+        pool.shutdownNow();
+        return out;
+    }
+
     public static List<String> scan(Context context, Progress progress) {
         List<LanInfo> targets = resolveLanTargets(context);
         List<String> found = Collections.synchronizedList(new ArrayList<>());
