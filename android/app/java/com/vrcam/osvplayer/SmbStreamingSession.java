@@ -214,6 +214,23 @@ public final class SmbStreamingSession {
         publishHud();
     }
 
+    /**
+     * How hard OSV IMU side-reads may push.
+     * 0 = the 20s cushion is full (prefetch is idle). 1 = at least 10s ahead, read slowly.
+     * 2 = pause so the picture can fill.
+     */
+    public static int sideIoPace() {
+        SmbStreamingSession s;
+        synchronized (SmbStreamingSession.class) {
+            s = sCurrent;
+        }
+        if (s == null || s.closed) return 0;
+        if (!s.playbackPrimed.get() || s.rebufferHold.get()) return 2;
+        if (s.aheadSatisfiedFrom(s.playbackByte(), TARGET_AHEAD_SEC)) return 0;
+        if (s.aheadSatisfiedFrom(s.playbackByte(), RESUME_AHEAD_SEC)) return 1;
+        return 2;
+    }
+
     /** Peek without clearing — VrActivity captures ownership at onCreate. */
     public static SmbStreamingSession peekCurrent() {
         synchronized (SmbStreamingSession.class) {

@@ -47,6 +47,10 @@ public class VrActivity extends NativeActivity {
     /** SMB session this activity opened; only this instance may release it. */
     private SmbStreamingSession mOwnedSmbSession;
 
+    private final Object stabGate = new Object();
+    private OsvStabIo stabIo;
+    private boolean stabClosed;
+
     public static boolean isNativeLoopRunning() {
         return sNativeLoopRunning.get();
     }
@@ -152,6 +156,63 @@ public class VrActivity extends NativeActivity {
 
     public boolean isPhotoMode() {
         return photoMode;
+    }
+
+    /** Native stabilizer is about to open a side reader. */
+    public void stabPrepare() {
+        OsvStabIo old;
+        synchronized (stabGate) {
+            stabClosed = false;
+            old = stabIo;
+            stabIo = null;
+        }
+        if (old != null) old.close();
+    }
+
+    /** Close the side reader. Unblocks a read stuck on SMB. */
+    public void stabClose() {
+        OsvStabIo old;
+        synchronized (stabGate) {
+            stabClosed = true;
+            old = stabIo;
+            stabIo = null;
+        }
+        if (old != null) old.close();
+    }
+
+    /** 0 = read freely, 1 = slow, 2 = pause. See {@link SmbStreamingSession#sideIoPace}. */
+    public int stabIoPace() {
+        return SmbStreamingSession.sideIoPace();
+    }
+
+    public long stabFileLength() {
+        synchronized (stabGate) {
+            if (stabClosed) return -1;
+            if (stabIo == null) {
+                try {
+                    stabIo = OsvStabIo.openForCurrentPlayback();
+                } catch (Exception e) {
+                    Log.w(TAG, "stab open failed: " + e.getMessage());
+                    stabClosed = true;
+                    return -1;
+                }
+            }
+            return stabIo.length();
+        }
+    }
+
+    public int stabRead(long offset, byte[] dst, int len) {
+        OsvStabIo io;
+        synchronized (stabGate) {
+            if (stabClosed || stabIo == null) return -1;
+            io = stabIo;
+        }
+        try {
+            return io.read(offset, dst, len);
+        } catch (Exception e) {
+            Log.w(TAG, "stab read failed: " + e.getMessage());
+            return -1;
+        }
     }
 
     /** Called from native once the photo VR session is up. */

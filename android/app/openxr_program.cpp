@@ -14,6 +14,7 @@
 #include <algorithm>
 #include <cmath>
 #include "player.h"
+#include "osv_stab.h"
 #include <sys/time.h>
 
 namespace {
@@ -96,6 +97,7 @@ struct OpenXrProgram : IOpenXrProgram {
         : m_options(*options), m_platformPlugin(platformPlugin), m_graphicsPlugin(graphicsPlugin) {}
 
     ~OpenXrProgram() override {
+        OsvStabStop();
         SavePlaybackPrefs();
         m_graphicsPlugin->EndVideoFrame();
         if (m_player) {
@@ -1600,6 +1602,9 @@ struct OpenXrProgram : IOpenXrProgram {
         if (!ok) {
             Log::Write(Log::Level::Error, "failed to open osv file");
             return false;
+        }
+        if (m_options.VideoMode == "190-FISHEYE") {
+            OsvStabStart(m_options.Vm, m_options.Activity, m_player->getDurationUs());
         }
         if (JNIEnv* env = GetJniEnv()) {
             if (m_options.Activity) {

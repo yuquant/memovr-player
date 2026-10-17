@@ -7,6 +7,7 @@
 #include "geometry.h"
 #include "graphicsplugin.h"
 #include "options.h"
+#include "osv_stab.h"
 
 #ifdef XR_USE_GRAPHICS_API_OPENGL_ES
 
@@ -387,6 +388,8 @@ static const char* s_fragmentShader = R"_(
     uniform float uSat;
     uniform vec2 uUvScale;
     uniform vec2 uUvOffset;
+    uniform mat4 uStab;
+    uniform int uStabOn;
     layout(location = 0) out vec4 outColor;
 
     // Pocket 3 D-Log M (Thatcher Freeman). 40% IRE -> 0.18 linear.
@@ -460,6 +463,12 @@ static const char* s_fragmentShader = R"_(
         vec2 uv = vTexCoord;
         if (uFisheye != 0) {
             vec3 dir = normalize(vObjPos);
+            if (uStabOn != 0) {
+                // Reference stabilizer rays are +Z forward; this mesh looks down -Z.
+                vec3 d = vec3(dir.x, dir.y, -dir.z);
+                d = mat3(uStab) * d;
+                dir = normalize(vec3(d.x, d.y, -d.z));
+            }
             float theta = acos(clamp(-dir.z, -1.0, 1.0));
             float phi = atan(dir.y, dir.x);
             // Default 190° (half≈1.658); Q3U 200° sets uFisheyeHalfFov≈1.745
@@ -805,6 +814,8 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
         m_useStillLoc = glGetUniformLocation(m_program, "uUseStill");
         m_uvScaleLocation = glGetUniformLocation(m_program, "uUvScale");
         m_uvOffsetLocation = glGetUniformLocation(m_program, "uUvOffset");
+        m_stabMatLoc = glGetUniformLocation(m_program, "uStab");
+        m_stabOnLoc = glGetUniformLocation(m_program, "uStabOn");
         m_colorModeLocation = glGetUniformLocation(m_program, "uColorMode");
         m_limitedLocation = glGetUniformLocation(m_program, "uLimited");
         m_exposureLocation = glGetUniformLocation(m_program, "uExposure");
@@ -1287,6 +1298,18 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
             glUniform1i(m_fisheyeLocation, fisheye ? 1 : 0);
             // 190° → 1.658 rad half; 200° → 1.745 rad half
             glUniform1f(m_fisheyeHalfFovLocation, tbFish ? 1.74532925f : 1.65806279f);
+            if (m_stabOnLoc >= 0) {
+                float stab[16];
+                bool stabOn = false;
+                if (fisheye && !tbFish && m_player) {
+                    const int64_t shown = m_player->getPositionUs();
+                    const int64_t prefetch = m_pendingSeekTargetUs >= 0 ? m_pendingSeekTargetUs : shown;
+                    OsvStabNoteTiming(prefetch, m_player->getDurationUs());
+                    stabOn = OsvStabMatrix(shown, stab);
+                }
+                glUniform1i(m_stabOnLoc, stabOn ? 1 : 0);
+                if (stabOn && m_stabMatLoc >= 0) glUniformMatrix4fv(m_stabMatLoc, 1, GL_FALSE, stab);
+            }
             if (m_stillTex == 0) {
                 glGenTextures(1, &m_stillTex);
                 glBindTexture(GL_TEXTURE_2D, m_stillTex);
@@ -2558,6 +2581,8 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
     GLint m_fisheyeHalfFovLocation{0};
     GLint m_uvScaleLocation{-1};
     GLint m_uvOffsetLocation{-1};
+    GLint m_stabMatLoc{-1};
+    GLint m_stabOnLoc{-1};
     GLint m_stillTexLoc{-1};
     GLint m_useStillLoc{-1};
     GLuint m_stillTex{0};

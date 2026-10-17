@@ -1,0 +1,1139 @@
+#include "pch.h"
+#include "common.h"
+#include "osv_stab.h"
+#include "logger.h"
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <mutex>
+#include <thread>
+#include <vector>
+
+#if !defined(__ANDROID__)
+
+void OsvStabStart(JavaVM*, jobject, int64_t) {}
+void OsvStabStop() {}
+void OsvStabNoteTiming(int64_t, int64_t) {}
+bool OsvStabMatrix(int64_t, float[16]) { return false; }
+
+#else
+
+namespace {
+
+constexpr float kSmoothMs = 1000.f;
+constexpr float kFastMs = 50.f;
+constexpr float kMaxVelDeg = 200.f;
+constexpr float kResponsiveness = 1.f;
+constexpr float kMaxCorrDeg = 10.f;
+constexpr int kReadCap = 256 * 1024;
+
+constexpr float kLensA[4] = {-0.0060261087f, 0.0048986990f, -0.7059469223f, 0.7082221508f};
+
+struct Quat {
+    float w, x, y, z;
+};
+
+Quat qId() { return {1.f, 0.f, 0.f, 0.f}; }
+
+float qDot(Quat a, Quat b) { return a.w * b.w + a.x * b.x + a.y * b.y + a.z * b.z; }
+
+Quat qConj(Quat a) { return {a.w, -a.x, -a.y, -a.z}; }
+
+Quat qMul(Quat a, Quat b) {
+    return {a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z,
+            a.w * b.x + a.x * b.w + a.y * b.z - a.z * b.y,
+            a.w * b.y - a.x * b.z + a.y * b.w + a.z * b.x,
+            a.w * b.z + a.x * b.y - a.y * b.x + a.z * b.w};
+}
+
+Quat qNorm(Quat a) {
+    float n = std::sqrt(a.w * a.w + a.x * a.x + a.y * a.y + a.z * a.z);
+    if (n < 1e-12f) return qId();
+    return {a.w / n, a.x / n, a.y / n, a.z / n};
+}
+
+Quat qSlerp(Quat a, Quat b, float t) {
+    float d = qDot(a, b);
+    if (d < 0.f) {
+        b = {-b.w, -b.x, -b.y, -b.z};
+        d = -d;
+    }
+    if (d > 0.9995f) {
+        Quat r{a.w + t * (b.w - a.w), a.x + t * (b.x - a.x), a.y + t * (b.y - a.y), a.z + t * (b.z - a.z)};
+        return qNorm(r);
+    }
+    float theta = std::acos(std::min(1.f, std::max(-1.f, d)));
+    float s = std::sin(theta);
+    float s1 = std::sin((1.f - t) * theta) / s;
+    float s2 = std::sin(t * theta) / s;
+    return {s1 * a.w + s2 * b.w, s1 * a.x + s2 * b.x, s1 * a.y + s2 * b.y, s1 * a.z + s2 * b.z};
+}
+
+void hemisphere(std::vector<Quat>& q) {
+    for (size_t i = 1; i < q.size(); i++) {
+        if (qDot(q[i], q[i - 1]) < 0.f) q[i] = {-q[i].w, -q[i].x, -q[i].y, -q[i].z};
+    }
+}
+
+void quatToMatWxyz(Quat q, float r[9]) {
+    float x = q.x, y = q.y, z = q.z, w = q.w;
+    float xx = x * x, yy = y * y, zz = z * z;
+    float xy = x * y, xz = x * z, yz = y * z;
+    float wx = w * x, wy = w * y, wz = w * z;
+    r[0] = 1.f - 2.f * (yy + zz);
+    r[1] = 2.f * (xy - wz);
+    r[2] = 2.f * (xz + wy);
+    r[3] = 2.f * (xy + wz);
+    r[4] = 1.f - 2.f * (xx + zz);
+    r[5] = 2.f * (yz - wx);
+    r[6] = 2.f * (xz - wy);
+    r[7] = 2.f * (yz + wx);
+    r[8] = 1.f - 2.f * (xx + yy);
+}
+
+void quatToMatXyzw(float x, float y, float z, float w, float r[9]) {
+    Quat q{w, x, y, z};
+    quatToMatWxyz(qNorm(q), r);
+}
+
+void mul3(const float a[9], const float b[9], float o[9]) {
+    for (int i = 0; i < 3; i++) {
+        for (int j = 0; j < 3; j++) {
+            o[i * 3 + j] = a[i * 3] * b[j] + a[i * 3 + 1] * b[3 + j] + a[i * 3 + 2] * b[6 + j];
+        }
+    }
+}
+
+void basisFromLens(const float xyzw[4], float c[9]) {
+    float q[9];
+    quatToMatXyzw(xyzw[0], xyzw[1], xyzw[2], xyzw[3], q);
+    const float axis[9] = {-1.f, 0.f, 0.f, 0.f, 0.f, 1.f, 0.f, 1.f, 0.f};
+    mul3(axis, q, c);
+}
+
+void applyBasis(const float r[9], const float c[9], float o[9]) {
+    float t[9], ct[9];
+    mul3(c, r, t);
+    for (int i = 0; i < 3; i++)
+        for (int j = 0; j < 3; j++) ct[i * 3 + j] = c[j * 3 + i];
+    mul3(t, ct, o);
+}
+
+void toCol4(const float r[9], float m[16]) {
+    m[0] = r[0];
+    m[1] = r[3];
+    m[2] = r[6];
+    m[3] = 0.f;
+    m[4] = r[1];
+    m[5] = r[4];
+    m[6] = r[7];
+    m[7] = 0.f;
+    m[8] = r[2];
+    m[9] = r[5];
+    m[10] = r[8];
+    m[11] = 0.f;
+    m[12] = m[13] = m[14] = 0.f;
+    m[15] = 1.f;
+}
+
+float angVel(Quat a, Quat b, float dt) {
+    float d = std::min(1.f, std::fabs(qDot(a, b)));
+    return (2.f * std::acos(d)) * (180.f / 3.14159265f) / std::max(dt, 1e-6f);
+}
+
+std::vector<Quat> smoothQuats(const std::vector<Quat>& quats, float fps) {
+    const int n = (int)quats.size();
+    if (n < 2 || fps <= 0.f) return quats;
+    const float dt = 1.f / fps;
+    std::vector<float> vel(n, 0.f);
+    for (int i = 1; i < n; i++) vel[i] = angVel(quats[i - 1], quats[i], dt);
+    const float velA = std::min(dt / 0.2f, 1.f);
+    for (int i = 1; i < n; i++) vel[i] = vel[i - 1] * (1.f - velA) + vel[i] * velA;
+    for (int i = n - 2; i >= 0; i--) vel[i] = vel[i + 1] * (1.f - velA) + vel[i] * velA;
+
+    const float tauS = kSmoothMs / 1000.f;
+    const float tauF = kFastMs / 1000.f;
+    auto alphaAt = [&](float v) {
+        float lin = kMaxVelDeg > 0.f ? std::min(v / kMaxVelDeg, 1.f) : 0.f;
+        float ratio = std::pow(std::max(0.f, lin), kResponsiveness);
+        float tau = tauS * (1.f - ratio) + tauF * ratio;
+        return std::min(dt / (tau + dt), 1.f);
+    };
+    std::vector<Quat> fwd = quats;
+    for (int i = 1; i < n; i++) fwd[i] = qSlerp(fwd[i - 1], quats[i], alphaAt(vel[i]));
+    std::vector<Quat> bwd = quats;
+    for (int i = n - 2; i >= 0; i--) bwd[i] = qSlerp(bwd[i + 1], quats[i], alphaAt(vel[i]));
+    std::vector<Quat> sm(n);
+    for (int i = 0; i < n; i++) sm[i] = qSlerp(fwd[i], bwd[i], 0.5f);
+
+    if (kMaxCorrDeg > 0.f) {
+        const float maxRad = kMaxCorrDeg * (3.14159265f / 180.f);
+        for (int i = 0; i < n; i++) {
+            float d = std::min(1.f, std::fabs(qDot(quats[i], sm[i])));
+            float angle = 2.f * std::acos(d);
+            if (angle > maxRad) {
+                float soft = maxRad * (1.f + std::log(angle / maxRad));
+                float t = std::min(soft / angle, 1.f);
+                sm[i] = qSlerp(quats[i], sm[i], t);
+            }
+        }
+    }
+    for (auto& q : sm) q = qNorm(q);
+    return sm;
+}
+
+uint32_t be32(const uint8_t* p) {
+    return (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3];
+}
+uint64_t be64(const uint8_t* p) {
+    uint64_t v = 0;
+    for (int i = 0; i < 8; i++) v = (v << 8) | p[i];
+    return v;
+}
+float leF32(const uint8_t* p) {
+    float f;
+    uint8_t b[4] = {p[0], p[1], p[2], p[3]};
+    std::memcpy(&f, b, 4);
+    return f;
+}
+
+struct Field {
+    uint32_t num;
+    int wire;
+    size_t start, end;
+    uint64_t varint;
+};
+
+bool readVarint(const uint8_t* b, size_t n, size_t& c, uint64_t& v) {
+    v = 0;
+    int shift = 0;
+    while (c < n && shift < 64) {
+        uint8_t byte = b[c++];
+        v |= (uint64_t)(byte & 0x7f) << shift;
+        if ((byte & 0x80) == 0) return true;
+        shift += 7;
+    }
+    return false;
+}
+
+bool walkFields(const uint8_t* b, size_t n, std::vector<Field>& out) {
+    size_t c = 0;
+    out.clear();
+    while (c < n) {
+        uint64_t tag = 0;
+        if (!readVarint(b, n, c, tag)) return false;
+        Field f{};
+        f.num = (uint32_t)(tag >> 3);
+        f.wire = (int)(tag & 7);
+        if (f.wire == 0) {
+            f.start = c;
+            if (!readVarint(b, n, c, f.varint)) return false;
+            f.end = c;
+        } else if (f.wire == 5) {
+            if (c + 4 > n) return false;
+            f.start = c;
+            f.end = c + 4;
+            c += 4;
+        } else if (f.wire == 1) {
+            if (c + 8 > n) return false;
+            f.start = c;
+            f.end = c + 8;
+            c += 8;
+        } else if (f.wire == 2) {
+            uint64_t len = 0;
+            if (!readVarint(b, n, c, len)) return false;
+            if (len > n - c) return false;
+            f.start = c;
+            f.end = c + (size_t)len;
+            c += (size_t)len;
+        } else {
+            return !out.empty();
+        }
+        out.push_back(f);
+    }
+    return true;
+}
+
+void extractFloats(const uint8_t* b, size_t n, std::vector<float>& out) {
+    out.clear();
+    std::vector<Field> fs;
+    if (!walkFields(b, n, fs)) {
+        if (n >= 16 && (n % 4) == 0) {
+            for (size_t i = 0; i + 4 <= n; i += 4) out.push_back(leF32(b + i));
+        }
+        return;
+    }
+    for (const auto& f : fs) {
+        if (f.wire == 5 && f.end >= f.start + 4) out.push_back(leF32(b + f.start));
+        else if (f.wire == 0) out.push_back((float)f.varint);
+    }
+}
+
+Quat quatFromFloats(const std::vector<float>& f) {
+    if (f.size() < 4) return qId();
+    return qNorm({f[0], f[1], f[2], f[3]});
+}
+
+struct JniIo {
+    JavaVM* vm = nullptr;
+    jobject activity = nullptr;
+    JNIEnv* env = nullptr;
+    bool attached = false;
+    jclass cls = nullptr;
+    jmethodID lenMid = nullptr;
+    jmethodID readMid = nullptr;
+    jmethodID paceMid = nullptr;
+    jmethodID closeMid = nullptr;
+    jbyteArray buf = nullptr;
+
+    bool attach() {
+        if (!vm || !activity) return false;
+        if (vm->GetEnv(reinterpret_cast<void**>(&env), JNI_VERSION_1_6) == JNI_OK) return env != nullptr;
+        if (vm->AttachCurrentThread(&env, nullptr) != JNI_OK) return false;
+        attached = true;
+        return true;
+    }
+    void detach() {
+        if (env && buf) {
+            env->DeleteGlobalRef(buf);
+            buf = nullptr;
+        }
+        if (env && cls) {
+            env->DeleteGlobalRef(cls);
+            cls = nullptr;
+        }
+        if (attached && vm) vm->DetachCurrentThread();
+        attached = false;
+        env = nullptr;
+    }
+    bool resolve() {
+        if (!attach()) return false;
+        jclass local = env->GetObjectClass(activity);
+        if (!local) return false;
+        cls = (jclass)env->NewGlobalRef(local);
+        env->DeleteLocalRef(local);
+        lenMid = env->GetMethodID(cls, "stabFileLength", "()J");
+        readMid = env->GetMethodID(cls, "stabRead", "(J[BI)I");
+        paceMid = env->GetMethodID(cls, "stabIoPace", "()I");
+        closeMid = env->GetMethodID(cls, "stabClose", "()V");
+        jbyteArray a = env->NewByteArray(kReadCap);
+        if (!a) return false;
+        buf = (jbyteArray)env->NewGlobalRef(a);
+        env->DeleteLocalRef(a);
+        if (env->ExceptionCheck()) env->ExceptionClear();
+        return lenMid && readMid && paceMid && closeMid && buf;
+    }
+    int pace() {
+        if (!env || !paceMid) return 0;
+        jint v = env->CallIntMethod(activity, paceMid);
+        if (env->ExceptionCheck()) {
+            env->ExceptionClear();
+            return 0;
+        }
+        return (int)v;
+    }
+    int read(int64_t off, uint8_t* dst, int len) {
+        if (!env || !readMid || len <= 0) return -1;
+        int got = 0;
+        while (got < len) {
+            int chunk = std::min(len - got, kReadCap);
+            jint n = env->CallIntMethod(activity, readMid, (jlong)(off + got), buf, (jint)chunk);
+            if (env->ExceptionCheck()) {
+                env->ExceptionClear();
+                return -1;
+            }
+            if (n <= 0) return got > 0 ? got : (int)n;
+            if (n > chunk) n = chunk;
+            env->GetByteArrayRegion(buf, 0, n, reinterpret_cast<jbyte*>(dst + got));
+            got += n;
+            if (n < chunk) break;
+        }
+        return got;
+    }
+};
+
+void callClose(JavaVM* vm, jobject activity) {
+    if (!vm || !activity) return;
+    JNIEnv* env = nullptr;
+    bool att = false;
+    if (vm->GetEnv(reinterpret_cast<void**>(&env), JNI_VERSION_1_6) != JNI_OK) {
+        if (vm->AttachCurrentThread(&env, nullptr) != JNI_OK) return;
+        att = true;
+    }
+    jclass cls = env->GetObjectClass(activity);
+    if (cls) {
+        jmethodID mid = env->GetMethodID(cls, "stabClose", "()V");
+        if (mid) env->CallVoidMethod(activity, mid);
+        if (env->ExceptionCheck()) env->ExceptionClear();
+        env->DeleteLocalRef(cls);
+    }
+    if (att) vm->DetachCurrentThread();
+}
+
+void callPrepare(JavaVM* vm, jobject activity) {
+    if (!vm || !activity) return;
+    JNIEnv* env = nullptr;
+    if (vm->GetEnv(reinterpret_cast<void**>(&env), JNI_VERSION_1_6) != JNI_OK) return;
+    jclass cls = env->GetObjectClass(activity);
+    if (!cls) return;
+    jmethodID mid = env->GetMethodID(cls, "stabPrepare", "()V");
+    if (mid) env->CallVoidMethod(activity, mid);
+    if (env->ExceptionCheck()) env->ExceptionClear();
+    env->DeleteLocalRef(cls);
+}
+
+struct MatSlot {
+    float m[16]{};
+    bool has = false;
+};
+
+struct RawSlot {
+    Quat q = qId();
+    bool has = false;
+};
+
+struct StabState {
+    JavaVM* vm = nullptr;
+    jobject activity = nullptr;
+    std::atomic<bool> stop{false};
+    std::atomic<int64_t> positionUs{0};
+    std::atomic<int64_t> durationUs{0};
+    std::atomic<int> frameCount{0};
+    std::mutex matMu;
+    std::vector<MatSlot> mats;
+    std::thread thread;
+
+    std::vector<RawSlot> raw;
+    std::vector<char> sampleDone;
+    int bias = 0;
+    int samplesN = 0;
+    int loaded = 0;
+    bool fullDone = false;
+    float basis[9]{};
+    float fps = 30.f;
+    float readoutS = 0.018301f;
+    float lensH = 3840.f;
+    int lastCenter = -2;
+
+    int currentFrame() const {
+        int n = frameCount.load();
+        if (n <= 0) return -1;
+        int64_t pos = positionUs.load();
+        if (pos < 0) pos = 0;
+        int64_t dur = durationUs.load();
+        double f = dur > 0 ? (double)pos / (double)dur * n : (double)pos / 1e6 * fps;
+        int fi = (int)std::llround(f);
+        if (fi < 0) fi = 0;
+        if (fi >= n) fi = n - 1;
+        return fi;
+    }
+
+    void publishRange(int lo, const std::vector<Quat>& corr) {
+        std::lock_guard<std::mutex> g(matMu);
+        for (int i = 0; i < (int)corr.size(); i++) {
+            int fi = lo + i;
+            if (fi < 0 || fi >= (int)mats.size()) continue;
+            float r[9], o[9];
+            quatToMatWxyz(corr[i], r);
+            applyBasis(r, basis, o);
+            toCol4(o, mats[fi].m);
+            mats[fi].has = true;
+        }
+    }
+
+    void recomputeSpan(int lo, int hi) {
+        if (lo < 0) lo = 0;
+        if (hi >= (int)raw.size()) hi = (int)raw.size() - 1;
+        if (hi < lo) return;
+        for (int i = lo; i <= hi; i++)
+            if (!raw[i].has) return;
+        std::vector<Quat> qs;
+        qs.reserve(hi - lo + 1);
+        for (int i = lo; i <= hi; i++) qs.push_back(raw[i].q);
+        hemisphere(qs);
+        std::vector<Quat> sm = smoothQuats(qs, fps);
+        std::vector<Quat> corr(qs.size());
+        for (size_t i = 0; i < qs.size(); i++) corr[i] = qNorm(qMul(qConj(qs[i]), sm[i]));
+        publishRange(lo, corr);
+    }
+
+    void recomputeAround(int center) {
+        if (fullDone || center < 0 || raw.empty()) return;
+        int pad = std::max(8, (int)(fps * 4.f));
+        if (!raw[center].has) return;
+        int lo = center, hi = center;
+        while (lo > 0 && center - lo < pad && raw[lo - 1].has) lo--;
+        while (hi + 1 < (int)raw.size() && hi - center < pad && raw[hi + 1].has) hi++;
+        if (hi - lo < 3 && hi != (int)raw.size() - 1 && lo != 0) return;
+        recomputeSpan(lo, hi);
+    }
+
+    void recomputeAll() {
+        if (raw.empty()) return;
+        for (const auto& s : raw)
+            if (!s.has) return;
+        recomputeSpan(0, (int)raw.size() - 1);
+        fullDone = true;
+        Log::Write(Log::Level::Info, Fmt("osv stab full smooth frames=%d fps=%.3f", (int)raw.size(), fps));
+    }
+
+    bool waitIo(JniIo& io) {
+        while (!stop.load()) {
+            int p = io.pace();
+            if (p <= 0) return true;
+            if (p == 1) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(15));
+                return true;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(40));
+        }
+        return false;
+    }
+
+    bool readExact(JniIo& io, int64_t off, uint8_t* dst, int n) {
+        int got = 0;
+        while (got < n) {
+            if (!waitIo(io)) return false;
+            int r = io.read(off + got, dst + got, n - got);
+            if (r < 0) return false;
+            if (r == 0) return false;
+            got += r;
+        }
+        return true;
+    }
+
+    bool readBox(JniIo& io, int64_t pos, int64_t fileSize, int64_t& size, char tag[4], int& header) {
+        uint8_t hdr[16];
+        if (pos < 0 || pos + 8 > fileSize) return false;
+        if (!readExact(io, pos, hdr, 8)) return false;
+        std::memcpy(tag, hdr + 4, 4);
+        uint32_t sz = be32(hdr);
+        header = 8;
+        if (sz == 1) {
+            if (!readExact(io, pos + 8, hdr, 8)) return false;
+            size = (int64_t)be64(hdr);
+            header = 16;
+        } else if (sz == 0) {
+            size = fileSize - pos;
+        } else {
+            size = sz;
+        }
+        return size >= header && pos + size <= fileSize;
+    }
+};
+
+std::mutex gLife;
+std::shared_ptr<StabState> gState;
+
+bool findAtom(const uint8_t* b, size_t begin, size_t end, const char* tag, size_t& pos, size_t& sz) {
+    size_t p = begin;
+    while (p + 8 <= end) {
+        uint32_t s32 = be32(b + p);
+        size_t size = s32;
+        int header = 8;
+        if (s32 == 1) {
+            if (p + 16 > end) return false;
+            size = (size_t)be64(b + p + 8);
+            header = 16;
+        } else if (s32 == 0) {
+            size = end - p;
+        }
+        if (size < (size_t)header || p + size > end) return false;
+        if (std::memcmp(b + p + 4, tag, 4) == 0) {
+            pos = p;
+            sz = size;
+            return true;
+        }
+        p += size;
+    }
+    return false;
+}
+
+float parseExposureMs(const uint8_t* b, size_t n) {
+    std::vector<Field> fs;
+    if (!walkFields(b, n, fs)) return NAN;
+    std::vector<uint64_t> vals;
+    for (const auto& f : fs) {
+        if (f.num != 1) continue;
+        if (f.wire == 0) vals.push_back(f.varint);
+        else if (f.wire == 2) {
+            size_t c = f.start;
+            while (c < f.end) {
+                uint64_t v = 0;
+                if (!readVarint(b, f.end, c, v)) break;
+                vals.push_back(v);
+            }
+        }
+    }
+    if (vals.size() < 2 || vals[0] == 0 || vals[1] == 0) return NAN;
+    double ms = (double)vals[0] / (double)vals[1] * 1000.0;
+    if (!(ms > 0.0 && ms < 1000.0)) return NAN;
+    return (float)ms;
+}
+
+Quat sampleHighRate(std::vector<Quat> hr, float t, float frameDur) {
+    if (hr.empty()) return qId();
+    hemisphere(hr);
+    int n = (int)hr.size();
+    if (n == 1 || frameDur <= 1e-6f) return hr[n / 2];
+    float dt = frameDur / (float)n;
+    float x = t / dt;
+    if (x < 0.f) x = 0.f;
+    if (x > (float)(n - 1)) x = (float)(n - 1);
+    int i = (int)x;
+    if (i >= n - 1) return hr[n - 1];
+    return qSlerp(hr[i], hr[i + 1], x - (float)i);
+}
+
+struct SampleParse {
+    std::vector<Quat> quats;
+    bool hasMount = false;
+    float mount[4]{};
+    float height = 0.f;
+    float lineNs = 0.f;
+};
+
+void considerLens(const uint8_t* b, size_t n, SampleParse& out, bool lensA) {
+    std::vector<Field> fs;
+    if (!walkFields(b, n, fs)) return;
+    for (const auto& f : fs) {
+        if (!lensA) continue;
+        if (f.num == 21 && f.wire == 2 && f.end >= f.start + 16) {
+            float x = leF32(b + f.start);
+            float y = leF32(b + f.start + 4);
+            float z = leF32(b + f.start + 8);
+            float w = leF32(b + f.start + 12);
+            float mag = std::sqrt(x * x + y * y + z * z + w * w);
+            if (mag > 0.5f) {
+                out.hasMount = true;
+                out.mount[0] = x;
+                out.mount[1] = y;
+                out.mount[2] = z;
+                out.mount[3] = w;
+            }
+        } else if (f.num == 11 && f.wire == 5 && f.end >= f.start + 4) {
+            float h = leF32(b + f.start);
+            if (h > 100.f && h < 20000.f) out.height = h;
+        } else if (f.num == 11 && f.wire == 0) {
+            float h = (float)f.varint;
+            if (h > 100.f && h < 20000.f) out.height = h;
+        }
+    }
+}
+
+void parseCalibContainer(const uint8_t* b, size_t n, SampleParse& out) {
+    std::vector<Field> fs;
+    if (!walkFields(b, n, fs)) return;
+    for (const auto& f : fs) {
+        if (f.wire != 2) continue;
+        if (f.num == 1) considerLens(b + f.start, f.end - f.start, out, true);
+    }
+}
+
+void parseVideoMeta(const uint8_t* b, size_t n, SampleParse& out) {
+    std::vector<Field> fs;
+    if (!walkFields(b, n, fs)) return;
+    for (const auto& f : fs) {
+        if (f.wire == 2 && (f.num == 5 || f.num == 6)) parseCalibContainer(b + f.start, f.end - f.start, out);
+    }
+}
+
+void parseHeader(const uint8_t* b, size_t n, SampleParse& out) {
+    std::vector<Field> fs;
+    if (!walkFields(b, n, fs)) return;
+    for (const auto& f : fs) {
+        if (f.wire != 2 || (f.num != 13 && f.num != 11)) continue;
+        std::vector<Field> sub;
+        if (!walkFields(b + f.start, f.end - f.start, sub)) continue;
+        for (const auto& s : sub) {
+            if (s.num == 1 && s.wire == 0) {
+                float ns = (float)s.varint;
+                if (ns >= 1000.f && ns <= 20000.f && (f.num == 13 || out.lineNs <= 0.f)) out.lineNs = ns;
+            }
+        }
+    }
+}
+
+Quat parseFrameBlock(const uint8_t* b, size_t n, float readoutS, float frameDur) {
+    std::vector<Field> fs;
+    if (!walkFields(b, n, fs)) return qId();
+    Quat frameQ = qId();
+    bool haveFrame = false;
+    std::vector<Quat> hr;
+    float exposure = NAN;
+    int64_t videoTs = -1, blockTs = -1;
+    for (const auto& f : fs) {
+        if (f.wire != 2) continue;
+        const uint8_t* p = b + f.start;
+        size_t pn = f.end - f.start;
+        if (f.num == 1) {
+            std::vector<Field> sub;
+            if (!walkFields(p, pn, sub)) continue;
+            for (const auto& s : sub)
+                if (s.num == 2 && s.wire == 0) videoTs = (int64_t)s.varint;
+        } else if (f.num == 2) {
+            std::vector<Field> sub;
+            if (!walkFields(p, pn, sub)) continue;
+            for (const auto& s : sub) {
+                if (s.wire != 2) continue;
+                const uint8_t* sp = p + s.start;
+                size_t sn = s.end - s.start;
+                if (s.num == 4) {
+                    float e = parseExposureMs(sp, sn);
+                    if (e == e) exposure = e;
+                } else if (s.num == 9 || s.num == 22) {
+                    std::vector<float> fl;
+                    extractFloats(sp, sn, fl);
+                    if (fl.size() >= 4) {
+                        frameQ = quatFromFloats(fl);
+                        haveFrame = true;
+                    }
+                }
+            }
+        } else if (f.num == 3) {
+            std::vector<Field> imu;
+            if (!walkFields(p, pn, imu)) continue;
+            for (const auto& im : imu) {
+                if (im.num != 2 || im.wire != 2) continue;
+                std::vector<Field> arr;
+                if (!walkFields(p + im.start, im.end - im.start, arr)) continue;
+                for (const auto& a : arr) {
+                    if (a.num != 1 || a.wire != 2) continue;
+                    std::vector<Field> lens;
+                    const uint8_t* lp = p + im.start + a.start;
+                    size_t ln = a.end - a.start;
+                    if (!walkFields(lp, ln, lens)) continue;
+                    for (const auto& lf : lens) {
+                        if (lf.num == 1 && lf.wire == 0) blockTs = (int64_t)lf.varint;
+                        if (lf.num == 3 && lf.wire == 2) {
+                            std::vector<float> fl;
+                            extractFloats(lp + lf.start, lf.end - lf.start, fl);
+                            if (fl.size() >= 4) hr.push_back(quatFromFloats(fl));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    float phase = 0.f;
+    if (exposure == exposure) {
+        float gap = 0.f;
+        if (videoTs >= 0 && blockTs >= 0) {
+            int32_t d = (int32_t)((uint32_t)videoTs - (uint32_t)blockTs);
+            gap = (float)d / 1000.f;
+            if (std::fabs(gap) >= 5.f) gap = 0.f;
+        }
+        phase = (gap - 0.5f * exposure) / 1000.f;
+        phase = std::min(0.005f, std::max(-0.040f, phase));
+    }
+    float t = 0.5f * readoutS + phase;
+    if (!hr.empty()) return sampleHighRate(std::move(hr), t, frameDur);
+    return haveFrame ? frameQ : qId();
+}
+
+void parseSample(const uint8_t* b, size_t n, float readoutS, float frameDur, SampleParse& out) {
+    std::vector<Field> top;
+    if (!walkFields(b, n, top)) return;
+    for (const auto& f : top) {
+        if (f.wire != 2) continue;
+        const uint8_t* p = b + f.start;
+        size_t pn = f.end - f.start;
+        if (f.num == 1) parseHeader(p, pn, out);
+        else if (f.num == 2) parseVideoMeta(p, pn, out);
+        else if (f.num == 3) out.quats.push_back(parseFrameBlock(p, pn, readoutS, frameDur));
+    }
+}
+
+struct SampleLoc {
+    int64_t off;
+    int32_t size;
+};
+
+bool buildSamples(const std::vector<uint8_t>& moov, std::vector<SampleLoc>& out) {
+    size_t moovPos = 0, moovSz = 0;
+    if (!findAtom(moov.data(), 0, moov.size(), "moov", moovPos, moovSz)) {
+        moovPos = 0;
+        moovSz = moov.size();
+    }
+    int moovHeader = 8;
+    if (moovSz >= 4 && be32(moov.data() + moovPos) == 1) moovHeader = 16;
+    size_t child = moovPos + moovHeader;
+    size_t end = moovPos + moovSz;
+    struct Cand {
+        size_t stbl, stblSz;
+        uint64_t bytes;
+    };
+    std::vector<Cand> cands;
+    size_t p = child;
+    while (p + 8 <= end) {
+        size_t trakPos, trakSz;
+        if (!findAtom(moov.data(), p, end, "trak", trakPos, trakSz)) break;
+        p = trakPos + trakSz;
+        size_t mdia, minf, stbl, stsd;
+        size_t mdiaSz, minfSz, stblSz, stsdSz;
+        int th = be32(moov.data() + trakPos) == 1 ? 16 : 8;
+        if (!findAtom(moov.data(), trakPos + th, trakPos + trakSz, "mdia", mdia, mdiaSz)) continue;
+        int mh = be32(moov.data() + mdia) == 1 ? 16 : 8;
+        if (!findAtom(moov.data(), mdia + mh, mdia + mdiaSz, "minf", minf, minfSz)) continue;
+        int nh = be32(moov.data() + minf) == 1 ? 16 : 8;
+        if (!findAtom(moov.data(), minf + nh, minf + minfSz, "stbl", stbl, stblSz)) continue;
+        int sh = be32(moov.data() + stbl) == 1 ? 16 : 8;
+        if (!findAtom(moov.data(), stbl + sh, stbl + stblSz, "stsd", stsd, stsdSz)) continue;
+        if (stsd + 24 > moov.size()) continue;
+        if (std::memcmp(moov.data() + stsd + 20, "djmd", 4) != 0) continue;
+        cands.push_back({stbl, stblSz, 0});
+    }
+    if (cands.empty()) return false;
+
+    auto loadOne = [&](Cand c, std::vector<SampleLoc>& dest) -> bool {
+        const uint8_t* b = moov.data();
+        int sh = be32(b + c.stbl) == 1 ? 16 : 8;
+        size_t stsz, stszSz;
+        if (!findAtom(b, c.stbl + sh, c.stbl + c.stblSz, "stsz", stsz, stszSz)) return false;
+        if (stsz + 20 > moov.size()) return false;
+        uint32_t constSize = be32(b + stsz + 12);
+        uint32_t count = be32(b + stsz + 16);
+        if (count == 0 || count > 2000000) return false;
+        std::vector<uint32_t> sizes(count);
+        if (constSize) {
+            std::fill(sizes.begin(), sizes.end(), constSize);
+        } else {
+            if (stsz + 20 + (size_t)count * 4 > moov.size()) return false;
+            for (uint32_t i = 0; i < count; i++) sizes[i] = be32(b + stsz + 20 + i * 4);
+        }
+        std::vector<int64_t> chunks;
+        size_t stco, stcoSz;
+        if (findAtom(b, c.stbl + sh, c.stbl + c.stblSz, "stco", stco, stcoSz)) {
+            uint32_t n = be32(b + stco + 12);
+            if (stco + 16 + (size_t)n * 4 > moov.size()) return false;
+            chunks.resize(n);
+            for (uint32_t i = 0; i < n; i++) chunks[i] = be32(b + stco + 16 + i * 4);
+        } else if (findAtom(b, c.stbl + sh, c.stbl + c.stblSz, "co64", stco, stcoSz)) {
+            uint32_t n = be32(b + stco + 12);
+            if (stco + 16 + (size_t)n * 8 > moov.size()) return false;
+            chunks.resize(n);
+            for (uint32_t i = 0; i < n; i++) chunks[i] = (int64_t)be64(b + stco + 16 + i * 8);
+        } else {
+            return false;
+        }
+        size_t stsc, stscSz;
+        if (!findAtom(b, c.stbl + sh, c.stbl + c.stblSz, "stsc", stsc, stscSz)) return false;
+        uint32_t runsN = be32(b + stsc + 12);
+        if (stsc + 16 + (size_t)runsN * 12 > moov.size()) return false;
+        std::vector<std::pair<uint32_t, uint32_t>> runs;
+        runs.reserve(runsN);
+        for (uint32_t i = 0; i < runsN; i++) {
+            uint32_t first = be32(b + stsc + 16 + i * 12);
+            uint32_t spc = be32(b + stsc + 16 + i * 12 + 4);
+            runs.push_back({first, spc});
+        }
+        dest.clear();
+        dest.reserve(count);
+        size_t cursor = 0;
+        for (size_t ci = 0; ci < chunks.size() && cursor < sizes.size(); ci++) {
+            uint32_t chunk1 = (uint32_t)ci + 1;
+            uint32_t spc = 0;
+            for (auto& r : runs) {
+                if (r.first <= chunk1) spc = r.second;
+                else break;
+            }
+            int64_t off = chunks[ci];
+            for (uint32_t k = 0; k < spc && cursor < sizes.size(); k++) {
+                SampleLoc s;
+                s.off = off;
+                s.size = (int32_t)sizes[cursor];
+                dest.push_back(s);
+                off += sizes[cursor];
+                cursor++;
+            }
+        }
+        return !dest.empty();
+    };
+
+    std::vector<SampleLoc> best;
+    uint64_t bestBytes = 0;
+    for (auto& c : cands) {
+        std::vector<SampleLoc> one;
+        if (!loadOne(c, one)) continue;
+        uint64_t bytes = 0;
+        for (auto& s : one) bytes += (uint32_t)std::max(0, s.size);
+        if (bytes > bestBytes) {
+            bestBytes = bytes;
+            best.swap(one);
+        }
+    }
+    if (best.empty()) return false;
+    out.swap(best);
+    return true;
+}
+
+void runStab(const std::shared_ptr<StabState>& st) {
+    JniIo io;
+    io.vm = st->vm;
+    io.activity = st->activity;
+    if (!io.resolve()) {
+        Log::Write(Log::Level::Error, "osv stab: jni resolve failed");
+        io.detach();
+        return;
+    }
+    basisFromLens(kLensA, st->basis);
+    if (!st->waitIo(io)) {
+        io.detach();
+        return;
+    }
+    jlong fileLen = io.env->CallLongMethod(st->activity, io.lenMid);
+    if (io.env->ExceptionCheck()) {
+        io.env->ExceptionClear();
+        fileLen = -1;
+    }
+    if (fileLen <= 32 || st->stop.load()) {
+        Log::Write(Log::Level::Info, "osv stab: no readable file");
+        io.detach();
+        return;
+    }
+    int64_t fileSize = (int64_t)fileLen;
+    int64_t pos = 0;
+    int64_t moovAt = -1, moovSize = 0;
+    while (pos + 8 <= fileSize && !st->stop.load()) {
+        int64_t sz = 0;
+        char tag[4];
+        int header = 8;
+        if (!st->readBox(io, pos, fileSize, sz, tag, header)) break;
+        if (std::memcmp(tag, "moov", 4) == 0) {
+            moovAt = pos;
+            moovSize = sz;
+            break;
+        }
+        pos += sz;
+    }
+    if (moovAt < 0 || moovSize <= 8 || moovSize > 64 * 1024 * 1024) {
+        Log::Write(Log::Level::Info, "osv stab: moov not found");
+        io.detach();
+        return;
+    }
+    std::vector<uint8_t> moov((size_t)moovSize);
+    if (!st->readExact(io, moovAt, moov.data(), (int)moov.size())) {
+        Log::Write(Log::Level::Info, "osv stab: moov read failed");
+        io.detach();
+        return;
+    }
+    std::vector<SampleLoc> locs;
+    if (!buildSamples(moov, locs)) {
+        Log::Write(Log::Level::Info, "osv stab: no djmd track");
+        io.detach();
+        return;
+    }
+    moov.clear();
+    moov.shrink_to_fit();
+    st->samplesN = (int)locs.size();
+    st->sampleDone.assign(locs.size(), 0);
+    Log::Write(Log::Level::Info, Fmt("osv stab djmd samples=%d", st->samplesN));
+
+    auto allocFrames = [&](int n) {
+        if (n <= 0) return;
+        st->raw.assign(n, {});
+        {
+            std::lock_guard<std::mutex> g(st->matMu);
+            st->mats.assign(n, {});
+            st->frameCount.store(n);
+        }
+        int64_t dur = st->durationUs.load();
+        if (dur > 0) st->fps = std::min(240.f, std::max(1.f, (float)n * 1e6f / (float)dur));
+        if (st->readoutS < 0.001f) st->readoutS = st->fps > 40.f ? 0.016228f : 0.018301f;
+    };
+
+    auto readSample = [&](int si, std::vector<uint8_t>& bytes) -> bool {
+        if (si < 0 || si >= (int)locs.size()) return false;
+        int32_t sz = locs[si].size;
+        if (sz <= 0 || sz > 4 * 1024 * 1024) return false;
+        bytes.resize(sz);
+        for (int t = 0; t < 3 && !st->stop.load(); t++) {
+            if (!st->waitIo(io)) return false;
+            if (st->readExact(io, locs[si].off, bytes.data(), sz)) return true;
+            std::this_thread::sleep_for(std::chrono::milliseconds(60));
+        }
+        return false;
+    };
+
+    std::vector<uint8_t> bytes;
+    SampleParse parsed;
+    bool got0 = readSample(0, bytes);
+    if (got0) {
+        float frameDur = 1.f / st->fps;
+        parseSample(bytes.data(), bytes.size(), st->readoutS, frameDur, parsed);
+        if (parsed.height > 0.f) st->lensH = parsed.height;
+        if (parsed.hasMount) basisFromLens(parsed.mount, st->basis);
+    }
+    bool readoutFromFile = false;
+    if (parsed.lineNs > 0.f) {
+        float ms = parsed.lineNs * (st->lensH > 0.f ? st->lensH : 3840.f) / 1e6f;
+        if (ms >= 8.f && ms <= 40.f) {
+            st->readoutS = ms / 1000.f;
+            readoutFromFile = true;
+        }
+    }
+    if (!got0) {
+        Log::Write(Log::Level::Info, "osv stab: first djmd sample unreadable");
+        io.detach();
+        return;
+    }
+    st->sampleDone[0] = 1;
+    st->bias = parsed.quats.empty() ? 1 : 0;
+    int frames = st->samplesN - st->bias;
+    if (frames < 1) frames = st->samplesN;
+    allocFrames(frames);
+    if (!readoutFromFile) st->readoutS = st->fps > 40.f ? 0.016228f : 0.018301f;
+    if (st->bias == 0) {
+        parsed.quats.clear();
+        parseSample(bytes.data(), bytes.size(), st->readoutS, 1.f / std::max(st->fps, 1.f), parsed);
+    }
+    if (st->samplesN == 1 && (int)parsed.quats.size() > 1) {
+        int n = (int)parsed.quats.size();
+        allocFrames(n);
+        for (int i = 0; i < n; i++) {
+            st->raw[i].q = parsed.quats[i];
+            st->raw[i].has = true;
+        }
+        st->loaded = n;
+        st->recomputeAll();
+        Log::Write(Log::Level::Info, Fmt("osv stab single-sample frames=%d", n));
+        while (!st->stop.load()) std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        io.detach();
+        return;
+    }
+    if (!parsed.quats.empty() && st->bias == 0 && !st->raw.empty()) {
+        st->raw[0].q = parsed.quats[parsed.quats.size() / 2];
+        st->raw[0].has = true;
+        st->loaded++;
+    }
+    Log::Write(Log::Level::Info,
+               Fmt("osv stab frames=%d bias=%d fps=%.3f readoutMs=%.2f mount=%d", frames, st->bias, st->fps,
+                   st->readoutS * 1000.f, parsed.hasMount ? 1 : 0));
+
+    auto storeQuat = [&](int si, const Quat& q) {
+        int fi = si - st->bias;
+        if (fi < 0 || fi >= (int)st->raw.size()) return;
+        if (st->raw[fi].has) return;
+        st->raw[fi].q = q;
+        st->raw[fi].has = true;
+        st->loaded++;
+    };
+
+    while (!st->stop.load()) {
+        int center = st->currentFrame();
+        if (center >= 0 && center != st->lastCenter) {
+            st->lastCenter = center;
+            st->recomputeAround(center);
+        }
+        if (st->loaded >= (int)st->raw.size() && !st->raw.empty()) {
+            st->recomputeAll();
+            while (!st->stop.load()) std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            break;
+        }
+        if (!st->waitIo(io)) break;
+        int si = -1;
+        int centerSi = center >= 0 ? center + st->bias : 0;
+        if (centerSi < 0) centerSi = 0;
+        if (centerSi >= st->samplesN) centerSi = st->samplesN - 1;
+        for (int d = 0; d < st->samplesN; d++) {
+            int a = centerSi - d;
+            int b = centerSi + d;
+            if (a >= 0 && !st->sampleDone[a]) {
+                si = a;
+                break;
+            }
+            if (b < st->samplesN && b != a && !st->sampleDone[b]) {
+                si = b;
+                break;
+            }
+            if (a < 0 && b >= st->samplesN) break;
+        }
+        if (si < 0) {
+            st->recomputeAll();
+            std::this_thread::sleep_for(std::chrono::milliseconds(40));
+            continue;
+        }
+        SampleParse sp;
+        bool ok = readSample(si, bytes);
+        st->sampleDone[si] = 1;
+        if (!ok) continue;
+        float frameDur = 1.f / std::max(st->fps, 1.f);
+        parseSample(bytes.data(), bytes.size(), st->readoutS, frameDur, sp);
+        if (sp.quats.empty()) continue;
+        storeQuat(si, sp.quats[sp.quats.size() / 2]);
+        int fi = si - st->bias;
+        int pad = std::max(8, (int)(st->fps * 4.f));
+        if (center >= 0 && std::abs(fi - center) <= pad) st->recomputeAround(center);
+    }
+    io.detach();
+}
+
+}  // namespace
+
+void OsvStabStart(JavaVM* vm, jobject activity, int64_t durationUs) {
+    OsvStabStop();
+    if (!vm || !activity) return;
+    callPrepare(vm, activity);
+    auto st = std::make_shared<StabState>();
+    st->vm = vm;
+    st->activity = activity;
+    st->durationUs.store(durationUs > 0 ? durationUs : 0);
+    {
+        std::lock_guard<std::mutex> g(gLife);
+        gState = st;
+    }
+    st->thread = std::thread([st]() { runStab(st); });
+    Log::Write(Log::Level::Info, Fmt("osv stab start durationUs=%lld", (long long)durationUs));
+}
+
+void OsvStabStop() {
+    std::shared_ptr<StabState> st;
+    {
+        std::lock_guard<std::mutex> g(gLife);
+        st = gState;
+        gState.reset();
+    }
+    if (!st) return;
+    st->stop.store(true);
+    callClose(st->vm, st->activity);
+    if (st->thread.joinable()) st->thread.join();
+}
+
+void OsvStabNoteTiming(int64_t positionUs, int64_t durationUs) {
+    std::shared_ptr<StabState> st;
+    {
+        std::lock_guard<std::mutex> g(gLife);
+        st = gState;
+    }
+    if (!st) return;
+    st->positionUs.store(positionUs);
+    if (durationUs > 0) st->durationUs.store(durationUs);
+}
+
+bool OsvStabMatrix(int64_t positionUs, float colMajor16[16]) {
+    std::shared_ptr<StabState> st;
+    {
+        std::lock_guard<std::mutex> g(gLife);
+        st = gState;
+    }
+    if (!st || !colMajor16) return false;
+    int n = st->frameCount.load();
+    if (n <= 0) return false;
+    int64_t pos = positionUs;
+    if (pos < 0) pos = 0;
+    int64_t d = st->durationUs.load();
+    double f = d > 0 ? (double)pos / (double)d * n : (double)pos / 1e6 * 30.0;
+    int fi = (int)std::llround(f);
+    if (fi < 0) fi = 0;
+    if (fi >= n) fi = n - 1;
+    std::lock_guard<std::mutex> g(st->matMu);
+    if (fi >= (int)st->mats.size() || !st->mats[fi].has) return false;
+    std::memcpy(colMajor16, st->mats[fi].m, sizeof(float) * 16);
+    return true;
+}
+
+#endif  // __ANDROID__
