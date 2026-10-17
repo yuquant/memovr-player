@@ -1,23 +1,29 @@
 package com.vrcam.osvplayer;
 
+import android.content.Context;
+import android.net.Uri;
+import android.os.ParcelFileDescriptor;
 import android.util.Log;
 
 import java.io.File;
+import java.io.FileInputStream;
 import java.io.IOException;
 import java.io.RandomAccessFile;
 import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
 
 /**
- * Side reader for the OSV {@code djmd} track. Local files use a second
- * FileChannel. SMB uses its own pipe, never the video ProxyFileDescriptor,
- * so metadata seeks do not move the playback cushion.
+ * Side reader for IMU / metadata (OSV {@code djmd}, Q3U {@code kvar}).
+ * Local files use a second FileChannel. SMB uses its own pipe. Content URIs
+ * from the system file browser reopen via {@link android.content.ContentResolver}
+ * so seeks never move the player FD.
  */
 final class OsvStabIo {
     private static final String TAG = "OsvStab";
 
     private final Object lock = new Object();
     private RandomAccessFile raf;
+    private ParcelFileDescriptor pfd;
     private FileChannel channel;
     private LocalRangeProxy.ContentSource smb;
     private long length;
@@ -25,7 +31,7 @@ final class OsvStabIo {
 
     private OsvStabIo() {}
 
-    static OsvStabIo openForCurrentPlayback() throws IOException {
+    static OsvStabIo openForCurrentPlayback(Context ctx) throws IOException {
         String key = VrActivity.videoKey != null ? VrActivity.videoKey : "";
         String videoPath = VrActivity.videoPath != null ? VrActivity.videoPath : "";
         if (key.startsWith("smb:")) {
@@ -33,8 +39,6 @@ final class OsvStabIo {
             int bar = body.lastIndexOf('|');
             String smbPath = bar >= 0 ? body.substring(0, bar) : body;
             if (smbPath.isEmpty()) throw new IOException("empty smb path");
-            // Four pipes: djmd is one tiny sample per chunk, so the opening
-            // window is latency-bound. These are not the video prefetch pipes.
             LocalRangeProxy.ContentSource src = SmbRepository.get().openSideSource(smbPath, 4);
             OsvStabIo io = new OsvStabIo();
             io.smb = src;
@@ -42,6 +46,21 @@ final class OsvStabIo {
             Log.i(TAG, "smb side reader " + smbPath + " size=" + io.length);
             return io;
         }
+
+        Uri content = resolveContentUri(key);
+        if (content != null) {
+            if (ctx == null) throw new IOException("no context for content uri");
+            Context app = ctx.getApplicationContext();
+            ParcelFileDescriptor opened = app.getContentResolver().openFileDescriptor(content, "r");
+            if (opened == null) throw new IOException("open content uri failed");
+            OsvStabIo io = new OsvStabIo();
+            io.pfd = opened;
+            io.channel = new FileInputStream(opened.getFileDescriptor()).getChannel();
+            io.length = io.channel.size();
+            Log.i(TAG, "content uri side reader " + content + " size=" + io.length);
+            return io;
+        }
+
         File file = new File(videoPath);
         if (!file.isFile() && key.startsWith("local:")) {
             String body = key.substring("local:".length());
@@ -56,6 +75,27 @@ final class OsvStabIo {
         io.length = io.channel.size();
         Log.i(TAG, "local side reader " + file.getAbsolutePath() + " size=" + io.length);
         return io;
+    }
+
+    /**
+     * {@code VrActivity.contentUri}, or {@code local:uri:content://…|size} from
+     * {@link VideoPrefs#keyForPath}.
+     */
+    private static Uri resolveContentUri(String key) {
+        String raw = VrActivity.contentUri != null ? VrActivity.contentUri.trim() : "";
+        if (raw.isEmpty() && key != null && key.startsWith("local:")) {
+            String body = key.substring("local:".length());
+            int bar = body.lastIndexOf('|');
+            String path = bar >= 0 ? body.substring(0, bar) : body;
+            if (path.startsWith("uri:")) raw = path.substring(4);
+        }
+        if (raw.isEmpty()) return null;
+        if (!raw.startsWith("content:") && !raw.startsWith("file:")) return null;
+        try {
+            return Uri.parse(raw);
+        } catch (Exception e) {
+            return null;
+        }
     }
 
     long length() {
@@ -83,6 +123,8 @@ final class OsvStabIo {
     void close() {
         LocalRangeProxy.ContentSource src;
         RandomAccessFile file;
+        ParcelFileDescriptor fd;
+        FileChannel ch;
         synchronized (lock) {
             if (closed) return;
             closed = true;
@@ -90,11 +132,26 @@ final class OsvStabIo {
             smb = null;
             file = raf;
             raf = null;
+            fd = pfd;
+            pfd = null;
+            ch = channel;
             channel = null;
         }
         if (src != null) {
             try {
                 src.close();
+            } catch (Exception ignored) {
+            }
+        }
+        if (ch != null) {
+            try {
+                ch.close();
+            } catch (Exception ignored) {
+            }
+        }
+        if (fd != null) {
+            try {
+                fd.close();
             } catch (Exception ignored) {
             }
         }

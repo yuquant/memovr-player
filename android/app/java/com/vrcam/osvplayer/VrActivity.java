@@ -32,6 +32,11 @@ public class VrActivity extends NativeActivity {
     public static int videoFd = -1;
     /** Stable prefs key: (smb|local):path|size — set by Launcher before VR. */
     public static String videoKey = "";
+    /**
+     * Content URI from the system file browser ({@code content://…}).
+     * Stab / side readers reopen this; the display name in {@link #videoPath} is not a path.
+     */
+    public static String contentUri = "";
     /** 190-FISHEYE (.osv), 200-FISHEYE-TB (Q3U), SBS-ERP-VR180 (~2:1), 2D (other MP4/JPEG). */
     public static String videoMode = "190-FISHEYE";
     /** Still photo browse (SBS ERP or flat 2D by aspect) instead of a video decoder. */
@@ -195,7 +200,7 @@ public class VrActivity extends NativeActivity {
             if (stabClosed) return -1;
             if (stabIo == null) {
                 try {
-                    stabIo = OsvStabIo.openForCurrentPlayback();
+                    stabIo = OsvStabIo.openForCurrentPlayback(this);
                 } catch (Exception e) {
                     Log.w(TAG, "stab open failed: " + e.getMessage());
                     stabClosed = true;

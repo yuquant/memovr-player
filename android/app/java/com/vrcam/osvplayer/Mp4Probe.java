@@ -1,9 +1,13 @@
 package com.vrcam.osvplayer;
 
 import android.graphics.BitmapFactory;
+import android.os.ParcelFileDescriptor;
+import android.system.Os;
+import android.system.OsConstants;
 import android.util.Log;
 
 import java.io.File;
+import java.io.FileInputStream;
 import java.io.RandomAccessFile;
 import java.nio.charset.StandardCharsets;
 import java.util.Locale;
@@ -20,6 +24,7 @@ public final class Mp4Probe {
     private static final String TAG = "OsvMp4Probe";
     public static final String MODE_TB_FISHEYE_200 = "200-FISHEYE-TB";
     public static final String MODE_SBS_ERP_VR180 = "SBS-ERP-VR180";
+    public static final String MODE_OSV_FISHEYE = "190-FISHEYE";
     public static final String MODE_2D = "2D";
 
     /**
@@ -56,6 +61,117 @@ public final class Mp4Probe {
         } catch (Exception e) {
             Log.w(TAG, "detect local failed: " + e.getMessage());
             return MODE_2D;
+        }
+    }
+
+    /**
+     * Probe an already-open FD (system file browser / content URI).
+     * Uses a dup so the caller's read position is left alone.
+     */
+    public static String detectModeFd(ParcelFileDescriptor pfd) {
+        if (pfd == null) return MODE_2D;
+        ParcelFileDescriptor dup = null;
+        try {
+            dup = pfd.dup();
+            FileInputStream in = new FileInputStream(dup.getFileDescriptor());
+            long len = in.getChannel().size();
+            if (len < 32) return MODE_2D;
+            int take = (int) Math.min(len, 3L * 1024 * 1024);
+            byte[] buf = new byte[take];
+            Os.lseek(dup.getFileDescriptor(), len - take, OsConstants.SEEK_SET);
+            int n = 0;
+            while (n < take) {
+                int r = in.read(buf, n, take - n);
+                if (r <= 0) break;
+                n += r;
+            }
+            if (n <= 0) return MODE_2D;
+            if (n < buf.length) {
+                byte[] slim = new byte[n];
+                System.arraycopy(buf, 0, slim, 0, n);
+                buf = slim;
+            }
+            String mode = detectFromBytes(buf);
+            if (!MODE_2D.equals(mode)) return mode;
+            if (len > take) {
+                int head = (int) Math.min(len, 512 * 1024);
+                byte[] hbuf = new byte[head];
+                Os.lseek(dup.getFileDescriptor(), 0, OsConstants.SEEK_SET);
+                n = 0;
+                while (n < head) {
+                    int r = in.read(hbuf, n, head - n);
+                    if (r <= 0) break;
+                    n += r;
+                }
+                if (n > 0) {
+                    if (n < hbuf.length) {
+                        byte[] slim = new byte[n];
+                        System.arraycopy(hbuf, 0, slim, 0, n);
+                        hbuf = slim;
+                    }
+                    return detectFromBytes(hbuf);
+                }
+            }
+            return mode;
+        } catch (Exception e) {
+            Log.w(TAG, "detect fd failed: " + e.getMessage());
+            return MODE_2D;
+        } finally {
+            if (dup != null) {
+                try {
+                    dup.close();
+                } catch (Exception ignored) {
+                }
+            }
+        }
+    }
+
+    /** JPEG bounds from an open FD (content URI). */
+    public static String detectJpegModeFd(ParcelFileDescriptor pfd) {
+        if (pfd == null) return MODE_2D;
+        ParcelFileDescriptor dup = null;
+        try {
+            dup = pfd.dup();
+            FileInputStream in = new FileInputStream(dup.getFileDescriptor());
+            long len = in.getChannel().size();
+            if (len < 32) return MODE_2D;
+            int take = (int) Math.min(len, 512 * 1024);
+            byte[] buf = new byte[take];
+            Os.lseek(dup.getFileDescriptor(), 0, OsConstants.SEEK_SET);
+            int n = 0;
+            while (n < take) {
+                int r = in.read(buf, n, take - n);
+                if (r <= 0) break;
+                n += r;
+            }
+            if (n <= 0) return MODE_2D;
+            BitmapFactory.Options o = new BitmapFactory.Options();
+            o.inJustDecodeBounds = true;
+            BitmapFactory.decodeByteArray(buf, 0, n, o);
+            if ((o.outWidth <= 0 || o.outHeight <= 0) && len > take && len <= 8L * 1024 * 1024) {
+                byte[] all = new byte[(int) len];
+                Os.lseek(dup.getFileDescriptor(), 0, OsConstants.SEEK_SET);
+                int got = 0;
+                while (got < all.length) {
+                    int r = in.read(all, got, all.length - got);
+                    if (r <= 0) break;
+                    got += r;
+                }
+                BitmapFactory.decodeByteArray(all, 0, got, o);
+            }
+            String mode = modeForAspect(o.outWidth, o.outHeight);
+            Log.i(TAG, "jpeg fd mode=" + mode + " size=" + o.outWidth + "x" + o.outHeight);
+            return mode;
+        } catch (Exception e) {
+            Log.w(TAG, "jpeg detect fd failed: " + e.getMessage());
+            return MODE_2D;
+        } finally {
+            if (dup != null) {
+                try {
+                    dup.close();
+                } catch (Exception ignored) {
+                }
+            }
         }
     }
 
@@ -98,6 +214,12 @@ public final class Mp4Probe {
 
     static String detectFromBytes(byte[] buf) {
         if (buf == null || buf.length < 16) return MODE_2D;
+        // DJI .osv: dual fisheye + djmd. Without this, a square HEVC sample
+        // looks like flat 2D when the file browser omits the .osv name.
+        if (hasDjmdTrack(buf)) {
+            Log.i(TAG, "mode=" + MODE_OSV_FISHEYE + " djmd=true");
+            return MODE_OSV_FISHEYE;
+        }
         boolean kandao = hasKandaoKfix(buf);
         int[] wh = findVisualSize(buf);
         boolean tb = wh != null && wh[0] > 0 && wh[1] == wh[0] * 2;
@@ -114,6 +236,22 @@ public final class Mp4Probe {
         Log.i(TAG, "mode=" + MODE_2D
                 + (wh != null ? (" size=" + wh[0] + "x" + wh[1]) : " size=?"));
         return MODE_2D;
+    }
+
+    /** True when an stsd / sample entry fourcc {@code djmd} appears in the scan window. */
+    private static boolean hasDjmdTrack(byte[] buf) {
+        int i = 0;
+        while (i + 8 <= buf.length) {
+            int idx = indexOfAscii(buf, i, "djmd");
+            if (idx < 0) return false;
+            if (idx >= 4) {
+                long size = u32be(buf, idx - 4);
+                if (size >= 8 && size < Integer.MAX_VALUE) return true;
+            }
+            if (idx >= 8 && idx + 4 <= buf.length) return true;
+            i = idx + 4;
+        }
+        return false;
     }
 
     /** Width ≈ 2×height → VR180 side-by-side equirect. */
@@ -303,6 +441,7 @@ public final class Mp4Probe {
     public static boolean isProbedMp4Mode(String mode) {
         return MODE_TB_FISHEYE_200.equals(mode)
                 || MODE_SBS_ERP_VR180.equals(mode)
+                || MODE_OSV_FISHEYE.equals(mode)
                 || MODE_2D.equals(mode);
     }
 

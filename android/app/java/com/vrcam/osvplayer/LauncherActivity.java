@@ -1793,6 +1793,7 @@ public class LauncherActivity extends Activity {
     }
 
     private void playEntry(BrowserEntry entry) {
+        VrActivity.contentUri = "";
         VrActivity.photoMode = entry.isPhoto();
         VrActivity.setPlayQueue(entry.isPhoto() ? mLastPhotoPlaylist : mLastOsvPlaylist, entry);
         VrActivity.videoKey = entry.prefsKey();
@@ -1878,6 +1879,7 @@ public class LauncherActivity extends Activity {
     }
 
     private void playPath(String path) {
+        VrActivity.contentUri = "";
         applyVideoMode(path);
         SmbStreamingSession.releaseCurrent();
         // Quest / scoped storage: prefer a read-only FD for MediaExtractor.
@@ -1914,22 +1916,64 @@ public class LauncherActivity extends Activity {
         String path = tryResolvePath(uri);
         if (path != null && new File(path).exists()) {
             File f = new File(path);
+            VrActivity.photoMode = isJpegName(f.getName());
             VrActivity.videoKey = VideoPrefs.keyForPath(path, f.length(), false);
             playPath(path);
             return;
         }
+        ParcelFileDescriptor pfd = null;
         try {
-            ParcelFileDescriptor pfd = getContentResolver().openFileDescriptor(uri, "r");
+            pfd = getContentResolver().openFileDescriptor(uri, "r");
             if (pfd == null) {
                 Toast.makeText(this, "无法打开文件", Toast.LENGTH_LONG).show();
                 return;
             }
             String name = queryDisplayName(uri);
+            applyUriOpenMode(name, pfd);
+            VrActivity.contentUri = uri.toString();
             VrActivity.videoKey = VideoPrefs.keyForPath("uri:" + uri, 0L, false);
-            startVr(name, pfd.detachFd());
+            // Keep the mode already probed; playFd must not overwrite with name-only fallback.
+            int fd = pfd.detachFd();
+            pfd = null;
+            android.util.Log.i("OsvLauncher", "playUri mode=" + VrActivity.videoMode + " name=" + name
+                    + " uri=" + uri);
+            startVr(name != null ? name : "", fd);
         } catch (Exception e) {
             Toast.makeText(this, "打开失败: " + e.getMessage(), Toast.LENGTH_LONG).show();
+        } finally {
+            if (pfd != null) {
+                try {
+                    pfd.close();
+                } catch (Exception ignored) {
+                }
+            }
         }
+    }
+
+    /**
+     * System file browser hands a content URI. Probe the FD so we do not keep
+     * the default {@code 190-FISHEYE} and paint every clip as an OSV.
+     */
+    private static void applyUriOpenMode(String displayName, ParcelFileDescriptor pfd) {
+        String s = displayName == null ? "" : displayName.toLowerCase(Locale.US);
+        VrActivity.photoMode = s.endsWith(".jpg") || s.endsWith(".jpeg");
+        if (VrActivity.photoMode) {
+            VrActivity.videoMode = Mp4Probe.detectJpegModeFd(pfd);
+            return;
+        }
+        if (s.endsWith(".osv")) {
+            VrActivity.videoMode = "190-FISHEYE";
+            return;
+        }
+        // Most video/* / octet-stream opens are MP4-family (Q3U, SBS, flat).
+        if (s.endsWith(".mp4") || s.endsWith(".mov") || s.endsWith(".m4v") || s.isEmpty()
+                || !s.contains(".")) {
+            VrActivity.videoMode = Mp4Probe.detectModeFd(pfd);
+            return;
+        }
+        // Unknown extension: still probe ISO-BMFF; fall back to flat 2D, never OSV.
+        String probed = Mp4Probe.detectModeFd(pfd);
+        VrActivity.videoMode = Mp4Probe.isProbedMp4Mode(probed) ? probed : Mp4Probe.MODE_2D;
     }
 
     private String queryDisplayName(Uri uri) {
