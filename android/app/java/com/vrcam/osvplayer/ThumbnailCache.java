@@ -107,7 +107,7 @@ public final class ThumbnailCache {
             return;
         }
         view.setImageBitmap(null);
-        view.setBackgroundColor(0xFF2A2A36);
+        // Keep parent/rounded plate; do not replace with a square ColorDrawable.
         File disk = diskFile(key);
         if (disk.exists()) {
             pool.execute(() -> {
@@ -140,7 +140,6 @@ public final class ThumbnailCache {
             return;
         }
         view.setImageBitmap(null);
-        view.setBackgroundColor(0xFF2A2A36);
         File disk = diskFile(key);
         if (disk.exists()) {
             pool.execute(() -> {

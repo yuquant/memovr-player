@@ -70,7 +70,8 @@ static const char* s_uiFragmentShader = R"_(
     uniform vec4 uRect; // L, R, B, T
     uniform float uRadius; // radius
     uniform float uAspect; // screen aspect
-    uniform int uMode; // 0=Rect, 1=Play, 2=Pause, 3=Time, 4=Speed MB/s, 5=0.2x label, 6=Star, 7=SkipPrev, 8=SkipNext
+    uniform int uMode; // 0=Rect, 1=Play, 2=Pause, 3=Time, 4=Speed MB/s, 5=0.2x label, 6=Heart, 7=SkipPrev, 8=SkipNext
+    // Heart (mode 6): uTimeFmt 1=filled, 0=outline
     uniform int uTimeSec; 
     uniform int uTimeFmt; // 0=MM:SS, 1=HH:MM:SS, 2=speed (uTimeSec = MB/s * 10)
     layout(location = 0) out vec4 outColor;
@@ -298,14 +299,28 @@ static const char* s_uiFragmentShader = R"_(
             if (alpha < 0.01) discard;
             outColor = vec4(uColor.rgb, uColor.a * alpha);
         } else if (uMode == 6) {
-            // 5-point star (polar radius compare)
-            float ang = atan(p.x, p.y);
-            float r = length(p) / max(halfSize.y, 0.001);
-            float t = abs(fract((ang / 6.2831853) * 5.0 + 0.5) - 0.5) * 2.0;
-            float starR = mix(0.95, 0.38, t);
-            float d = r - starR;
-            if (d > 0.04) discard;
-            float alpha = smoothstep(0.04, -0.02, d);
+            // Heart SDF (Inigo Quilez). uTimeFmt: 1=filled red heart, 0=hollow outline.
+            vec2 q = p / max(min(halfSize.x, halfSize.y), 0.001);
+            q *= 1.2;
+            q.y -= 0.18;
+            float ax = abs(q.x);
+            float d;
+            if (q.y + ax > 1.0) {
+                d = length(vec2(ax, q.y) - vec2(0.25, 0.75)) - 0.35355339;
+            } else {
+                float h = 0.5 * max(ax + q.y, 0.0);
+                d = sqrt(min(dot(vec2(ax, q.y) - vec2(0.0, 1.0), vec2(ax, q.y) - vec2(0.0, 1.0)),
+                             dot(vec2(ax, q.y) - vec2(h, h), vec2(ax, q.y) - vec2(h, h))))
+                    * sign(ax - q.y);
+            }
+            float alpha;
+            if (uTimeFmt == 0) {
+                // Hollow: stroke around the heart edge
+                alpha = smoothstep(0.10, 0.04, abs(d));
+            } else {
+                alpha = smoothstep(0.03, -0.02, d);
+            }
+            if (alpha < 0.01) discard;
             outColor = vec4(uColor.rgb, uColor.a * alpha);
         } else if (uMode == 7 || uMode == 8) {
             // Skip prev |◀  (7)  /  skip next ▶|  (8) — bar + triangle, unlike single play ▶
@@ -1505,11 +1520,13 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
     }
 
     void ShowPlaybackHud(float seconds = kHudShowSeconds, bool forceOverride = false) {
-        if (!IsPlaybackHudVisible()) {
+        // Also place when matrix is missing: photo favorite toast sets favUntil *before*
+        // this call, so IsPlaybackHudVisible() is already true and used to skip placement.
+        if (!IsPlaybackHudVisible() || !m_hudMatrixValid) {
             XrVector3f fwd = QuatRotate(m_lastViewPose.orientation, XrVector3f{0.f, 0.f, -1.f});
             XrVector3f pos = m_lastViewPose.position;
             XrVector3f hudPos = {pos.x + fwd.x * 1.5f, pos.y + fwd.y * 1.5f, pos.z + fwd.z * 1.5f};
-            XrVector3f scale = {1.5f, 1.5f, 1.0f}; 
+            XrVector3f scale = {1.5f, 1.5f, 1.0f};
             m_hudPose.position = hudPos;
             m_hudPose.orientation = m_lastViewPose.orientation;
             XrMatrix4x4f_CreateTranslationRotationScale(&m_hudModelMatrix, &hudPos, &m_lastViewPose.orientation, &scale);
@@ -1574,11 +1591,27 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
         }
     }
 
+    void DrawFavoriteToast(const XrCompositionLayerProjectionView& layerView, const XrMatrix4x4f& hudMvp) {
+        if (!IsFavoriteToastVisible()) return;
+        // Filled red heart when favorited; white hollow heart when unfavorited.
+        if (m_favToastOn) {
+            DrawUIElement(layerView, hudMvp, -0.05f, 0.05f, -0.28f, -0.18f, 0.90f, 0.22f, 0.21f, 1.0f, 6, 0, 1);
+        } else {
+            DrawUIElement(layerView, hudMvp, -0.05f, 0.05f, -0.28f, -0.18f, 1.0f, 1.0f, 1.0f, 0.92f, 6, 0, 0);
+        }
+    }
+
     void DrawPlaybackHud(const XrCompositionLayerProjectionView& layerView, const XrMatrix4x4f& vp) {
-        if (!m_player || !IsPlaybackHudVisible() || !m_hudMatrixValid) return;
-        
+        if (!IsPlaybackHudVisible() || !m_hudMatrixValid) return;
+
         XrMatrix4x4f hudMvp;
         XrMatrix4x4f_Multiply(&hudMvp, &vp, &m_hudModelMatrix);
+
+        // Favorite toast works in both video and still-photo browse.
+        DrawFavoriteToast(layerView, hudMvp);
+
+        // Photo mode has no player / transport HUD — only the toast above.
+        if (!m_player || m_photoMode) return;
 
         const int64_t dur = m_player->getDurationUs();
         
@@ -1669,15 +1702,6 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
         }
         if (m_hudHoverSlow) {
             DrawUIElement(layerView, hudMvp, 0.14f, 0.22f, -0.425f, -0.385f, wR, wG, wB, 0.2f, 0);
-        }
-
-        // Favorite toast (double-trigger): gold star when on, dim outline when off
-        if (IsFavoriteToastVisible()) {
-            if (m_favToastOn) {
-                DrawUIElement(layerView, hudMvp, -0.05f, 0.05f, -0.30f, -0.22f, 1.0f, 0.82f, 0.2f, 1.0f, 6);
-            } else {
-                DrawUIElement(layerView, hudMvp, -0.05f, 0.05f, -0.30f, -0.22f, 0.55f, 0.55f, 0.6f, 0.7f, 6);
-            }
         }
     }
 
@@ -2223,12 +2247,15 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
         const float dx = input.x - m_lastInput[hand].x;
         const float dy = input.y - m_lastInput[hand].y;
         
-        if (m_player) {
+        // Video player OR still-photo browse: double-trigger toggles favorite + heart toast.
+        if (m_player || m_photoMode) {
             // Favorite toast keeps HUD visible; ignore it for "was HUD up" click semantics.
             const bool hudWasVisible = std::chrono::steady_clock::now() < m_hudVisibleUntil || m_triggerHeld;
             if (input.triggerValue > 0.55f) {
                 m_triggerHeldThisFrame = true;
-                ShowPlaybackHud(0.4f);
+                if (m_player && !m_photoMode) {
+                    ShowPlaybackHud(0.4f);
+                }
             }
             if (input.triggerPressed) {
                 auto now = std::chrono::steady_clock::now();
@@ -2249,9 +2276,11 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
                 } else {
                     m_lastTriggerClick = now;
                     m_lastTriggerClickValid = true;
-                    ShowPlaybackHud();
-                    if (hudWasVisible) {
-                        m_triggerPressedPending = true;
+                    if (m_player && !m_photoMode) {
+                        ShowPlaybackHud();
+                        if (hudWasVisible) {
+                            m_triggerPressedPending = true;
+                        }
                     }
                 }
             }

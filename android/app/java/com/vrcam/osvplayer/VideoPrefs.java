@@ -5,6 +5,11 @@ import android.content.SharedPreferences;
 
 import org.json.JSONObject;
 
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+
 /**
  * Per-video playback resume + color knobs.
  * Key matches ThumbnailCache / SmbPlayCache: (smb|local):path|size
@@ -26,6 +31,31 @@ public final class VideoPrefs {
         public boolean limitedExpand;
         /** Left/right eyes swapped for this file. */
         public boolean swapEyes;
+    }
+
+    /** Parsed favorite prefs key for the Favorites browser. */
+    public static final class FavItem {
+        public final boolean smb;
+        public final String path;
+        public final long size;
+        public final String key;
+
+        public FavItem(boolean smb, String path, long size, String key) {
+            this.smb = smb;
+            this.path = path;
+            this.size = size;
+            this.key = key;
+        }
+
+        public boolean isPhoto() {
+            String s = path == null ? "" : path.toLowerCase(Locale.US);
+            return s.endsWith(".jpg") || s.endsWith(".jpeg");
+        }
+
+        public boolean isVideo() {
+            String s = path == null ? "" : path.toLowerCase(Locale.US);
+            return s.endsWith(".osv") || s.endsWith(".mp4");
+        }
     }
 
     private VideoPrefs() {}
@@ -113,6 +143,54 @@ public final class VideoPrefs {
         if (s.favorite == favorite) return;
         s.favorite = favorite;
         save(ctx, key, s);
+    }
+
+    /** All entries currently marked favorite (videos + photos). */
+    public static List<FavItem> listFavorites(Context ctx) {
+        List<FavItem> out = new ArrayList<>();
+        if (ctx == null) return out;
+        Map<String, ?> all = sp(ctx).getAll();
+        if (all == null || all.isEmpty()) return out;
+        for (Map.Entry<String, ?> e : all.entrySet()) {
+            String key = e.getKey();
+            Object val = e.getValue();
+            if (key == null || !(val instanceof String)) continue;
+            if (!key.startsWith("local:") && !key.startsWith("smb:")) continue;
+            try {
+                JSONObject o = new JSONObject((String) val);
+                if (!o.optBoolean("fav", false)) continue;
+                FavItem item = parseFavKey(key);
+                if (item != null) out.add(item);
+            } catch (Exception ignored) {
+            }
+        }
+        return out;
+    }
+
+    private static FavItem parseFavKey(String key) {
+        if (key == null) return null;
+        boolean smb;
+        String rest;
+        if (key.startsWith("smb:")) {
+            smb = true;
+            rest = key.substring(4);
+        } else if (key.startsWith("local:")) {
+            smb = false;
+            rest = key.substring(6);
+        } else {
+            return null;
+        }
+        int pipe = rest.lastIndexOf('|');
+        if (pipe <= 0 || pipe >= rest.length() - 1) return null;
+        String path = rest.substring(0, pipe);
+        if (path.isEmpty()) return null;
+        long size;
+        try {
+            size = Long.parseLong(rest.substring(pipe + 1));
+        } catch (NumberFormatException e) {
+            return null;
+        }
+        return new FavItem(smb, path, size, key);
     }
 
     /** 0..1 progress fraction, or -1 if unknown. */

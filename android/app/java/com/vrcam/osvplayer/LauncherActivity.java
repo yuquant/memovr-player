@@ -9,6 +9,7 @@ import android.graphics.Bitmap;
 import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.ColorFilter;
+import android.graphics.Outline;
 import android.graphics.Paint;
 import android.graphics.Path;
 import android.graphics.PixelFormat;
@@ -27,6 +28,7 @@ import android.view.Gravity;
 import android.view.KeyEvent;
 import android.view.View;
 import android.view.ViewGroup;
+import android.view.ViewOutlineProvider;
 import android.widget.Button;
 import android.widget.EditText;
 import android.widget.FrameLayout;
@@ -52,14 +54,23 @@ public class LauncherActivity extends Activity {
     private static final int REQ_MANAGE_STORAGE = 1002;
     private static final int MODE_LOCAL = 0;
     private static final int MODE_SMB = 1;
+    private static final int MODE_FAV = 2;
     private static final int ICON_LOCAL = 0;
     private static final int ICON_SMB = 1;
+    private static final int ICON_FAV = 2;
+    /** Favorites: root shows 视频/照片 folders; then each folder's list. */
+    private static final int FAV_ROOT = 0;
+    private static final int FAV_VIDEOS = 1;
+    private static final int FAV_PHOTOS = 2;
+    private static final String FAV_PATH_VIDEOS = "__fav__/videos";
+    private static final String FAV_PATH_PHOTOS = "__fav__/photos";
 
     private LinearLayout mFileList;
     private TextView mStatus;
     private TextView mPathView;
     private Button mTabLocal;
     private Button mTabSmb;
+    private Button mTabFav;
     private Button mAddHostBtn;
     private Button mSelectBtn;
     private Button mDeleteBtn;
@@ -71,6 +82,8 @@ public class LauncherActivity extends Activity {
     private String mSmbHost;
     /** share or share/sub when inside a share; empty = share list for current host */
     private String mSmbPath = "";
+    /** Favorites section when {@link #mMode} == {@link #MODE_FAV}. */
+    private int mFavSection = FAV_ROOT;
     private Uri mPendingUri;
     private ThumbnailCache mThumbs;
     private SmbPlayCache mSmbCache;
@@ -103,16 +116,20 @@ public class LauncherActivity extends Activity {
         side.setGravity(Gravity.CENTER_HORIZONTAL);
         mTabLocal = makeSideNav("本地视频", ICON_LOCAL, true);
         mTabSmb = makeSideNav("SMB", ICON_SMB, false);
+        mTabFav = makeSideNav("我的收藏", ICON_FAV, false);
         LinearLayout.LayoutParams navLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         navLp.bottomMargin = dp(8);
         mTabLocal.setLayoutParams(navLp);
-        mTabSmb.setLayoutParams(new LinearLayout.LayoutParams(
+        mTabSmb.setLayoutParams(navLp);
+        mTabFav.setLayoutParams(new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         mTabLocal.setOnClickListener(v -> setMode(MODE_LOCAL));
         mTabSmb.setOnClickListener(v -> setMode(MODE_SMB));
+        mTabFav.setOnClickListener(v -> setMode(MODE_FAV));
         side.addView(mTabLocal);
         side.addView(mTabSmb);
+        side.addView(mTabFav);
         root.addView(side, new LinearLayout.LayoutParams(sideNavWidth(), ViewGroup.LayoutParams.MATCH_PARENT));
 
         LinearLayout main = new LinearLayout(this);
@@ -248,11 +265,12 @@ public class LauncherActivity extends Activity {
         return b;
     }
 
-    /** White stroke icon: local video (screen + play) or SMB (share nodes). */
+    /** White stroke icon: local video, SMB share nodes, or favorites heart. */
     private Drawable navIcon(int kind) {
         final float sw = dp(2);
         return new Drawable() {
             private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+            private final Path path = new Path();
 
             @Override
             public void draw(Canvas canvas) {
@@ -274,6 +292,15 @@ public class LauncherActivity extends Activity {
                     tri.lineTo(w * 0.68f, h * 0.50f);
                     tri.close();
                     canvas.drawPath(tri, paint);
+                } else if (kind == ICON_FAV) {
+                    path.reset();
+                    float cx = w * 0.5f;
+                    path.moveTo(cx, h * 0.88f);
+                    path.cubicTo(w * 0.08f, h * 0.55f, w * -0.02f, h * 0.12f, cx, h * 0.32f);
+                    path.cubicTo(w * 1.02f, h * 0.12f, w * 0.92f, h * 0.55f, cx, h * 0.88f);
+                    path.close();
+                    paint.setStyle(Paint.Style.STROKE);
+                    canvas.drawPath(path, paint);
                 } else {
                     float ax = w * 0.26f, ay = h * 0.30f;
                     float bx = w * 0.74f, by = h * 0.30f;
@@ -361,8 +388,12 @@ public class LauncherActivity extends Activity {
     private void setMode(int mode) {
         exitSelectMode(false);
         mMode = mode;
+        if (mode == MODE_FAV) {
+            mFavSection = FAV_ROOT;
+        }
         styleTab(mTabLocal, mode == MODE_LOCAL);
         styleTab(mTabSmb, mode == MODE_SMB);
+        styleTab(mTabFav, mode == MODE_FAV);
         mAddHostBtn.setVisibility(mode == MODE_SMB && mSmbHost == null ? View.VISIBLE : View.GONE);
         if (mode == MODE_SMB) {
             // Avoid VPN default route so LAN SMB is reachable
@@ -372,6 +403,13 @@ public class LauncherActivity extends Activity {
         }
         saveBrowseState();
         reload();
+    }
+
+    private void updateSideTabs() {
+        styleTab(mTabLocal, mMode == MODE_LOCAL);
+        styleTab(mTabSmb, mMode == MODE_SMB);
+        styleTab(mTabFav, mMode == MODE_FAV);
+        mAddHostBtn.setVisibility(mMode == MODE_SMB && mSmbHost == null ? View.VISIBLE : View.GONE);
     }
 
     private void styleTab(Button b, boolean on) {
@@ -397,6 +435,7 @@ public class LauncherActivity extends Activity {
                         mLocalDir != null ? mLocalDir.getAbsolutePath() : "")
                 .putString("browse_smb_host", mSmbHost != null ? mSmbHost : "")
                 .putString("browse_smb_path", mSmbPath != null ? mSmbPath : "")
+                .putInt("browse_fav_section", mFavSection)
                 .apply();
     }
 
@@ -410,6 +449,7 @@ public class LauncherActivity extends Activity {
         String local = sp.getString("browse_local_dir", "");
         String host = sp.getString("browse_smb_host", "");
         String path = sp.getString("browse_smb_path", "");
+        int favSection = sp.getInt("browse_fav_section", FAV_ROOT);
 
         File storageRoot = Environment.getExternalStorageDirectory();
         mLocalDir = storageRoot;
@@ -428,10 +468,16 @@ public class LauncherActivity extends Activity {
             mSmbPath = path != null ? path : "";
         }
 
-        mMode = (mode == MODE_SMB) ? MODE_SMB : MODE_LOCAL;
-        styleTab(mTabLocal, mMode == MODE_LOCAL);
-        styleTab(mTabSmb, mMode == MODE_SMB);
-        mAddHostBtn.setVisibility(mMode == MODE_SMB && mSmbHost == null ? View.VISIBLE : View.GONE);
+        mFavSection = (favSection == FAV_VIDEOS || favSection == FAV_PHOTOS)
+                ? favSection : FAV_ROOT;
+        if (mode == MODE_FAV) {
+            mMode = MODE_FAV;
+        } else if (mode == MODE_SMB) {
+            mMode = MODE_SMB;
+        } else {
+            mMode = MODE_LOCAL;
+        }
+        updateSideTabs();
         if (mMode == MODE_SMB) {
             SmbNetwork.bindProcessToWifi(this);
         }
@@ -522,6 +568,16 @@ public class LauncherActivity extends Activity {
 
     private void goUp() {
         exitSelectMode(false);
+        if (mMode == MODE_FAV) {
+            if (mFavSection != FAV_ROOT) {
+                mFavSection = FAV_ROOT;
+                saveBrowseState();
+                reload();
+            } else {
+                mStatus.setText("已在我的收藏");
+            }
+            return;
+        }
         if (mMode == MODE_LOCAL) {
             File root = Environment.getExternalStorageDirectory();
             File parent = mLocalDir != null ? mLocalDir.getParentFile() : null;
@@ -571,8 +627,9 @@ public class LauncherActivity extends Activity {
         return mLocalDir.getAbsolutePath().equals(root.getAbsolutePath());
     }
 
-    /** Browser top: local storage root, or SMB host scan list. */
+    /** Browser top: local storage root, SMB host scan list, or favorites root. */
     private boolean isBrowserRoot() {
+        if (mMode == MODE_FAV) return mFavSection == FAV_ROOT;
         if (mMode == MODE_LOCAL) return isLocalRoot();
         return mSmbHost == null;
     }
@@ -745,11 +802,67 @@ public class LauncherActivity extends Activity {
     }
 
     private void reload() {
-        if (mMode == MODE_LOCAL) {
+        if (mMode == MODE_FAV) {
+            loadFavorites();
+        } else if (mMode == MODE_LOCAL) {
             loadLocal();
         } else {
             loadSmb();
         }
+    }
+
+    private void loadFavorites() {
+        if (mFavSection == FAV_ROOT) {
+            mPathView.setText("我的收藏");
+            List<BrowserEntry> folders = new ArrayList<>();
+            folders.add(new BrowserEntry(BrowserEntry.Kind.DIR, "视频", FAV_PATH_VIDEOS,
+                    0, System.currentTimeMillis(), false));
+            folders.add(new BrowserEntry(BrowserEntry.Kind.DIR, "照片", FAV_PATH_PHOTOS,
+                    0, System.currentTimeMillis() - 1, false));
+            showEntries(folders, "我的收藏 · 视频 / 照片");
+            return;
+        }
+        final boolean wantVideo = mFavSection == FAV_VIDEOS;
+        mPathView.setText(wantVideo ? "我的收藏 / 视频" : "我的收藏 / 照片");
+        mStatus.setText("正在加载收藏…");
+        mIo.execute(() -> {
+            List<BrowserEntry> entries = listFavoriteEntries(wantVideo);
+            runOnUiThread(() -> showEntries(entries, String.format(Locale.CHINA,
+                    "收藏%s %d 项", wantVideo ? "视频" : "照片", entries.size())));
+        });
+    }
+
+    private List<BrowserEntry> listFavoriteEntries(boolean videos) {
+        List<BrowserEntry> out = new ArrayList<>();
+        for (VideoPrefs.FavItem item : VideoPrefs.listFavorites(this)) {
+            if (videos) {
+                if (!item.isVideo()) continue;
+            } else {
+                if (!item.isPhoto()) continue;
+            }
+            if (!item.smb) {
+                File f = new File(item.path);
+                if (!f.isFile()) continue;
+            }
+            BrowserEntry.Kind kind;
+            String lower = item.path.toLowerCase(Locale.US);
+            if (lower.endsWith(".mp4")) kind = BrowserEntry.Kind.MP4;
+            else if (lower.endsWith(".jpg") || lower.endsWith(".jpeg")) kind = BrowserEntry.Kind.JPG;
+            else kind = BrowserEntry.Kind.OSV;
+            String name = item.path;
+            int slash = Math.max(name.lastIndexOf('/'), name.lastIndexOf('\\'));
+            if (slash >= 0 && slash < name.length() - 1) name = name.substring(slash + 1);
+            // Keep item.size so prefsKey matches the stored favorite key.
+            long mtime = !item.smb ? new File(item.path).lastModified() : 0;
+            out.add(new BrowserEntry(kind, name, item.path, item.size, mtime, item.smb));
+        }
+        Collections.sort(out, (a, b) -> Long.compare(b.mtime, a.mtime));
+        return out;
+    }
+
+    private static boolean isFavVirtualDir(BrowserEntry e) {
+        return e != null && e.kind == BrowserEntry.Kind.DIR
+                && (FAV_PATH_VIDEOS.equals(e.path) || FAV_PATH_PHOTOS.equals(e.path));
     }
 
     private void loadLocal() {
@@ -957,7 +1070,13 @@ public class LauncherActivity extends Activity {
         mFileList.removeAllViews();
         if (entries == null || entries.isEmpty()) {
             TextView empty = new TextView(this);
-            empty.setText("此目录下没有文件夹、视频或 jpg");
+            if (mMode == MODE_FAV && mFavSection == FAV_VIDEOS) {
+                empty.setText("还没有收藏的视频");
+            } else if (mMode == MODE_FAV && mFavSection == FAV_PHOTOS) {
+                empty.setText("还没有收藏的照片");
+            } else {
+                empty.setText("此目录下没有文件夹、视频或 jpg");
+            }
             empty.setTextColor(0xFF9AA0A6);
             empty.setTextSize(15);
             mFileList.addView(empty);
@@ -1024,6 +1143,18 @@ public class LauncherActivity extends Activity {
         return Math.min(cols, 5);
     }
 
+    /** Clip view content (bitmaps) to a rounded rect. */
+    private void clipRound(View view, float radiusPx) {
+        final float r = Math.max(0f, radiusPx);
+        view.setOutlineProvider(new ViewOutlineProvider() {
+            @Override
+            public void getOutline(View v, Outline outline) {
+                outline.setRoundRect(0, 0, v.getWidth(), v.getHeight(), r);
+            }
+        });
+        view.setClipToOutline(true);
+    }
+
     /** 2×2 of already-cached video/photo thumbs. Empty slots stay blank. */
     private View makeFolderMosaic(BrowserEntry entry, int iconPx) {
         int gap = dp(2);
@@ -1033,7 +1164,7 @@ public class LauncherActivity extends Activity {
         plate.setColor(0xFF3C4043);
         plate.setCornerRadius(dp(10));
         wrap.setBackground(plate);
-        wrap.setClipToOutline(true);
+        clipRound(wrap, dp(10));
 
         LinearLayout grid = new LinearLayout(this);
         grid.setOrientation(LinearLayout.VERTICAL);
@@ -1154,6 +1285,16 @@ public class LauncherActivity extends Activity {
             shareIcon.setLayoutParams(new LinearLayout.LayoutParams(iconPx, iconPx));
             shareIcon.setBackground(ph);
             cell.addView(shareIcon);
+        } else if (isFavVirtualDir(entry)) {
+            TextView favFolder = new TextView(this);
+            favFolder.setText(entry.name);
+            favFolder.setTextColor(0xFFFF8A80);
+            favFolder.setTextSize(22);
+            favFolder.setTypeface(Typeface.DEFAULT_BOLD);
+            favFolder.setGravity(Gravity.CENTER);
+            favFolder.setLayoutParams(new LinearLayout.LayoutParams(iconPx, iconPx));
+            favFolder.setBackground(ph);
+            cell.addView(favFolder);
         } else if (entry.isDir()) {
             FrameLayout thumbWrap = new FrameLayout(this);
             thumbWrap.setLayoutParams(new LinearLayout.LayoutParams(iconPx, iconPx));
@@ -1168,9 +1309,15 @@ public class LauncherActivity extends Activity {
         } else {
             FrameLayout thumbWrap = new FrameLayout(this);
             thumbWrap.setLayoutParams(new LinearLayout.LayoutParams(iconPx, iconPx));
+            GradientDrawable thumbPlate = new GradientDrawable();
+            thumbPlate.setColor(0xFF2A2A36);
+            thumbPlate.setCornerRadius(dp(10));
+            thumbWrap.setBackground(thumbPlate);
+            clipRound(thumbWrap, dp(10));
             FrameLayout.LayoutParams tipFull = new FrameLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT);
             thumb.setLayoutParams(tipFull);
+            thumb.setBackground(null);
             thumbWrap.addView(thumb);
             if (entry.smb) {
                 mThumbs.bindSmb(thumb, entry, mSmbCache);
@@ -1228,6 +1375,8 @@ public class LauncherActivity extends Activity {
             meta.setText(SmbCredentials.has(getPrefs(), entry.name) ? "已保存账号" : "点击连接");
         } else if (entry.kind == BrowserEntry.Kind.SHARE) {
             meta.setText("共享文件夹");
+        } else if (isFavVirtualDir(entry)) {
+            meta.setText("收藏夹");
         } else if (entry.isDir()) {
             meta.setText("文件夹");
         } else {
@@ -1292,6 +1441,11 @@ public class LauncherActivity extends Activity {
                 mSmbPath = entry.path;
                 saveBrowseState();
                 reload();
+            } else if (isFavVirtualDir(entry)) {
+                exitSelectMode(false);
+                mFavSection = FAV_PATH_VIDEOS.equals(entry.path) ? FAV_VIDEOS : FAV_PHOTOS;
+                saveBrowseState();
+                reload();
             } else if (entry.isDir()) {
                 exitSelectMode(false);
                 if (entry.smb) {
@@ -1322,6 +1476,10 @@ public class LauncherActivity extends Activity {
         fav.setOnClickListener(v -> {
             boolean now = VideoPrefs.toggleFavorite(this, prefsKey);
             fav.setImageDrawable(heartDrawable(now));
+            // Drop from favorites list immediately when unfavorited here.
+            if (mMode == MODE_FAV && mFavSection != FAV_ROOT && !now) {
+                reload();
+            }
         });
         thumbWrap.addView(fav);
     }
@@ -1441,9 +1599,10 @@ public class LauncherActivity extends Activity {
         popup.showAsDropDown(anchor, 0, dp(2), Gravity.END);
     }
 
-    /** Folders / media tiles can be deleted; hosts and shares cannot. */
+    /** Folders / media tiles can be deleted; hosts, shares, and virtual fav folders cannot. */
     private static boolean canDeleteEntry(BrowserEntry e) {
-        return e != null && (e.kind == BrowserEntry.Kind.DIR || e.isVideo() || e.isPhoto());
+        if (e == null || isFavVirtualDir(e)) return false;
+        return e.kind == BrowserEntry.Kind.DIR || e.isVideo() || e.isPhoto();
     }
 
     private boolean hasDeletableEntries() {
