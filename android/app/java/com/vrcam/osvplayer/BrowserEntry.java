@@ -32,9 +32,14 @@ public final class BrowserEntry {
         return kind == Kind.JPG;
     }
 
-    /** .mp4 and .jpg open as side-by-side equirectangular VR180; .osv stays dual-fisheye. */
+    /**
+     * Default play mode by kind. MP4 may be overridden at open time by {@link Mp4Probe}
+     * (Q3U top-bottom 200° fisheye vs SBS ERP VR180).
+     */
     public String videoMode() {
-        return kind == Kind.MP4 || kind == Kind.JPG ? "SBS-ERP-VR180" : "190-FISHEYE";
+        if (kind == Kind.JPG) return Mp4Probe.MODE_SBS_ERP_VR180;
+        if (kind == Kind.MP4) return Mp4Probe.MODE_SBS_ERP_VR180;
+        return "190-FISHEYE";
     }
 
     public String thumbKey() {

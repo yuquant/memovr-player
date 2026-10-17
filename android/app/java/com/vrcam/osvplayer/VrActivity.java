@@ -27,7 +27,7 @@ public class VrActivity extends NativeActivity {
     public static int videoFd = -1;
     /** Stable prefs key: (smb|local):path|size — set by Launcher before VR. */
     public static String videoKey = "";
-    /** 190-FISHEYE for .osv, SBS-ERP-VR180 for .mp4 and .jpg. */
+    /** 190-FISHEYE (.osv), 200-FISHEYE-TB (Q3U), SBS-ERP-VR180 (.mp4/.jpg). */
     public static String videoMode = "190-FISHEYE";
     /** Still SBS ERP VR180 photo instead of a video decoder. */
     public static boolean photoMode = false;

@@ -378,6 +378,7 @@ static const char* s_fragmentShader = R"_(
     uniform int uUseStill;
     uniform mat4 uTexMatrix;
     uniform int uFisheye;
+    uniform float uFisheyeHalfFov;
     uniform int uColorMode;
     uniform int uLimited;
     uniform float uExposure;
@@ -461,7 +462,8 @@ static const char* s_fragmentShader = R"_(
             vec3 dir = normalize(vObjPos);
             float theta = acos(clamp(-dir.z, -1.0, 1.0));
             float phi = atan(dir.y, dir.x);
-            const float halfFov = 1.658062789;
+            // Default 190° (half≈1.658); Q3U 200° sets uFisheyeHalfFov≈1.745
+            float halfFov = uFisheyeHalfFov > 0.1 ? uFisheyeHalfFov : 1.658062789;
             float r = theta / halfFov;
             if (r > 1.0) {
                 outColor = vec4(0.0, 0.0, 0.0, 1.0);
@@ -798,6 +800,7 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
         m_videoTexLocation = glGetUniformLocation(m_program, "videoTex");
         m_texMatrixLocation = glGetUniformLocation(m_program, "uTexMatrix");
         m_fisheyeLocation = glGetUniformLocation(m_program, "uFisheye");
+        m_fisheyeHalfFovLocation = glGetUniformLocation(m_program, "uFisheyeHalfFov");
         m_stillTexLoc = glGetUniformLocation(m_program, "uStillTex");
         m_useStillLoc = glGetUniformLocation(m_program, "uUseStill");
         m_uvScaleLocation = glGetUniformLocation(m_program, "uUvScale");
@@ -850,8 +853,9 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
         glEnableVertexAttribArray(apos);
         glEnableVertexAttribArray(atex);
 
-        if (m_options && m_options->VideoMode == "SBS-ERP-VR180") {
-            // Rec.709 MP4: skip the D-Log grade used for Osmo .osv.
+        if (m_options && (m_options->VideoMode == "SBS-ERP-VR180"
+                          || m_options->VideoMode == "200-FISHEYE-TB")) {
+            // Rec.709 camera MP4 (incl. Q3U): skip the D-Log grade used for Osmo .osv.
             m_colorMode = 0;
             m_contrast = 1.f;
             m_saturation = 1.f;
@@ -859,11 +863,11 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
             m_gamma = 1.f;
         }
 
-        if (m_options->VideoMode == "190-FISHEYE") {
+        if (m_options->VideoMode == "190-FISHEYE" || m_options->VideoMode == "200-FISHEYE-TB") {
             m_pose = Translation({0.f, 0.f, 0.0f});
             m_scale = XrVector3f{1.0f, 1.0f, 1.0f};
             m_disdance = 0.0f;
-            calculateFisheyeAttribute();
+            calculateFisheyeAttribute(m_options->VideoMode == "200-FISHEYE-TB" ? 200.f : 190.f);
             glBufferData(GL_ARRAY_BUFFER, m_vertexCoordData.size() * sizeof(float), m_vertexCoordData.data(), GL_STATIC_DRAW);
             glBufferData(GL_ELEMENT_ARRAY_BUFFER, m_indices.size() * sizeof(GLuint), m_indices.data(), GL_STATIC_DRAW);
             glVertexAttribPointer(apos, 3, GL_FLOAT, GL_FALSE, 5 * sizeof(float), (void*)0);
@@ -1008,9 +1012,15 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
 
     void DrainSurfacesIfNeeded(JNIEnv* env) {
         (void)env;
-        // Do not updateTexImage both OES textures here — Adreno can invalidate
-        // the first eye. Per-eye update happens in RenderView.
+        // Dual-track: do not updateTexImage both OES here — Adreno can invalidate
+        // the first eye. Per-eye update stays in RenderView.
+        // Single-plane (SBS / Q3U TB): latch once in UpdateVideoTextures before either eye.
         m_sync.drain = false;
+    }
+
+    bool IsSinglePlaneVideoMode() const {
+        return m_options && (m_options->VideoMode == "SBS-ERP-VR180"
+                             || m_options->VideoMode == "200-FISHEYE-TB");
     }
 
     void UpdateOneEyeTexture(int eye, JNIEnv* env) {
@@ -1029,9 +1039,21 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
         JNIEnv* env = GetJniEnv();
         if (env) DrainSurfacesIfNeeded(env);
         m_sync.inStereoRender = true;
+        m_singlePlaneTexLatched = false;
+        // Q3U TB / SBS share one SurfaceTexture. Latch before either eye draws so
+        // both sample the same completed buffer (avoids mid-upload L/R tearing on
+        // tall 3840x7680 frames when updateTexImage ran only during left-eye pass).
+        if (IsSinglePlaneVideoMode() && m_videoReady && env) {
+            UpdateOneEyeTexture(0, env);
+            glFlush();
+            m_singlePlaneTexLatched = true;
+        }
     }
 
-    void EndVideoFrame() override { m_sync.inStereoRender = false; }
+    void EndVideoFrame() override {
+        m_sync.inStereoRender = false;
+        m_singlePlaneTexLatched = false;
+    }
 
     void ReleaseVideoSurfaces() override {
         // Must release Surface/SurfaceTexture explicitly — DeleteGlobalRef alone
@@ -1087,6 +1109,7 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
         m_stGetMatrix = nullptr;
         m_stGetTs = nullptr;
         m_videoReady = false;
+        m_singlePlaneTexLatched = false;
         m_sync.queued[0] = 0;
         m_sync.queued[1] = 0;
         m_sync.drain = false;
@@ -1223,7 +1246,8 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
         glDisable(GL_BLEND);
         glFrontFace(GL_CW);
         glCullFace(GL_BACK);
-        if (m_options->VideoMode == "190-FISHEYE" || m_options->VideoMode == "SBS-ERP-VR180") {
+        if (m_options->VideoMode == "190-FISHEYE" || m_options->VideoMode == "200-FISHEYE-TB"
+            || m_options->VideoMode == "SBS-ERP-VR180") {
             glDisable(GL_CULL_FACE);
         } else {
             glEnable(GL_CULL_FACE);
@@ -1255,8 +1279,8 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
         XrMatrix4x4f_Multiply(&vp, &proj, &view);
 
         //modify screen position
-        if (m_options->VideoMode != "190-FISHEYE" && m_options->VideoMode != "360" &&
-            m_options->VideoMode != "SBS-ERP-VR180") {
+        if (m_options->VideoMode != "190-FISHEYE" && m_options->VideoMode != "200-FISHEYE-TB"
+            && m_options->VideoMode != "360" && m_options->VideoMode != "SBS-ERP-VR180") {
             m_pose.position.z = m_disdance;
         }
 
@@ -1276,16 +1300,30 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
 
             EnsureSwapEyesLoaded();
             const bool sbsErp = m_options->VideoMode == "SBS-ERP-VR180";
-            // One decoded SBS frame; both eyes sample the left or right half.
+            const bool tbFish = m_options->VideoMode == "200-FISHEYE-TB";
+            const bool singlePlane = sbsErp || tbFish;
+            // Dual-track .osv: each eye has its own OES; SBS/TB share one plane.
             int contentEye = eye;
-            if (m_swapEyes && !sbsErp && m_oesTex[0] != 0 && m_oesTex[1] != 0) {
+            if (m_swapEyes && !singlePlane && m_oesTex[0] != 0 && m_oesTex[1] != 0) {
                 contentEye = eye == 0 ? 1 : 0;
             }
-            const int eyeIndex = sbsErp ? 0 : ((contentEye == 1 && m_oesTex[1] != 0) ? 1 : 0);
-            if (m_videoReady && !(sbsErp && eye == 1)) {
-                JNIEnv* env = GetJniEnv();
-                if (env) {
-                    UpdateOneEyeTexture(eyeIndex, env);
+            const int eyeIndex = singlePlane ? 0 : ((contentEye == 1 && m_oesTex[1] != 0) ? 1 : 0);
+            if (m_videoReady) {
+                if (singlePlane) {
+                    // Already latched in UpdateVideoTextures — never update between eyes.
+                    if (!m_singlePlaneTexLatched) {
+                        JNIEnv* env = GetJniEnv();
+                        if (env) {
+                            UpdateOneEyeTexture(0, env);
+                            glFlush();
+                            m_singlePlaneTexLatched = true;
+                        }
+                    }
+                } else {
+                    JNIEnv* env = GetJniEnv();
+                    if (env) {
+                        UpdateOneEyeTexture(eyeIndex, env);
+                    }
                 }
             }
             glActiveTexture(GL_TEXTURE0);
@@ -1293,7 +1331,10 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
                 glBindTexture(GL_TEXTURE_EXTERNAL_OES, m_oesTex[eyeIndex]);
             }
             glUniform1i(m_videoTexLocation, 0);
-            glUniform1i(m_fisheyeLocation, m_options->VideoMode == "190-FISHEYE" ? 1 : 0);
+            const bool fisheye = m_options->VideoMode == "190-FISHEYE" || tbFish;
+            glUniform1i(m_fisheyeLocation, fisheye ? 1 : 0);
+            // 190° → 1.658 rad half; 200° → 1.745 rad half
+            glUniform1f(m_fisheyeHalfFovLocation, tbFish ? 1.74532925f : 1.65806279f);
             if (m_stillTex == 0) {
                 glGenTextures(1, &m_stillTex);
                 glBindTexture(GL_TEXTURE_2D, m_stillTex);
@@ -1310,6 +1351,11 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
                 const bool leftHalf = m_swapEyes ? (eye != 0) : (eye == 0);
                 glUniform2f(m_uvScaleLocation, 0.5f, 1.f);
                 glUniform2f(m_uvOffsetLocation, leftHalf ? 0.f : 0.5f, 0.f);
+            } else if (tbFish) {
+                // Top-bottom: top square → left eye (v=0.5..1 in GL), bottom → right.
+                const bool topHalf = m_swapEyes ? (eye != 0) : (eye == 0);
+                glUniform2f(m_uvScaleLocation, 1.f, 0.5f);
+                glUniform2f(m_uvOffsetLocation, 0.f, topHalf ? 0.5f : 0.f);
             } else {
                 glUniform2f(m_uvScaleLocation, 1.f, 1.f);
                 glUniform2f(m_uvOffsetLocation, 0.f, 0.f);
@@ -1325,8 +1371,9 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
 
             if (m_options->VideoMode == "3D-SBS" || m_options->VideoMode == "3D-OU" || m_options->VideoMode == "2D") {
                 glDrawElements(GL_TRIANGLES, 6, GL_UNSIGNED_INT, 0);
-            } else if (m_options->VideoMode == "360" || m_options->VideoMode == "190-FISHEYE" ||
-                       m_options->VideoMode == "SBS-ERP-VR180") {
+            } else if (m_options->VideoMode == "360" || m_options->VideoMode == "190-FISHEYE"
+                       || m_options->VideoMode == "200-FISHEYE-TB"
+                       || m_options->VideoMode == "SBS-ERP-VR180") {
                 glDrawElements(GL_TRIANGLES, m_indices.size(), GL_UNSIGNED_INT, 0);
             }
         }
@@ -1996,11 +2043,11 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
         Log::Write(Log::Level::Error, Fmt("m_point:%d, m_vertexCount:%d, m_indicesCount:%d ", m_vertexCoordData.size(), m_vertexCount, m_indices.size()));
     }
 
-    void calculateFisheyeAttribute() {
+    void calculateFisheyeAttribute(float fovDegrees = 190.f) {
         m_vertexCoordData.clear();
         m_indices.clear();
         m_vertexCount = 0;
-        const float fov = 190.0f;
+        const float fov = fovDegrees > 1.f ? fovDegrees : 190.f;
         const float halfFov = fov * 0.5f;
         const float angle_span = 1.0f;
         const float radius = 12.0f;
@@ -2388,8 +2435,8 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
             if (input.hand == 1) {
                 // 右摇杆上下：调节曝光
                 m_exposure = std::max(0.2f, std::min(3.0f, m_exposure + sy * 0.006f));
-            } else if (m_options->VideoMode == "190-FISHEYE" || m_options->VideoMode == "360" ||
-                       m_options->VideoMode == "SBS-ERP-VR180") {
+            } else if (m_options->VideoMode == "190-FISHEYE" || m_options->VideoMode == "200-FISHEYE-TB"
+                       || m_options->VideoMode == "360" || m_options->VideoMode == "SBS-ERP-VR180") {
                 // 左摇杆上下 (特殊模式)：调节伽马
                 m_gamma = std::max(0.4f, std::min(2.2f, m_gamma + sy * -0.004f));
             } else {
@@ -2466,6 +2513,7 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
     GLint m_videoTexLocation{0};
     GLint m_texMatrixLocation{0};
     GLint m_fisheyeLocation{0};
+    GLint m_fisheyeHalfFovLocation{0};
     GLint m_uvScaleLocation{-1};
     GLint m_uvOffsetLocation{-1};
     GLint m_stillTexLoc{-1};
@@ -2534,6 +2582,8 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
     jfloatArray m_texMatrixArr{nullptr};
     float m_texMatrix[2][16]{};
     bool m_videoReady{false};
+    /** Single-plane modes: SurfaceTexture latched once before L/R draws. */
+    bool m_singlePlaneTexLatched{false};
     VideoSurfaceSync m_sync;
 
     XrPosef m_pose = Translation({0.f, 0.f, -3.0f});

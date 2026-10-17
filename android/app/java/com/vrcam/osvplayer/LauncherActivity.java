@@ -1795,20 +1795,25 @@ public class LauncherActivity extends Activity {
     private void playEntry(BrowserEntry entry) {
         VrActivity.photoMode = entry.isPhoto();
         VrActivity.setPlayQueue(entry.isPhoto() ? mLastPhotoPlaylist : mLastOsvPlaylist, entry);
-        VrActivity.videoMode = entry.videoMode();
         VrActivity.videoKey = entry.prefsKey();
         if (entry.isPhoto()) {
+            VrActivity.videoMode = entry.videoMode();
             startVr(entry.name, -1);
             return;
         }
         if (!entry.smb) {
+            VrActivity.videoMode = resolveMp4OrOsvMode(entry);
             playPath(entry.path);
             return;
         }
         // Fully cached → same as local (skipped while SmbPlayCache.ENABLED == false)
         if (SmbPlayCache.ENABLED && mSmbCache.isReady(entry)) {
             mStatus.setText("本地缓存命中，正在播放…");
-            playPath(mSmbCache.resolve(entry).getAbsolutePath());
+            File cached = mSmbCache.resolve(entry);
+            VrActivity.videoMode = entry.kind == BrowserEntry.Kind.MP4
+                    ? Mp4Probe.detectMode(cached.getAbsolutePath())
+                    : entry.videoMode();
+            playPath(cached.getAbsolutePath());
             return;
         }
         mStatus.setText(SmbPlayCache.ENABLED
@@ -1816,8 +1821,10 @@ public class LauncherActivity extends Activity {
                 : "正在打开 SMB 流式播放（缓存已关闭）…");
         mIo.execute(() -> {
             try {
+                final String mode = resolveMp4OrOsvMode(entry);
                 final int fd = SmbStreamingSession.start(this, entry, mSmbCache);
                 runOnUiThread(() -> {
+                    VrActivity.videoMode = mode;
                     mStatus.setText("播放: " + entry.name);
                     playFd(entry.name, fd);
                 });
@@ -1832,9 +1839,30 @@ public class LauncherActivity extends Activity {
         });
     }
 
+    /** MP4: Kandao kfix or 1:2 TB geometry → 200-FISHEYE-TB; else SBS ERP. */
+    private static String resolveMp4OrOsvMode(BrowserEntry entry) {
+        if (entry == null) return "190-FISHEYE";
+        if (entry.kind == BrowserEntry.Kind.OSV) return "190-FISHEYE";
+        if (entry.kind != BrowserEntry.Kind.MP4) return entry.videoMode();
+        if (entry.smb) return Mp4Probe.detectModeSmb(entry.path);
+        return Mp4Probe.detectMode(entry.path);
+    }
+
     private static void applyVideoMode(String nameOrPath) {
         String s = nameOrPath == null ? "" : nameOrPath.toLowerCase(Locale.US);
-        VrActivity.videoMode = s.endsWith(".mp4") ? "SBS-ERP-VR180" : "190-FISHEYE";
+        if (s.endsWith(".mp4")) {
+            File f = nameOrPath != null ? new File(nameOrPath) : null;
+            if (f != null && f.isFile()) {
+                VrActivity.videoMode = Mp4Probe.detectMode(f.getAbsolutePath());
+            } else if (!Mp4Probe.isTbFisheye200(VrActivity.videoMode)) {
+                // SMB playFd only has a display name — keep mode set by playEntry.
+                VrActivity.videoMode = Mp4Probe.MODE_SBS_ERP_VR180;
+            }
+        } else if (s.endsWith(".jpg") || s.endsWith(".jpeg")) {
+            VrActivity.videoMode = Mp4Probe.MODE_SBS_ERP_VR180;
+        } else {
+            VrActivity.videoMode = "190-FISHEYE";
+        }
     }
 
     private void playPath(String path) {

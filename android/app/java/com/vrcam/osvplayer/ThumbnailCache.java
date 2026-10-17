@@ -31,7 +31,7 @@ public final class ThumbnailCache {
     /** Disk thumbnail directory cap. Oldest last-used files are deleted past this. */
     private static final long MAX_DISK_BYTES = 200L * 1024L * 1024L;
     /** Bump to invalidate previously saved bad SMB/local thumbs. */
-    private static final String KEY_VER = "v5:";
+    private static final String KEY_VER = "v6:";
     /** Center crop relative to fisheye diameter (keep inside the circle). */
     private static final float FISHEYE_CROP_FRAC = 0.58f;
 
@@ -340,15 +340,22 @@ public final class ThumbnailCache {
      */
     private static Bitmap processFrame(Bitmap src) {
         Bitmap work = src;
-        if (looksLikeFisheye(src)) {
+        int w = src.getWidth();
+        int h = src.getHeight();
+        // Q3U-style TB dual fisheye: height == 2*width → use top square.
+        if (w >= 16 && h == w * 2) {
+            Bitmap top = Bitmap.createBitmap(src, 0, 0, w, w);
+            if (top != src) src.recycle();
+            work = looksLikeFisheye(top) ? cropFisheyeCenter(top) : top;
+        } else if (looksLikeFisheye(src)) {
             work = cropFisheyeCenter(src);
-        } else if (src.getWidth() > src.getHeight() * 3 / 2) {
+        } else if (w > h * 3 / 2) {
             // MP4 SBS: left eye, then the center strip at half that width.
-            int leftW = src.getWidth() / 2;
+            int leftW = w / 2;
             int cropW = Math.max(1, leftW / 2);
             int x = Math.max(0, (leftW - cropW) / 2);
-            if (x + cropW > src.getWidth()) cropW = src.getWidth() - x;
-            Bitmap center = Bitmap.createBitmap(src, x, 0, cropW, src.getHeight());
+            if (x + cropW > w) cropW = w - x;
+            Bitmap center = Bitmap.createBitmap(src, x, 0, cropW, h);
             if (center != src) src.recycle();
             work = center;
         }

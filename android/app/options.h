@@ -15,6 +15,8 @@ struct Options {
     std::string AppSpace{"Local"};
 
     // 190-FISHEYE: dual-track circular fisheye (Osmo 360 VR180 / .osv)
+    // 200-FISHEYE-TB: single-track top-bottom dual fisheye (QooCam 3 Ultra raw)
+    // SBS-ERP-VR180: side-by-side equirectangular VR180 (.mp4 / .jpg)
     std::string VideoMode{"190-FISHEYE"};
 
     std::string VideoFileName;
