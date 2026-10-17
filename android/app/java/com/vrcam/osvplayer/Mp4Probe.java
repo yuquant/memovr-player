@@ -8,33 +8,42 @@ import java.nio.charset.StandardCharsets;
 import java.util.Locale;
 
 /**
- * Detect Qoocam 3 Ultra top-bottom dual-fisheye MP4 vs default SBS ERP VR180.
- * Rules (OR):
- * 1) Kandao {@code kfix} atom with PRODUCT/QooCam/Kandao marker
- * 2) Coded size height == 2 * width (TB stacked squares)
+ * Classify MP4 play mode from container metadata / coded size.
+ * <ul>
+ *   <li>{@link #MODE_TB_FISHEYE_200}: Kandao kfix, or height == 2×width</li>
+ *   <li>{@link #MODE_SBS_ERP_VR180}: width ≈ 2×height (VR180 SBS ERP)</li>
+ *   <li>{@link #MODE_2D}: everything else → flat panel</li>
+ * </ul>
  */
 public final class Mp4Probe {
     private static final String TAG = "OsvMp4Probe";
     public static final String MODE_TB_FISHEYE_200 = "200-FISHEYE-TB";
     public static final String MODE_SBS_ERP_VR180 = "SBS-ERP-VR180";
+    public static final String MODE_2D = "2D";
+
+    /**
+     * Acceptable W/H for SBS ERP VR180 (nominal 2.0; each eye is ~1:1).
+     * Must NOT include common flat ratios: 16:9≈1.78, 21:9≈2.33.
+     */
+    private static final float SBS_RATIO_MIN = 1.90f;
+    private static final float SBS_RATIO_MAX = 2.12f;
 
     private Mp4Probe() {}
 
     public static String detectMode(String localPath) {
-        if (localPath == null || localPath.isEmpty()) return MODE_SBS_ERP_VR180;
+        if (localPath == null || localPath.isEmpty()) return MODE_2D;
         File f = new File(localPath);
-        if (!f.isFile()) return MODE_SBS_ERP_VR180;
+        if (!f.isFile()) return MODE_2D;
         try (RandomAccessFile raf = new RandomAccessFile(f, "r")) {
             long len = raf.length();
-            if (len < 32) return MODE_SBS_ERP_VR180;
-            // moov/kfix usually at end for camera originals
+            if (len < 32) return MODE_2D;
             int take = (int) Math.min(len, 3L * 1024 * 1024);
             byte[] buf = new byte[take];
             raf.seek(len - take);
             raf.readFully(buf);
             String mode = detectFromBytes(buf);
-            if (MODE_TB_FISHEYE_200.equals(mode)) return mode;
-            // Rare: moov at start — also scan head
+            if (!MODE_2D.equals(mode)) return mode;
+            // Rare: moov at start — also scan head for size / kfix
             if (len > take) {
                 raf.seek(0);
                 int head = (int) Math.min(len, 512 * 1024);
@@ -45,18 +54,18 @@ public final class Mp4Probe {
             return mode;
         } catch (Exception e) {
             Log.w(TAG, "detect local failed: " + e.getMessage());
-            return MODE_SBS_ERP_VR180;
+            return MODE_2D;
         }
     }
 
     /** SMB: read file tail for kfix / dimensions (moov typically at end). */
     public static String detectModeSmb(String smbPath) {
-        if (smbPath == null || smbPath.isEmpty()) return MODE_SBS_ERP_VR180;
+        if (smbPath == null || smbPath.isEmpty()) return MODE_2D;
         LocalRangeProxy.ContentSource src = null;
         try {
             src = SmbRepository.get().openContentSource(smbPath, false);
             long len = src.length();
-            if (len < 32) return MODE_SBS_ERP_VR180;
+            if (len < 32) return MODE_2D;
             int take = (int) Math.min(len, 3L * 1024 * 1024);
             byte[] buf = new byte[take];
             long off = len - take;
@@ -66,7 +75,7 @@ public final class Mp4Probe {
                 if (r <= 0) break;
                 n += r;
             }
-            if (n <= 0) return MODE_SBS_ERP_VR180;
+            if (n <= 0) return MODE_2D;
             if (n < buf.length) {
                 byte[] slim = new byte[n];
                 System.arraycopy(buf, 0, slim, 0, n);
@@ -75,7 +84,7 @@ public final class Mp4Probe {
             return detectFromBytes(buf);
         } catch (Exception e) {
             Log.w(TAG, "detect smb failed: " + e.getMessage());
-            return MODE_SBS_ERP_VR180;
+            return MODE_2D;
         } finally {
             if (src != null) {
                 try {
@@ -87,7 +96,7 @@ public final class Mp4Probe {
     }
 
     static String detectFromBytes(byte[] buf) {
-        if (buf == null || buf.length < 16) return MODE_SBS_ERP_VR180;
+        if (buf == null || buf.length < 16) return MODE_2D;
         boolean kandao = hasKandaoKfix(buf);
         int[] wh = findVisualSize(buf);
         boolean tb = wh != null && wh[0] > 0 && wh[1] == wh[0] * 2;
@@ -97,7 +106,20 @@ public final class Mp4Probe {
                     + (wh != null ? (" size=" + wh[0] + "x" + wh[1]) : ""));
             return MODE_TB_FISHEYE_200;
         }
-        return MODE_SBS_ERP_VR180;
+        if (wh != null && isApproxSbsErpAspect(wh[0], wh[1])) {
+            Log.i(TAG, "mode=" + MODE_SBS_ERP_VR180 + " size=" + wh[0] + "x" + wh[1]);
+            return MODE_SBS_ERP_VR180;
+        }
+        Log.i(TAG, "mode=" + MODE_2D
+                + (wh != null ? (" size=" + wh[0] + "x" + wh[1]) : " size=?"));
+        return MODE_2D;
+    }
+
+    /** Width ≈ 2×height → VR180 side-by-side equirect. */
+    public static boolean isApproxSbsErpAspect(int w, int h) {
+        if (w < 16 || h < 16) return false;
+        float ratio = w / (float) h;
+        return ratio >= SBS_RATIO_MIN && ratio <= SBS_RATIO_MAX;
     }
 
     /** Rule 1: kfix atom whose payload mentions QooCam / Kandao. */
@@ -106,7 +128,6 @@ public final class Mp4Probe {
         while (i + 8 <= buf.length) {
             int idx = indexOfAscii(buf, i, "kfix");
             if (idx < 0) return false;
-            // Prefer type field aligned at atom type (size is 4 bytes before)
             int typeAt = idx;
             if (typeAt >= 4) {
                 long size = u32be(buf, typeAt - 4);
@@ -118,7 +139,6 @@ public final class Mp4Probe {
                     }
                 }
             }
-            // Fallback: window after match
             int end = Math.min(buf.length, idx + 4096);
             if (payloadLooksKandao(buf, idx, end)) return true;
             i = idx + 4;
@@ -130,21 +150,15 @@ public final class Mp4Probe {
         if (indexOfAscii(buf, start, end, "QooCam") >= 0) return true;
         if (indexOfAscii(buf, start, end, "KANDAO") >= 0) return true;
         if (indexOfAscii(buf, start, end, "Kandao") >= 0) return true;
-        // PRODUCT tag present next to kfix records
         return indexOfAscii(buf, start, end, "PRODUCT") >= 0
                 && (indexOfAscii(buf, start, end, "Cherry") >= 0
                 || indexOfAscii(buf, start, end, "Ultra") >= 0);
     }
 
-    /**
-     * Rule 2: find hvc1/avc1/hev1 VisualSampleEntry width/height,
-     * or tkhd fixed16.16 size with height == 2*width.
-     */
     private static int[] findVisualSize(byte[] buf) {
         for (String fourcc : new String[]{"hvc1", "hev1", "avc1", "av01"}) {
             int t = 0;
             while ((t = indexOfAscii(buf, t, fourcc)) >= 0) {
-                // VisualSampleEntry: width/height at +24/+26 from type fourcc
                 if (t + 28 <= buf.length) {
                     int w = u16be(buf, t + 24);
                     int h = u16be(buf, t + 26);
@@ -155,7 +169,6 @@ public final class Mp4Probe {
                 t += 4;
             }
         }
-        // tkhd: look for box type then fixed-point size at end of version-0 box (92 bytes)
         int t = 0;
         while ((t = indexOfAscii(buf, t, "tkhd")) >= 0) {
             if (t >= 4 && t + 84 <= buf.length) {
@@ -206,6 +219,17 @@ public final class Mp4Probe {
 
     public static boolean isTbFisheye200(String mode) {
         return MODE_TB_FISHEYE_200.equals(mode);
+    }
+
+    public static boolean isFlat2d(String mode) {
+        return MODE_2D.equals(mode);
+    }
+
+    /** Modes already set by probe — do not overwrite on playFd display-name only. */
+    public static boolean isProbedMp4Mode(String mode) {
+        return MODE_TB_FISHEYE_200.equals(mode)
+                || MODE_SBS_ERP_VR180.equals(mode)
+                || MODE_2D.equals(mode);
     }
 
     public static boolean isMp4Name(String nameOrPath) {

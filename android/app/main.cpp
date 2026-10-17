@@ -175,7 +175,9 @@ void android_main(struct android_app* app) {
         }
         options->Vm = app->activity->vm;
         options->Activity = Env->NewGlobalRef(app->activity->clazz);
-        Log::Write(Log::Level::Info, Fmt("video path=%s fd=%d", options->VideoFileName.c_str(), options->VideoFd));
+        Log::Write(Log::Level::Error,
+                   Fmt("video path=%s fd=%d mode=%s", options->VideoFileName.c_str(),
+                       options->VideoFd, options->VideoMode.c_str()));
 
         std::shared_ptr<PlatformData> data = std::make_shared<PlatformData>();
         data->applicationVM = app->activity->vm;

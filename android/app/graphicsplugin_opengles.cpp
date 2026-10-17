@@ -854,8 +854,9 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
         glEnableVertexAttribArray(atex);
 
         if (m_options && (m_options->VideoMode == "SBS-ERP-VR180"
-                          || m_options->VideoMode == "200-FISHEYE-TB")) {
-            // Rec.709 camera MP4 (incl. Q3U): skip the D-Log grade used for Osmo .osv.
+                          || m_options->VideoMode == "200-FISHEYE-TB"
+                          || m_options->VideoMode == "2D")) {
+            // Rec.709 camera MP4 (incl. Q3U / flat): skip the D-Log grade used for Osmo .osv.
             m_colorMode = 0;
             m_contrast = 1.f;
             m_saturation = 1.f;
@@ -907,13 +908,18 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
             glVertexAttribPointer(atex, 2, GL_FLOAT, GL_FALSE, 5 * sizeof(float), (void*)(3 * sizeof(float)));
         } else if (m_options->VideoMode == "2D") {
             m_pose = Translation({0.f, 0.f, -3.0f});
+            m_disdance = -3.0f;
             XrVector3f scale{1.8, 1.0, 1.0};
             m_scale = scale;
+            Log::Write(Log::Level::Error, "VideoMode=2D flat panel");
 
             glBufferData(GL_ARRAY_BUFFER, sizeof(VERTICES_COORD_2D), VERTICES_COORD_2D, GL_STATIC_DRAW);
             glBufferData(GL_ELEMENT_ARRAY_BUFFER, sizeof(s_indices), s_indices, GL_STATIC_DRAW);
             glVertexAttribPointer(apos, 3, GL_FLOAT, GL_FALSE, 5 * sizeof(float), (void*)0);
             glVertexAttribPointer(atex, 2, GL_FLOAT, GL_FALSE, 5 * sizeof(float), (void*)(3 * sizeof(float)));
+        } else {
+            Log::Write(Log::Level::Error,
+                       Fmt("unknown VideoMode=%s — no mesh", m_options->VideoMode.c_str()));
         }
 
         glUniform1i(m_videoTexLocation, 0);
@@ -1020,7 +1026,8 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
 
     bool IsSinglePlaneVideoMode() const {
         return m_options && (m_options->VideoMode == "SBS-ERP-VR180"
-                             || m_options->VideoMode == "200-FISHEYE-TB");
+                             || m_options->VideoMode == "200-FISHEYE-TB"
+                             || m_options->VideoMode == "2D");
     }
 
     void UpdateOneEyeTexture(int eye, JNIEnv* env) {
@@ -1246,8 +1253,10 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
         glDisable(GL_BLEND);
         glFrontFace(GL_CW);
         glCullFace(GL_BACK);
+        // Flat 2D uses the same CW winding as 3D-SBS; Quest view matrix treats that as
+        // a back face, so keep cull off for 2D or the panel is invisible.
         if (m_options->VideoMode == "190-FISHEYE" || m_options->VideoMode == "200-FISHEYE-TB"
-            || m_options->VideoMode == "SBS-ERP-VR180") {
+            || m_options->VideoMode == "SBS-ERP-VR180" || m_options->VideoMode == "2D") {
             glDisable(GL_CULL_FACE);
         } else {
             glEnable(GL_CULL_FACE);
@@ -1301,7 +1310,8 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
             EnsureSwapEyesLoaded();
             const bool sbsErp = m_options->VideoMode == "SBS-ERP-VR180";
             const bool tbFish = m_options->VideoMode == "200-FISHEYE-TB";
-            const bool singlePlane = sbsErp || tbFish;
+            const bool flat2d = m_options->VideoMode == "2D";
+            const bool singlePlane = sbsErp || tbFish || flat2d;
             // Dual-track .osv: each eye has its own OES; SBS/TB share one plane.
             int contentEye = eye;
             if (m_swapEyes && !singlePlane && m_oesTex[0] != 0 && m_oesTex[1] != 0) {

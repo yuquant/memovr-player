@@ -33,12 +33,12 @@ public final class BrowserEntry {
     }
 
     /**
-     * Default play mode by kind. MP4 may be overridden at open time by {@link Mp4Probe}
-     * (Q3U top-bottom 200° fisheye vs SBS ERP VR180).
+     * Default play mode by kind. MP4 is overridden at open time by {@link Mp4Probe}
+     * (Q3U TB / SBS ERP ≈2:1 / else flat 2D).
      */
     public String videoMode() {
         if (kind == Kind.JPG) return Mp4Probe.MODE_SBS_ERP_VR180;
-        if (kind == Kind.MP4) return Mp4Probe.MODE_SBS_ERP_VR180;
+        if (kind == Kind.MP4) return Mp4Probe.MODE_2D;
         return "190-FISHEYE";
     }
 

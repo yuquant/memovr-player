@@ -1839,7 +1839,7 @@ public class LauncherActivity extends Activity {
         });
     }
 
-    /** MP4: Kandao kfix or 1:2 TB geometry → 200-FISHEYE-TB; else SBS ERP. */
+    /** MP4: TB fisheye / ≈2:1 SBS ERP / else flat 2D. */
     private static String resolveMp4OrOsvMode(BrowserEntry entry) {
         if (entry == null) return "190-FISHEYE";
         if (entry.kind == BrowserEntry.Kind.OSV) return "190-FISHEYE";
@@ -1854,9 +1854,9 @@ public class LauncherActivity extends Activity {
             File f = nameOrPath != null ? new File(nameOrPath) : null;
             if (f != null && f.isFile()) {
                 VrActivity.videoMode = Mp4Probe.detectMode(f.getAbsolutePath());
-            } else if (!Mp4Probe.isTbFisheye200(VrActivity.videoMode)) {
+            } else if (!Mp4Probe.isProbedMp4Mode(VrActivity.videoMode)) {
                 // SMB playFd only has a display name — keep mode set by playEntry.
-                VrActivity.videoMode = Mp4Probe.MODE_SBS_ERP_VR180;
+                VrActivity.videoMode = Mp4Probe.MODE_2D;
             }
         } else if (s.endsWith(".jpg") || s.endsWith(".jpeg")) {
             VrActivity.videoMode = Mp4Probe.MODE_SBS_ERP_VR180;

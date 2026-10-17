@@ -7,6 +7,7 @@
 #include <fcntl.h>
 #include <errno.h>
 #include <chrono>
+#include <algorithm>
 #include <cstring>
 #include <string>
 #include <mutex>
@@ -176,39 +177,86 @@ bool CPlayer::scanTracks(int32_t& videoWidth, int32_t& videoHeight) {
     mAudioTrack = -1;
     mDurationUs = 0;
     videoWidth = videoHeight = 0;
+    struct Cand {
+        int32_t index;
+        int32_t w;
+        int32_t h;
+        std::string mime;
+        int64_t dur;
+    };
+    std::vector<Cand> videos;
     size_t n = AMediaExtractor_getTrackCount(mProbeExtractor);
     Log::Write(Log::Level::Error, Fmt("extractor tracks=%zu", n));
     for (size_t i = 0; i < n; i++) {
         AMediaFormat* format = AMediaExtractor_getTrackFormat(mProbeExtractor, i);
         const char* mime = nullptr;
         AMediaFormat_getString(format, AMEDIAFORMAT_KEY_MIME, &mime);
-        Log::Write(Log::Level::Error, Fmt("track %zu mime=%s", i, mime ? mime : "null"));
-        if (mime && strncmp(mime, "video/", 6) == 0 && mHevcCount < 2) {
-            mHevcTrack[mHevcCount] = (int32_t)i;
-            mVideoMime[mHevcCount] = mime;
-            if (mHevcCount == 0) {
-                AMediaFormat_getInt32(format, AMEDIAFORMAT_KEY_WIDTH, &videoWidth);
-                AMediaFormat_getInt32(format, AMEDIAFORMAT_KEY_HEIGHT, &videoHeight);
-                int64_t dur = 0;
-                if (AMediaFormat_getInt64(format, AMEDIAFORMAT_KEY_DURATION, &dur) && dur > 0) {
-                    mDurationUs = dur;
-                }
+        int32_t w = 0, h = 0;
+        int64_t dur = 0;
+        AMediaFormat_getInt32(format, AMEDIAFORMAT_KEY_WIDTH, &w);
+        AMediaFormat_getInt32(format, AMEDIAFORMAT_KEY_HEIGHT, &h);
+        AMediaFormat_getInt64(format, AMEDIAFORMAT_KEY_DURATION, &dur);
+        Log::Write(Log::Level::Error,
+                   Fmt("track %zu mime=%s %dx%d", i, mime ? mime : "null", w, h));
+        if (mime && strncmp(mime, "video/", 6) == 0) {
+            // Skip still-image "video" attachments (cover art) — they deadlock stereo pairing.
+            const bool still = strstr(mime, "image") != nullptr
+                    || strcmp(mime, "video/mjpeg") == 0
+                    || strcmp(mime, "video/unknown") == 0;
+            if (!still) {
+                Cand c;
+                c.index = (int32_t)i;
+                c.w = w;
+                c.h = h;
+                c.mime = mime;
+                c.dur = dur;
+                videos.push_back(std::move(c));
+            } else {
+                Log::Write(Log::Level::Error, Fmt("skip still video track %zu mime=%s", i, mime));
             }
-            mHevcCount++;
         } else if (mime && strstr(mime, "audio/") && mAudioTrack < 0) {
             mAudioTrack = (int32_t)i;
-            if (mDurationUs.load() <= 0) {
-                int64_t dur = 0;
-                if (AMediaFormat_getInt64(format, AMEDIAFORMAT_KEY_DURATION, &dur) && dur > 0) {
-                    mDurationUs = dur;
-                }
-            }
+            if (dur > 0) mDurationUs = dur;
         }
         AMediaFormat_delete(format);
     }
-    Log::Write(Log::Level::Error, Fmt("hevcCount=%d tracks=%d,%d audio=%d durationUs=%lld",
+    // Prefer the largest real bitstream. Dual-track only when a second stream looks like
+    // a stereo mate (Osmo .osv): similar pixel count, not a tiny secondary.
+    int best = -1;
+    int64_t bestArea = -1;
+    for (int i = 0; i < (int)videos.size(); i++) {
+        int64_t area = (int64_t)std::max(1, videos[i].w) * (int64_t)std::max(1, videos[i].h);
+        if (area > bestArea) {
+            bestArea = area;
+            best = i;
+        }
+    }
+    if (best >= 0) {
+        mHevcTrack[0] = videos[best].index;
+        mVideoMime[0] = videos[best].mime;
+        videoWidth = videos[best].w;
+        videoHeight = videos[best].h;
+        if (videos[best].dur > 0) mDurationUs = videos[best].dur;
+        mHevcCount = 1;
+        int mate = -1;
+        for (int i = 0; i < (int)videos.size(); i++) {
+            if (i == best) continue;
+            int64_t area = (int64_t)std::max(1, videos[i].w) * (int64_t)std::max(1, videos[i].h);
+            // Stereo mates are near-equal (e.g. dual 4K fisheye). Cover/logo tracks are tiny.
+            if (area * 5 < bestArea || bestArea * 5 < area) continue;
+            if (videos[i].mime != videos[best].mime) continue;
+            mate = i;
+            break;
+        }
+        if (mate >= 0) {
+            mHevcTrack[1] = videos[mate].index;
+            mVideoMime[1] = videos[mate].mime;
+            mHevcCount = 2;
+        }
+    }
+    Log::Write(Log::Level::Error, Fmt("hevcCount=%d tracks=%d,%d audio=%d size=%dx%d durationUs=%lld",
                                       mHevcCount, mHevcTrack[0], mHevcTrack[1], mAudioTrack,
-                                      (long long)mDurationUs.load()));
+                                      videoWidth, videoHeight, (long long)mDurationUs.load()));
     return mHevcCount > 0;
 }
 
@@ -569,7 +617,12 @@ void CPlayer::runStereo(ANativeWindow* leftWin, ANativeWindow* rightWin) {
 
         const int eye = codecs[0] ? 0 : 1;
         if (pendingIdx[eye] < 0) return false;
-        if (!forcePresent && mSync && mSync->inStereoRender.load() && mClockOn.load()) return false;
+        // Single-plane / mono: SurfaceTexture is latched once per frame in UpdateVideoTextures,
+        // so blocking presents on inStereoRender only delays the first picture.
+        if (!forcePresent && mSync && mSync->inStereoRender.load() && mClockOn.load()
+            && codecs[0] && codecs[1]) {
+            return false;
+        }
         if (!mClockOn.load()) {
             mClockT0Us = clockT0ForPts(pendingPts[eye]);
             mClockOn = true;
@@ -605,8 +658,10 @@ void CPlayer::runStereo(ANativeWindow* leftWin, ANativeWindow* rightWin) {
     // earlier PTS is not treated as a second seek.
     int64_t holdReportUs = -1;
     int previewFed[2] = {0, 0};
-    int previewBudget = 1;
+    // AVC often needs several NALs (SPS already in CSD + IDR slices) before the first picture.
+    int previewBudget = (mHevcCount <= 1) ? 8 : 1;
     int previewWait = 0;
+    int64_t waitSamplesSinceUs = NowUs();
 
     int stallRecoverCount = 0;
     // Not static: a previous clip must not leave this thread believing it is still held.
@@ -636,7 +691,7 @@ void CPlayer::runStereo(ANativeWindow* leftWin, ANativeWindow* rightWin) {
             previewPending = true;
             shownDuringHold = false;
             previewFed[0] = previewFed[1] = 0;
-            previewBudget = 1;
+            previewBudget = (mHevcCount <= 1) ? 8 : 1;
             previewWait = 0;
             pendingIdx[0] = -1;
             pendingIdx[1] = -1;
@@ -650,7 +705,7 @@ void CPlayer::runStereo(ANativeWindow* leftWin, ANativeWindow* rightWin) {
         previewPending = true;
         shownDuringHold = false;
         previewFed[0] = previewFed[1] = 0;
-        previewBudget = 1;
+        previewBudget = (mHevcCount <= 1) ? 8 : 1;
         previewWait = 0;
         Log::Write(Log::Level::Info, Fmt("seek to %lld us", (long long)targetUs));
         // clear internal queue states manually since MediaCodec_flush doesn't clear our custom pending buffer refs if they were somehow missed
@@ -856,13 +911,21 @@ void CPlayer::runStereo(ANativeWindow* leftWin, ANativeWindow* rightWin) {
         // One keyframe per eye is enough to show the seek picture. Reading further
         // ate the cushion and started a second 10s prefetch before playback.
         if (previewPending && previewEye >= 0 && previewFed[previewEye] >= previewBudget) {
-            if (++previewWait > 10 && previewBudget < 3) {
+            const int budgetCap = (mHevcCount <= 1) ? 24 : 3;
+            if (++previewWait > 10 && previewBudget < budgetCap) {
                 previewBudget++;
                 previewWait = 0;
             } else {
                 std::this_thread::sleep_for(std::chrono::milliseconds(2));
                 continue;
             }
+        }
+
+        if (!fedSample && NowUs() - waitSamplesSinceUs > 2000000) {
+            Log::Write(Log::Level::Error,
+                       Fmt("waiting for first sample (extractor idle). tracks=%d hold=%d",
+                           mHevcCount, bufferHold ? 1 : 0));
+            waitSamplesSinceUs = NowUs();
         }
 
         ssize_t inIdx = AMediaCodec_dequeueInputBuffer(target, 0);
