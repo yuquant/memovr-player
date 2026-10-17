@@ -1,5 +1,6 @@
 package com.vrcam.osvplayer;
 
+import android.graphics.BitmapFactory;
 import android.util.Log;
 
 import java.io.File;
@@ -120,6 +121,79 @@ public final class Mp4Probe {
         if (w < 16 || h < 16) return false;
         float ratio = w / (float) h;
         return ratio >= SBS_RATIO_MIN && ratio <= SBS_RATIO_MAX;
+    }
+
+    /** Still JPEG / decoded frame: ≈2:1 → SBS ERP VR180, else flat 2D. */
+    public static String modeForAspect(int w, int h) {
+        return isApproxSbsErpAspect(w, h) ? MODE_SBS_ERP_VR180 : MODE_2D;
+    }
+
+    /** Local JPEG: header bounds only (no full decode). */
+    public static String detectJpegMode(String localPath) {
+        if (localPath == null || localPath.isEmpty()) return MODE_2D;
+        File f = new File(localPath);
+        if (!f.isFile()) return MODE_2D;
+        try {
+            BitmapFactory.Options o = new BitmapFactory.Options();
+            o.inJustDecodeBounds = true;
+            BitmapFactory.decodeFile(f.getAbsolutePath(), o);
+            String mode = modeForAspect(o.outWidth, o.outHeight);
+            Log.i(TAG, "jpeg mode=" + mode + " size=" + o.outWidth + "x" + o.outHeight);
+            return mode;
+        } catch (Exception e) {
+            Log.w(TAG, "jpeg detect local failed: " + e.getMessage());
+            return MODE_2D;
+        }
+    }
+
+    /** SMB JPEG: read enough for SOF, then bounds-decode. */
+    public static String detectJpegModeSmb(String smbPath) {
+        if (smbPath == null || smbPath.isEmpty()) return MODE_2D;
+        LocalRangeProxy.ContentSource src = null;
+        try {
+            src = SmbRepository.get().openContentSource(smbPath, false);
+            long len = src.length();
+            if (len < 32) return MODE_2D;
+            // SOF is usually near the start; 512KB covers typical EXIF + tables.
+            int take = (int) Math.min(len, 512 * 1024);
+            byte[] buf = new byte[take];
+            int n = 0;
+            while (n < take) {
+                int r = src.readAt(n, buf, n, take - n);
+                if (r <= 0) break;
+                n += r;
+            }
+            if (n <= 0) return MODE_2D;
+            BitmapFactory.Options o = new BitmapFactory.Options();
+            o.inJustDecodeBounds = true;
+            BitmapFactory.decodeByteArray(buf, 0, n, o);
+            if (o.outWidth <= 0 || o.outHeight <= 0) {
+                // Progressive / late SOF — fall back to a larger read when cheap.
+                if (len > take && len <= 8L * 1024 * 1024) {
+                    byte[] all = new byte[(int) len];
+                    int got = 0;
+                    while (got < all.length) {
+                        int r = src.readAt(got, all, got, all.length - got);
+                        if (r <= 0) break;
+                        got += r;
+                    }
+                    BitmapFactory.decodeByteArray(all, 0, got, o);
+                }
+            }
+            String mode = modeForAspect(o.outWidth, o.outHeight);
+            Log.i(TAG, "jpeg smb mode=" + mode + " size=" + o.outWidth + "x" + o.outHeight);
+            return mode;
+        } catch (Exception e) {
+            Log.w(TAG, "jpeg detect smb failed: " + e.getMessage());
+            return MODE_2D;
+        } finally {
+            if (src != null) {
+                try {
+                    src.close();
+                } catch (Exception ignored) {
+                }
+            }
+        }
     }
 
     /** Rule 1: kfix atom whose payload mentions QooCam / Kandao. */

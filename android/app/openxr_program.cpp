@@ -1580,7 +1580,7 @@ struct OpenXrProgram : IOpenXrProgram {
                     }
                 }
             }
-            Log::Write(Log::Level::Info, "photo browse SBS-ERP-VR180");
+            Log::Write(Log::Level::Info, Fmt("photo browse mode=%s", m_options.VideoMode.c_str()));
             return true;
         }
         m_graphicsPlugin->SetPhotoMode(false);

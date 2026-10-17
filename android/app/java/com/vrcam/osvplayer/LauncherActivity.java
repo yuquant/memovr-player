@@ -1797,7 +1797,7 @@ public class LauncherActivity extends Activity {
         VrActivity.setPlayQueue(entry.isPhoto() ? mLastPhotoPlaylist : mLastOsvPlaylist, entry);
         VrActivity.videoKey = entry.prefsKey();
         if (entry.isPhoto()) {
-            VrActivity.videoMode = entry.videoMode();
+            VrActivity.videoMode = resolveJpegMode(entry);
             startVr(entry.name, -1);
             return;
         }
@@ -1848,6 +1848,13 @@ public class LauncherActivity extends Activity {
         return Mp4Probe.detectMode(entry.path);
     }
 
+    /** JPEG: ≈2:1 → SBS ERP VR180, else flat 2D. */
+    private static String resolveJpegMode(BrowserEntry entry) {
+        if (entry == null || entry.kind != BrowserEntry.Kind.JPG) return Mp4Probe.MODE_2D;
+        if (entry.smb) return Mp4Probe.detectJpegModeSmb(entry.path);
+        return Mp4Probe.detectJpegMode(entry.path);
+    }
+
     private static void applyVideoMode(String nameOrPath) {
         String s = nameOrPath == null ? "" : nameOrPath.toLowerCase(Locale.US);
         if (s.endsWith(".mp4")) {
@@ -1859,7 +1866,12 @@ public class LauncherActivity extends Activity {
                 VrActivity.videoMode = Mp4Probe.MODE_2D;
             }
         } else if (s.endsWith(".jpg") || s.endsWith(".jpeg")) {
-            VrActivity.videoMode = Mp4Probe.MODE_SBS_ERP_VR180;
+            File f = nameOrPath != null ? new File(nameOrPath) : null;
+            if (f != null && f.isFile()) {
+                VrActivity.videoMode = Mp4Probe.detectJpegMode(f.getAbsolutePath());
+            } else if (!Mp4Probe.isProbedMp4Mode(VrActivity.videoMode)) {
+                VrActivity.videoMode = Mp4Probe.MODE_2D;
+            }
         } else {
             VrActivity.videoMode = "190-FISHEYE";
         }

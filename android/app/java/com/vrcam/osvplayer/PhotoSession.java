@@ -185,11 +185,13 @@ final class PhotoSession {
         try {
             int w = bmp.getWidth();
             int h = bmp.getHeight();
+            // Authoritative for browse next/prev: switch SBS ERP vs flat 2D by aspect.
+            VrActivity.videoMode = Mp4Probe.modeForAspect(w, h);
             ByteBuffer buf = ByteBuffer.allocateDirect(w * h * 4);
             bmp.copyPixelsToBuffer(buf);
             buf.rewind();
             VrActivity.nativeSubmitStillImage(w, h, buf);
-            Log.i(TAG, "photo " + w + "x" + h);
+            Log.i(TAG, "photo " + w + "x" + h + " mode=" + VrActivity.videoMode);
         } finally {
             bmp.recycle();
         }

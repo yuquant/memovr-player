@@ -795,8 +795,8 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
         glDeleteShader(uiVert);
         glDeleteShader(uiFrag);
 
-        GLuint apos = (GLuint) glGetAttribLocation(m_program, "aPosition");
-        GLuint atex = (GLuint) glGetAttribLocation(m_program, "aTexCoord");
+        m_apos = (GLuint) glGetAttribLocation(m_program, "aPosition");
+        m_atex = (GLuint) glGetAttribLocation(m_program, "aTexCoord");
         m_videoTexLocation = glGetUniformLocation(m_program, "videoTex");
         m_texMatrixLocation = glGetUniformLocation(m_program, "uTexMatrix");
         m_fisheyeLocation = glGetUniformLocation(m_program, "uFisheye");
@@ -843,15 +843,13 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
         glGenVertexArrays(1, &m_equirectVao);
 
         glGenVertexArrays(1, &m_vao);
-        unsigned int VBO, EBO;
-        glGenBuffers(1, &VBO);
-        glGenBuffers(1, &EBO);
+        glGenBuffers(1, &m_meshVbo);
+        glGenBuffers(1, &m_meshEbo);
         glBindVertexArray(m_vao);
-
-        glBindBuffer(GL_ARRAY_BUFFER, VBO);
-        glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, EBO);
-        glEnableVertexAttribArray(apos);
-        glEnableVertexAttribArray(atex);
+        glBindBuffer(GL_ARRAY_BUFFER, m_meshVbo);
+        glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, m_meshEbo);
+        glEnableVertexAttribArray(m_apos);
+        glEnableVertexAttribArray(m_atex);
 
         if (m_options && (m_options->VideoMode == "SBS-ERP-VR180"
                           || m_options->VideoMode == "200-FISHEYE-TB"
@@ -864,63 +862,7 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
             m_gamma = 1.f;
         }
 
-        if (m_options->VideoMode == "190-FISHEYE" || m_options->VideoMode == "200-FISHEYE-TB") {
-            m_pose = Translation({0.f, 0.f, 0.0f});
-            m_scale = XrVector3f{1.0f, 1.0f, 1.0f};
-            m_disdance = 0.0f;
-            calculateFisheyeAttribute(m_options->VideoMode == "200-FISHEYE-TB" ? 200.f : 190.f);
-            glBufferData(GL_ARRAY_BUFFER, m_vertexCoordData.size() * sizeof(float), m_vertexCoordData.data(), GL_STATIC_DRAW);
-            glBufferData(GL_ELEMENT_ARRAY_BUFFER, m_indices.size() * sizeof(GLuint), m_indices.data(), GL_STATIC_DRAW);
-            glVertexAttribPointer(apos, 3, GL_FLOAT, GL_FALSE, 5 * sizeof(float), (void*)0);
-            glVertexAttribPointer(atex, 2, GL_FLOAT, GL_FALSE, 5 * sizeof(float), (void*)(3 * sizeof(float)));
-        } else if (m_options->VideoMode == "SBS-ERP-VR180") {
-            m_pose = Translation({0.f, 0.f, 0.0f});
-            m_scale = XrVector3f{1.0f, 1.0f, 1.0f};
-            m_disdance = 0.0f;
-            calculateErpVr180Attribute();
-            glBufferData(GL_ARRAY_BUFFER, m_vertexCoordData.size() * sizeof(float), m_vertexCoordData.data(), GL_STATIC_DRAW);
-            glBufferData(GL_ELEMENT_ARRAY_BUFFER, m_indices.size() * sizeof(GLuint), m_indices.data(), GL_STATIC_DRAW);
-            glVertexAttribPointer(apos, 3, GL_FLOAT, GL_FALSE, 5 * sizeof(float), (void*)0);
-            glVertexAttribPointer(atex, 2, GL_FLOAT, GL_FALSE, 5 * sizeof(float), (void*)(3 * sizeof(float)));
-        } else if (m_options->VideoMode == "3D-SBS" || m_options->VideoMode == "3D-OU") {
-            //set pose and scale when video mode is 3D-SBS or 3D-OU
-            m_pose = Translation({0.f, 0.f, -3.0f});
-            XrVector3f scale{1.8, 1.0, 1.0};
-            m_scale = scale;
-            if (m_options->VideoMode == "3D-SBS") {
-                glBufferData(GL_ARRAY_BUFFER, sizeof(VERTICES_COORD), VERTICES_COORD, GL_STATIC_DRAW);
-            } else if (m_options->VideoMode == "3D-OU") {
-                glBufferData(GL_ARRAY_BUFFER, sizeof(VERTICES_COORD_OU), VERTICES_COORD_OU, GL_STATIC_DRAW);
-            }
-            glBufferData(GL_ELEMENT_ARRAY_BUFFER, sizeof(s_indices), s_indices, GL_STATIC_DRAW);
-            glVertexAttribPointer(apos, 3, GL_FLOAT, GL_FALSE, 7 * sizeof(float), (void*)0);
-            glVertexAttribPointer(atex, 2, GL_FLOAT, GL_FALSE, 7 * sizeof(float), (void*)(3 * sizeof(float)));
-        } else if (m_options->VideoMode == "360") {
-            //set pose and scale when video mode is 360
-            m_pose = Translation({0.f, 0.f, 0.0f});
-            XrVector3f scale{1.0, 1.0, 1.0};
-            m_scale = scale;
-
-            calculateAttribute();
-            glBufferData(GL_ARRAY_BUFFER, m_vertexCoordData.size() * sizeof(float), m_vertexCoordData.data(), GL_STATIC_DRAW);
-            glBufferData(GL_ELEMENT_ARRAY_BUFFER, m_indices.size() * sizeof(GLuint), m_indices.data(), GL_STATIC_DRAW);
-            glVertexAttribPointer(apos, 3, GL_FLOAT, GL_FALSE, 5 * sizeof(float), (void*)0);
-            glVertexAttribPointer(atex, 2, GL_FLOAT, GL_FALSE, 5 * sizeof(float), (void*)(3 * sizeof(float)));
-        } else if (m_options->VideoMode == "2D") {
-            m_pose = Translation({0.f, 0.f, -3.0f});
-            m_disdance = -3.0f;
-            XrVector3f scale{1.8, 1.0, 1.0};
-            m_scale = scale;
-            Log::Write(Log::Level::Error, "VideoMode=2D flat panel");
-
-            glBufferData(GL_ARRAY_BUFFER, sizeof(VERTICES_COORD_2D), VERTICES_COORD_2D, GL_STATIC_DRAW);
-            glBufferData(GL_ELEMENT_ARRAY_BUFFER, sizeof(s_indices), s_indices, GL_STATIC_DRAW);
-            glVertexAttribPointer(apos, 3, GL_FLOAT, GL_FALSE, 5 * sizeof(float), (void*)0);
-            glVertexAttribPointer(atex, 2, GL_FLOAT, GL_FALSE, 5 * sizeof(float), (void*)(3 * sizeof(float)));
-        } else {
-            Log::Write(Log::Level::Error,
-                       Fmt("unknown VideoMode=%s — no mesh", m_options->VideoMode.c_str()));
-        }
+        ApplyVideoModeGeometry(0, 0);
 
         glUniform1i(m_videoTexLocation, 0);
         const float identity[16] = {
@@ -1846,6 +1788,84 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
         return v;
     }
 
+    /** ≈2:1 packed still → SBS ERP; otherwise flat panel (matches Mp4Probe JPEG rule). */
+    static bool IsApproxSbsErpAspect(int w, int h) {
+        if (w < 16 || h < 16) return false;
+        const float ratio = w / (float)h;
+        return ratio >= 1.90f && ratio <= 2.12f;
+    }
+
+    /**
+     * Upload VBO/EBO for the current {@code m_options->VideoMode}.
+     * Optional still pixel size tunes the 2D panel aspect when browsing photos.
+     */
+    void ApplyVideoModeGeometry(int stillW, int stillH) {
+        if (!m_options || m_meshVbo == 0 || m_meshEbo == 0) return;
+        glBindVertexArray(m_vao);
+        glBindBuffer(GL_ARRAY_BUFFER, m_meshVbo);
+        glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, m_meshEbo);
+        glEnableVertexAttribArray(m_apos);
+        glEnableVertexAttribArray(m_atex);
+
+        if (m_options->VideoMode == "190-FISHEYE" || m_options->VideoMode == "200-FISHEYE-TB") {
+            m_pose = Translation({0.f, 0.f, 0.0f});
+            m_scale = XrVector3f{1.0f, 1.0f, 1.0f};
+            m_disdance = 0.0f;
+            calculateFisheyeAttribute(m_options->VideoMode == "200-FISHEYE-TB" ? 200.f : 190.f);
+            glBufferData(GL_ARRAY_BUFFER, m_vertexCoordData.size() * sizeof(float), m_vertexCoordData.data(), GL_STATIC_DRAW);
+            glBufferData(GL_ELEMENT_ARRAY_BUFFER, m_indices.size() * sizeof(GLuint), m_indices.data(), GL_STATIC_DRAW);
+            glVertexAttribPointer(m_apos, 3, GL_FLOAT, GL_FALSE, 5 * sizeof(float), (void*)0);
+            glVertexAttribPointer(m_atex, 2, GL_FLOAT, GL_FALSE, 5 * sizeof(float), (void*)(3 * sizeof(float)));
+        } else if (m_options->VideoMode == "SBS-ERP-VR180") {
+            m_pose = Translation({0.f, 0.f, 0.0f});
+            m_scale = XrVector3f{1.0f, 1.0f, 1.0f};
+            m_disdance = 0.0f;
+            calculateErpVr180Attribute();
+            glBufferData(GL_ARRAY_BUFFER, m_vertexCoordData.size() * sizeof(float), m_vertexCoordData.data(), GL_STATIC_DRAW);
+            glBufferData(GL_ELEMENT_ARRAY_BUFFER, m_indices.size() * sizeof(GLuint), m_indices.data(), GL_STATIC_DRAW);
+            glVertexAttribPointer(m_apos, 3, GL_FLOAT, GL_FALSE, 5 * sizeof(float), (void*)0);
+            glVertexAttribPointer(m_atex, 2, GL_FLOAT, GL_FALSE, 5 * sizeof(float), (void*)(3 * sizeof(float)));
+        } else if (m_options->VideoMode == "3D-SBS" || m_options->VideoMode == "3D-OU") {
+            m_pose = Translation({0.f, 0.f, -3.0f});
+            XrVector3f scale{1.8, 1.0, 1.0};
+            m_scale = scale;
+            if (m_options->VideoMode == "3D-SBS") {
+                glBufferData(GL_ARRAY_BUFFER, sizeof(VERTICES_COORD), VERTICES_COORD, GL_STATIC_DRAW);
+            } else {
+                glBufferData(GL_ARRAY_BUFFER, sizeof(VERTICES_COORD_OU), VERTICES_COORD_OU, GL_STATIC_DRAW);
+            }
+            glBufferData(GL_ELEMENT_ARRAY_BUFFER, sizeof(s_indices), s_indices, GL_STATIC_DRAW);
+            glVertexAttribPointer(m_apos, 3, GL_FLOAT, GL_FALSE, 7 * sizeof(float), (void*)0);
+            glVertexAttribPointer(m_atex, 2, GL_FLOAT, GL_FALSE, 7 * sizeof(float), (void*)(3 * sizeof(float)));
+        } else if (m_options->VideoMode == "360") {
+            m_pose = Translation({0.f, 0.f, 0.0f});
+            m_scale = XrVector3f{1.0f, 1.0f, 1.0f};
+            calculateAttribute();
+            glBufferData(GL_ARRAY_BUFFER, m_vertexCoordData.size() * sizeof(float), m_vertexCoordData.data(), GL_STATIC_DRAW);
+            glBufferData(GL_ELEMENT_ARRAY_BUFFER, m_indices.size() * sizeof(GLuint), m_indices.data(), GL_STATIC_DRAW);
+            glVertexAttribPointer(m_apos, 3, GL_FLOAT, GL_FALSE, 5 * sizeof(float), (void*)0);
+            glVertexAttribPointer(m_atex, 2, GL_FLOAT, GL_FALSE, 5 * sizeof(float), (void*)(3 * sizeof(float)));
+        } else if (m_options->VideoMode == "2D") {
+            m_pose = Translation({0.f, 0.f, -3.0f});
+            m_disdance = -3.0f;
+            float aspect = 1.8f;
+            if (stillW >= 16 && stillH >= 16) {
+                aspect = stillW / (float)stillH;
+                if (aspect < 0.5f) aspect = 0.5f;
+                if (aspect > 2.5f) aspect = 2.5f;
+            }
+            m_scale = XrVector3f{aspect, 1.0f, 1.0f};
+            Log::Write(Log::Level::Error, Fmt("VideoMode=2D flat panel aspect=%.2f", aspect));
+            glBufferData(GL_ARRAY_BUFFER, sizeof(VERTICES_COORD_2D), VERTICES_COORD_2D, GL_STATIC_DRAW);
+            glBufferData(GL_ELEMENT_ARRAY_BUFFER, sizeof(s_indices), s_indices, GL_STATIC_DRAW);
+            glVertexAttribPointer(m_apos, 3, GL_FLOAT, GL_FALSE, 5 * sizeof(float), (void*)0);
+            glVertexAttribPointer(m_atex, 2, GL_FLOAT, GL_FALSE, 5 * sizeof(float), (void*)(3 * sizeof(float)));
+        } else {
+            Log::Write(Log::Level::Error,
+                       Fmt("unknown VideoMode=%s — no mesh", m_options->VideoMode.c_str()));
+        }
+    }
+
     void DrainStillUpload() {
         std::vector<uint8_t> rgba;
         int w = 0, h = 0;
@@ -1859,7 +1879,19 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
         glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, rgba.data());
         m_stillReady = true;
         m_photoMode = true;
-        Log::Write(Log::Level::Info, Fmt("still photo %dx%d", w, h));
+        // Switch SBS ERP hemisphere ↔ flat panel when browsing mixed JPEG folders.
+        if (m_options) {
+            const std::string want = IsApproxSbsErpAspect(w, h) ? "SBS-ERP-VR180" : "2D";
+            if (m_options->VideoMode != want) {
+                m_options->VideoMode = want;
+                ApplyVideoModeGeometry(w, h);
+            } else if (want == "2D") {
+                ApplyVideoModeGeometry(w, h);  // refresh panel aspect
+            }
+        }
+        Log::Write(Log::Level::Info,
+                   Fmt("still photo %dx%d mode=%s", w, h,
+                       m_options ? m_options->VideoMode.c_str() : "?"));
     }
 
     void ShiftPhotoViaJni(int delta) {
@@ -2544,6 +2576,10 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
     GLint m_gammaLocation{0};
     GLint m_satLocation{0};
     GLuint m_vao{0};
+    GLuint m_meshVbo{0};
+    GLuint m_meshEbo{0};
+    GLuint m_apos{0};
+    GLuint m_atex{0};
 
     GLuint m_equirectProgram{0};
     GLuint m_equirectVao{0};
