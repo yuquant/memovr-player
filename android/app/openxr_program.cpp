@@ -1603,7 +1603,7 @@ struct OpenXrProgram : IOpenXrProgram {
             Log::Write(Log::Level::Error, "failed to open osv file");
             return false;
         }
-        if (m_options.VideoMode == "190-FISHEYE") {
+        if (m_options.VideoMode == "190-FISHEYE" || m_options.VideoMode == "200-FISHEYE-TB") {
             OsvStabStart(m_options.Vm, m_options.Activity, m_player->getDurationUs());
         }
         if (JNIEnv* env = GetJniEnv()) {

@@ -8,8 +8,10 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <mutex>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -1071,6 +1073,298 @@ void savePose(JniIo& io, StabState& st) {
     Log::Write(Log::Level::Info, Fmt("osv stab pose cached frames=%d", n));
 }
 
+float infoFloat(const std::string& info, const char* key, float def) {
+    std::string token = std::string(key) + "=";
+    auto p = info.find(token);
+    if (p == std::string::npos) return def;
+    const char* s = info.c_str() + p + token.size();
+    char* end = nullptr;
+    float v = std::strtof(s, &end);
+    return end == s ? def : v;
+}
+
+std::string kvName(const uint8_t* p) {
+    size_t n = 0;
+    while (n < 32 && p[n]) n++;
+    return std::string(reinterpret_cast<const char*>(p), n);
+}
+
+struct KdImu {
+    double t = 0;
+    float gyr[3]{};
+    float acc[3]{};
+};
+
+struct DQuat {
+    double w = 1, x = 0, y = 0, z = 0;
+};
+
+DQuat dqMul(DQuat a, DQuat b) {
+    return {a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z, a.w * b.x + a.x * b.w + a.y * b.z - a.z * b.y,
+            a.w * b.y - a.x * b.z + a.y * b.w + a.z * b.x, a.w * b.z + a.x * b.y - a.y * b.x + a.z * b.w};
+}
+
+DQuat dqNorm(DQuat a) {
+    double n = std::sqrt(a.w * a.w + a.x * a.x + a.y * a.y + a.z * a.z);
+    if (n < 1e-300) return {};
+    return {a.w / n, a.x / n, a.y / n, a.z / n};
+}
+
+DQuat dqFromRotvec(double x, double y, double z) {
+    double a = std::sqrt(x * x + y * y + z * z);
+    if (a < 1e-15) return {};
+    double s = std::sin(a * 0.5) / a;
+    return {std::cos(a * 0.5), x * s, y * s, z * s};
+}
+
+void dqRotate(DQuat q, double x, double y, double z, double& ox, double& oy, double& oz) {
+    DQuat p{0, x, y, z};
+    DQuat c{q.w, -q.x, -q.y, -q.z};
+    DQuat r = dqMul(dqMul(q, p), c);
+    ox = r.x;
+    oy = r.y;
+    oz = r.z;
+}
+
+DQuat tiltTowardUp(double x, double y, double z, double gain) {
+    double n = std::sqrt(x * x + y * y + z * z);
+    if (n < 1e-9) return {};
+    double fx = x / n, fy = y / n, fz = z / n;
+    double ax = fy, ay = -fx;
+    double s = std::sqrt(ax * ax + ay * ay);
+    if (s < 1e-12) return {};
+    double ang = std::acos(std::min(1.0, std::max(-1.0, fz))) * gain;
+    return dqFromRotvec(ax / s * ang, ay / s * ang, 0);
+}
+
+struct KvPick {
+    bool* hdr = nullptr;
+    std::string* info = nullptr;
+    std::vector<uint64_t>* pts = nullptr;
+    std::vector<uint8_t>* imu = nullptr;
+    std::vector<uint8_t>* exp = nullptr;
+};
+
+void kvScan(const std::vector<uint8_t>& box, KvPick pick) {
+    if (box.size() < 4) return;
+    uint32_t n = 0;
+    std::memcpy(&n, box.data(), 4);
+    size_t off = 4;
+    for (uint32_t i = 0; i < n; i++) {
+        if (off + 44 > box.size()) return;
+        std::string name = kvName(box.data() + off);
+        std::string ty = kvName(box.data() + off + 32);
+        uint32_t count = 0;
+        std::memcpy(&count, box.data() + off + 40, 4);
+        off += 44;
+        int es = 1;
+        if (ty == "U16" || ty == "S16") es = 2;
+        else if (ty == "U32" || ty == "S32" || ty == "FLOAT") es = 4;
+        else if (ty == "U64" || ty == "S64" || ty == "DOUBLE") es = 8;
+        size_t len = (size_t)count * (size_t)es;
+        if (off + len > box.size()) return;
+        const uint8_t* data = box.data() + off;
+        if (pick.hdr && name == "HDR" && ty == "U8" && len >= 1) *pick.hdr = data[0] != 0;
+        if (pick.info && name == "INFO") {
+            size_t z = 0;
+            while (z < len && data[z]) z++;
+            pick.info->assign(reinterpret_cast<const char*>(data), z);
+        }
+        if (pick.pts && name == "PTS" && len >= 8) {
+            pick.pts->resize(len / 8);
+            std::memcpy(pick.pts->data(), data, pick.pts->size() * 8);
+        }
+        if (pick.imu && name == "IMU") pick.imu->assign(data, data + len);
+        if (pick.exp && name == "EXP") pick.exp->assign(data, data + len);
+        off += len;
+    }
+}
+
+Quat quatAtTime(const std::vector<double>& ts, const std::vector<Quat>& qs, double t) {
+    int n = (int)ts.size();
+    if (n <= 0) return qId();
+    if (t <= ts[0]) return qs[0];
+    if (t >= ts[n - 1]) return qs[n - 1];
+    int lo = 0, hi = n - 1;
+    while (lo + 1 < hi) {
+        int mid = (lo + hi) / 2;
+        if (ts[mid] <= t) lo = mid;
+        else hi = mid;
+    }
+    double span = ts[hi] - ts[lo];
+    float f = span > 0 ? (float)((t - ts[lo]) / span) : 0.f;
+    if (f < 0.f) f = 0.f;
+    if (f > 1.f) f = 1.f;
+    return qSlerp(qs[lo], qs[hi], f);
+}
+
+bool loadKandao(StabState& st, JniIo& io, int64_t kfixAt, int64_t kfixLen, int64_t kvarAt, int64_t kvarLen) {
+    if (kfixLen < 4 || kvarLen < 4 || kfixLen > 4 * 1024 * 1024 || kvarLen > 128 * 1024 * 1024) return false;
+    std::vector<uint8_t> kfix((size_t)kfixLen), kvar((size_t)kvarLen);
+    if (!st.readExact(io, kfixAt, kfix.data(), (int)kfix.size(), false)) return false;
+    if (!st.readExact(io, kvarAt, kvar.data(), (int)kvar.size(), false)) return false;
+
+    bool hdr = false;
+    std::string info;
+    std::vector<uint64_t> pts;
+    std::vector<uint8_t> imuBytes, expBytes;
+    KvPick fixPick;
+    fixPick.hdr = &hdr;
+    kvScan(kfix, fixPick);
+    KvPick varPick;
+    varPick.info = &info;
+    varPick.pts = &pts;
+    varPick.imu = &imuBytes;
+    varPick.exp = &expBytes;
+    kvScan(kvar, varPick);
+
+    float gRange = infoFloat(info, "V_G_RANGE", 2000.f);
+    float aRange = infoFloat(info, "V_A_RANGE", 16.f);
+    if (!(gRange > 1.f && gRange < 20000.f)) gRange = 2000.f;
+    if (!(aRange > 0.1f && aRange < 128.f)) aRange = 16.f;
+    const float gs = gRange / 32768.f;
+    const float as_ = aRange / 32768.f;
+    std::vector<KdImu> imu;
+    imu.reserve(imuBytes.size() / 20);
+    for (size_t i = 0; i + 20 <= imuBytes.size(); i += 20) {
+        const uint8_t* c = imuBytes.data() + i;
+        uint64_t tus = 0;
+        std::memcpy(&tus, c, 8);
+        auto i16at = [&](int o) -> float {
+            int16_t v = 0;
+            std::memcpy(&v, c + o, 2);
+            return (float)v;
+        };
+        KdImu s;
+        s.t = (double)tus * 1e-6;
+        s.gyr[0] = i16at(8) * gs;
+        s.gyr[1] = i16at(10) * gs;
+        s.gyr[2] = i16at(12) * gs;
+        s.acc[0] = i16at(14) * as_;
+        s.acc[1] = i16at(16) * as_;
+        s.acc[2] = i16at(18) * as_;
+        imu.push_back(s);
+    }
+    std::vector<float> shutter;
+    shutter.reserve(expBytes.size() / 8);
+    for (size_t i = 0; i + 8 <= expBytes.size(); i += 8) {
+        uint32_t us = 0;
+        std::memcpy(&us, expBytes.data() + i + 4, 4);
+        shutter.push_back((float)us * 1e-6f);
+    }
+    if (imu.size() < 16 || pts.empty()) {
+        Log::Write(Log::Level::Info, Fmt("kandao stab: no motion imu=%d pts=%d", (int)imu.size(), (int)pts.size()));
+        return false;
+    }
+
+    const double deg = 3.14159265358979323846 / 180.0;
+    double bsum[3] = {};
+    int nb = 0;
+    for (const auto& s : imu) {
+        double wm = std::sqrt((double)s.gyr[0] * s.gyr[0] + (double)s.gyr[1] * s.gyr[1] + (double)s.gyr[2] * s.gyr[2]);
+        double am = std::sqrt((double)s.acc[0] * s.acc[0] + (double)s.acc[1] * s.acc[1] + (double)s.acc[2] * s.acc[2]);
+        if (wm < 3.0 && am > 0.85 && am < 1.15) {
+            bsum[0] += s.gyr[0] * deg;
+            bsum[1] += s.gyr[1] * deg;
+            bsum[2] += s.gyr[2] * deg;
+            nb++;
+        }
+    }
+    double bias[3] = {};
+    if (nb >= 200) {
+        bias[0] = bsum[0] / nb;
+        bias[1] = bsum[1] / nb;
+        bias[2] = bsum[2] / nb;
+    }
+
+    const int nImu = (int)imu.size();
+    std::vector<double> ts(nImu);
+    for (int k = 0; k < nImu; k++) ts[k] = imu[k].t;
+    auto stepAt = [&](int k) -> DQuat {
+        double dt = ts[k + 1] - ts[k];
+        if (dt < 0) dt = 0;
+        if (dt > 0.05) dt = 0.05;
+        double w0[3], w1[3];
+        for (int a = 0; a < 3; a++) {
+            w0[a] = imu[k].gyr[a] * deg - bias[a];
+            w1[a] = imu[k + 1].gyr[a] * deg - bias[a];
+        }
+        return dqFromRotvec((w0[0] + w1[0]) * 0.5 * dt, (w0[1] + w1[1]) * 0.5 * dt, (w0[2] + w1[2]) * 0.5 * dt);
+    };
+    DQuat q{};
+    double gsum[3] = {};
+    for (int k = 0; k < nImu; k++) {
+        double ox, oy, oz;
+        dqRotate(q, imu[k].acc[0], imu[k].acc[1], imu[k].acc[2], ox, oy, oz);
+        gsum[0] += ox;
+        gsum[1] += oy;
+        gsum[2] += oz;
+        if (k + 1 < nImu) q = dqNorm(dqMul(q, stepAt(k)));
+    }
+    q = tiltTowardUp(gsum[0], gsum[1], gsum[2], 1.0);
+    const double tau = 100.0;
+    const double lpTau = 2.0;
+    std::vector<Quat> stream(nImu);
+    double lp[3] = {0, 0, 1};
+    for (int k = 0; k < nImu; k++) {
+        stream[k] = qNorm(Quat{(float)q.w, (float)q.x, (float)q.y, (float)q.z});
+        if (k + 1 >= nImu) break;
+        double dt = ts[k + 1] - ts[k];
+        if (dt < 0) dt = 0;
+        if (dt > 0.05) dt = 0.05;
+        q = dqNorm(dqMul(q, stepAt(k)));
+        double ox, oy, oz;
+        dqRotate(q, imu[k + 1].acc[0], imu[k + 1].acc[1], imu[k + 1].acc[2], ox, oy, oz);
+        double kf = dt / lpTau;
+        if (kf > 1) kf = 1;
+        lp[0] += (ox - lp[0]) * kf;
+        lp[1] += (oy - lp[1]) * kf;
+        lp[2] += (oz - lp[2]) * kf;
+        double g = dt / tau;
+        if (g > 1) g = 1;
+        q = dqNorm(dqMul(tiltTowardUp(lp[0], lp[1], lp[2], g), q));
+    }
+
+    int nFrames = (int)pts.size();
+    if (nFrames < 1) return false;
+    if (nFrames > 500000) nFrames = 500000;
+    int64_t dur = st.durationUs.load();
+    float fps = 30.f;
+    if (dur > 0) fps = std::min(240.f, std::max(1.f, (float)nFrames * 1e6f / (float)dur));
+    else {
+        float vf = infoFloat(info, "V_FPS", 30.f);
+        if (vf >= 1.f && vf <= 240.f) fps = vf;
+    }
+    st.fps = fps;
+    st.readoutS = hdr ? 0.0246f : 0.0194f;
+    const double readout = (double)st.readoutS;
+    const double latency = hdr ? 0.008 : 0.0046;
+    const double frameDur = 1.0 / (double)fps;
+    const int last = (int)pts.size() - 1;
+    st.raw.assign(nFrames, {});
+    {
+        std::lock_guard<std::mutex> g(st.matMu);
+        st.mats.assign(nFrames, {});
+        st.frameCount.store(nFrames);
+    }
+    std::memset(st.basis, 0, sizeof(st.basis));
+    st.basis[0] = st.basis[4] = st.basis[8] = 1.f;
+    for (int i = 0; i < nFrames; i++) {
+        int pi = i < (int)pts.size() ? i : last;
+        double shutterS = 0;
+        if (!shutter.empty()) shutterS = shutter[pi < (int)shutter.size() ? pi : (int)shutter.size() - 1];
+        double tc = (double)pts[pi] * 1e-6 + readout * 0.5 - shutterS * 0.5 + latency;
+        if (i >= (int)pts.size()) tc += (i - last) * frameDur;
+        st.raw[i].q = quatAtTime(ts, stream, tc);
+        st.raw[i].has = true;
+    }
+    st.loaded = nFrames;
+    st.recomputeAll();
+    Log::Write(Log::Level::Info,
+               Fmt("kandao stab frames=%d imu=%d hdr=%d restBias=%d fps=%.2f", nFrames, nImu, hdr ? 1 : 0, nb, fps));
+    return st.fullDone;
+}
+
 void runStab(const std::shared_ptr<StabState>& st) {
     struct OpenGuard {
         StabState* s;
@@ -1108,17 +1402,34 @@ void runStab(const std::shared_ptr<StabState>& st) {
     int64_t fileSize = (int64_t)fileLen;
     int64_t pos = 0;
     int64_t moovAt = -1, moovSize = 0;
+    int64_t kfixAt = -1, kfixLen = 0, kvarAt = -1, kvarLen = 0;
     while (pos + 8 <= fileSize && !st->stop.load()) {
         int64_t sz = 0;
         char tag[4];
         int header = 8;
+        int64_t prev = pos;
         if (!st->readBox(io, pos, fileSize, sz, tag, header, false)) break;
         if (std::memcmp(tag, "moov", 4) == 0) {
             moovAt = pos;
             moovSize = sz;
-            break;
+        } else if (std::memcmp(tag, "kfix", 4) == 0) {
+            kfixAt = pos + header;
+            kfixLen = sz - header;
+        } else if (std::memcmp(tag, "kvar", 4) == 0) {
+            kvarAt = pos + header;
+            kvarLen = sz - header;
         }
         pos += sz;
+        if (pos <= prev) break;
+    }
+    if (kfixAt >= 0 && kvarAt >= 0) {
+        if (loadKandao(*st, io, kfixAt, kfixLen, kvarAt, kvarLen)) {
+            savePose(io, *st);
+            st->openingReady.store(true);
+            while (!st->stop.load()) std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        }
+        io.detach();
+        return;
     }
     if (moovAt < 0 || moovSize <= 8 || moovSize > 64 * 1024 * 1024) {
         Log::Write(Log::Level::Info, "osv stab: moov not found");

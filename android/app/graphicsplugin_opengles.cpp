@@ -1301,7 +1301,7 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
             if (m_stabOnLoc >= 0) {
                 float stab[16];
                 bool stabOn = false;
-                if (fisheye && !tbFish && m_player) {
+                if (fisheye && m_player) {
                     const int64_t shown = m_player->getPositionUs();
                     const int64_t queued = m_player->getSeekTargetUs();
                     const int64_t prefetch = m_pendingSeekTargetUs >= 0 ? m_pendingSeekTargetUs
