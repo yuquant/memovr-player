@@ -347,6 +347,31 @@ public final class SmbRepository {
         return out;
     }
 
+    /**
+     * Delete a file or directory under an SMB share.
+     * {@code smbPath} is {@code share/rel/path}; share root itself cannot be deleted.
+     */
+    public void delete(String smbPath, boolean directory) throws IOException {
+        Parsed p = parse(smbPath);
+        String relative = p.relative == null ? "" : p.relative.trim();
+        if (relative.isEmpty()) {
+            throw new IOException("不能删除共享根目录");
+        }
+        String filePath = normalizeDir(relative);
+        if (filePath.isEmpty()) {
+            throw new IOException("不能删除共享根目录");
+        }
+        synchronized (lock) {
+            ensureSession();
+            DiskShare share = openShare(p.share);
+            if (directory) {
+                share.rmdir(filePath, true);
+            } else {
+                share.rm(filePath);
+            }
+        }
+    }
+
     /** Single-pipe open for thumbnails / full download (no background expand). */
     public LocalRangeProxy.ContentSource openContentSource(String smbPath) throws IOException {
         return openContentSource(smbPath, false);

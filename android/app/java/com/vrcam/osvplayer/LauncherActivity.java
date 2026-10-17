@@ -32,6 +32,7 @@ import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
+import android.widget.PopupWindow;
 import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
@@ -39,8 +40,10 @@ import android.widget.Toast;
 import java.io.File;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
@@ -58,6 +61,9 @@ public class LauncherActivity extends Activity {
     private Button mTabLocal;
     private Button mTabSmb;
     private Button mAddHostBtn;
+    private Button mSelectBtn;
+    private Button mDeleteBtn;
+    private Button mCancelSelectBtn;
 
     private int mMode = MODE_LOCAL;
     private File mLocalDir;
@@ -74,6 +80,10 @@ public class LauncherActivity extends Activity {
     private final List<BrowserEntry> mLastOsvPlaylist = new ArrayList<>();
     /** .jpg entries from the last directory listing. */
     private final List<BrowserEntry> mLastPhotoPlaylist = new ArrayList<>();
+    /** Current folder listing (for multi-select delete). */
+    private final List<BrowserEntry> mVisibleEntries = new ArrayList<>();
+    private boolean mSelecting;
+    private final Set<String> mSelectedPaths = new LinkedHashSet<>();
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -139,6 +149,27 @@ public class LauncherActivity extends Activity {
         refresh.setLayoutParams(toolbarButtonLp(true));
         refresh.setOnClickListener(v -> reload());
         pathRow.addView(refresh);
+
+        mSelectBtn = makeButton("选择", 0xFF3C4043);
+        compactToolbarButton(mSelectBtn);
+        mSelectBtn.setLayoutParams(toolbarButtonLp(true));
+        mSelectBtn.setVisibility(View.GONE);
+        mSelectBtn.setOnClickListener(v -> enterSelectMode());
+        pathRow.addView(mSelectBtn);
+
+        mDeleteBtn = makeButton("删除", 0xFFD93025);
+        compactToolbarButton(mDeleteBtn);
+        mDeleteBtn.setLayoutParams(toolbarButtonLp(true));
+        mDeleteBtn.setVisibility(View.GONE);
+        mDeleteBtn.setOnClickListener(v -> confirmDeleteSelected());
+        pathRow.addView(mDeleteBtn);
+
+        mCancelSelectBtn = makeButton("取消", 0xFF3C4043);
+        compactToolbarButton(mCancelSelectBtn);
+        mCancelSelectBtn.setLayoutParams(toolbarButtonLp(true));
+        mCancelSelectBtn.setVisibility(View.GONE);
+        mCancelSelectBtn.setOnClickListener(v -> exitSelectMode(true));
+        pathRow.addView(mCancelSelectBtn);
 
         mAddHostBtn = makeButton("添加", 0xFF3C4043);
         compactToolbarButton(mAddHostBtn);
@@ -328,6 +359,7 @@ public class LauncherActivity extends Activity {
     }
 
     private void setMode(int mode) {
+        exitSelectMode(false);
         mMode = mode;
         styleTab(mTabLocal, mode == MODE_LOCAL);
         styleTab(mTabSmb, mode == MODE_SMB);
@@ -489,6 +521,7 @@ public class LauncherActivity extends Activity {
     }
 
     private void goUp() {
+        exitSelectMode(false);
         if (mMode == MODE_LOCAL) {
             File root = Environment.getExternalStorageDirectory();
             File parent = mLocalDir != null ? mLocalDir.getParentFile() : null;
@@ -549,6 +582,10 @@ public class LauncherActivity extends Activity {
      * (While playing, native B already returns to this launcher via VrActivity.)
      */
     private void handleBackNavigation() {
+        if (mSelecting) {
+            exitSelectMode(true);
+            return;
+        }
         if (isBrowserRoot()) {
             confirmExitApp();
         } else {
@@ -887,12 +924,16 @@ public class LauncherActivity extends Activity {
                     String hint = "未发现 SMB 主机。若开着 Clash：请开启「绕过局域网/私有地址」，"
                             + "或对本应用直连；也可点「添加」手动输入 IP";
                     mStatus.setText(hint);
+                    mVisibleEntries.clear();
+                    mSelectedPaths.clear();
+                    mSelecting = false;
                     mFileList.removeAllViews();
                     TextView empty = new TextView(this);
                     empty.setText(hint);
                     empty.setTextColor(0xFF9AA0A6);
                     empty.setTextSize(14);
                     mFileList.addView(empty);
+                    updateManageButtons();
                 } else {
                     showEntries(entries, String.format(Locale.CHINA, "发现 %d 台 SMB 主机", entries.size()));
                 }
@@ -901,14 +942,26 @@ public class LauncherActivity extends Activity {
     }
 
     private void showEntries(List<BrowserEntry> entries, String status) {
+        mVisibleEntries.clear();
+        if (entries != null) mVisibleEntries.addAll(entries);
+        // Drop selections that are no longer listed
+        if (!mSelectedPaths.isEmpty()) {
+            Set<String> keep = new LinkedHashSet<>();
+            for (BrowserEntry e : mVisibleEntries) {
+                if (mSelectedPaths.contains(e.path)) keep.add(e.path);
+            }
+            mSelectedPaths.clear();
+            mSelectedPaths.addAll(keep);
+        }
         mStatus.setText(status);
         mFileList.removeAllViews();
-        if (entries.isEmpty()) {
+        if (entries == null || entries.isEmpty()) {
             TextView empty = new TextView(this);
             empty.setText("此目录下没有文件夹、视频或 jpg");
             empty.setTextColor(0xFF9AA0A6);
             empty.setTextSize(15);
             mFileList.addView(empty);
+            updateManageButtons();
             return;
         }
         // Newest-first for folder/file listings; keep host/share order from source
@@ -956,6 +1009,7 @@ public class LauncherActivity extends Activity {
             row.addView(cell);
             if (!e.isDir() && !e.smb) mThumbs.prefetchLocal(e);
         }
+        updateManageButtons();
     }
 
     private int gridIconSize() {
@@ -1061,9 +1115,13 @@ public class LauncherActivity extends Activity {
         cell.setOrientation(LinearLayout.VERTICAL);
         cell.setGravity(Gravity.CENTER_HORIZONTAL);
         cell.setPadding(dp(6), dp(6), dp(6), dp(6));
+        boolean selected = mSelecting && canDeleteEntry(entry) && mSelectedPaths.contains(entry.path);
         GradientDrawable bg = new GradientDrawable();
-        bg.setColor(0xFF1E1E28);
+        bg.setColor(selected ? 0xFF243447 : 0xFF1E1E28);
         bg.setCornerRadius(dp(12));
+        if (selected) {
+            bg.setStroke(dp(2), 0xFF8AB4F8);
+        }
         cell.setBackground(bg);
 
         ImageView thumb = new ImageView(this);
@@ -1097,7 +1155,16 @@ public class LauncherActivity extends Activity {
             shareIcon.setBackground(ph);
             cell.addView(shareIcon);
         } else if (entry.isDir()) {
-            cell.addView(makeFolderMosaic(entry, iconPx));
+            FrameLayout thumbWrap = new FrameLayout(this);
+            thumbWrap.setLayoutParams(new LinearLayout.LayoutParams(iconPx, iconPx));
+            View mosaic = makeFolderMosaic(entry, iconPx);
+            mosaic.setLayoutParams(new FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+            thumbWrap.addView(mosaic);
+            if (!mSelecting) {
+                addOverflowMenuButton(thumbWrap, entry);
+            }
+            cell.addView(thumbWrap);
         } else {
             FrameLayout thumbWrap = new FrameLayout(this);
             thumbWrap.setLayoutParams(new LinearLayout.LayoutParams(iconPx, iconPx));
@@ -1137,29 +1204,11 @@ public class LauncherActivity extends Activity {
                     thumbWrap.addView(fill, fp);
                 }
             }
-            // Favorite badge: always shown on .osv tiles; tap toggles without opening video.
-            TextView favBadge = new TextView(this);
-            boolean isFav = VideoPrefs.isFavorite(this, prefsKey);
-            favBadge.setText(isFav ? "★" : "☆");
-            favBadge.setTextColor(isFav ? 0xFFFFD54F : 0xCCFFFFFF);
-            favBadge.setTextSize(22);
-            favBadge.setGravity(Gravity.CENTER);
-            favBadge.setPadding(dp(6), dp(2), dp(6), dp(2));
-            GradientDrawable favBg = new GradientDrawable();
-            favBg.setColor(0x66000000);
-            favBg.setCornerRadius(dp(10));
-            favBadge.setBackground(favBg);
-            FrameLayout.LayoutParams favLp = new FrameLayout.LayoutParams(
-                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-            favLp.gravity = Gravity.TOP | Gravity.END;
-            favLp.setMargins(0, dp(4), dp(4), 0);
-            favBadge.setLayoutParams(favLp);
-            favBadge.setOnClickListener(v -> {
-                boolean now = VideoPrefs.toggleFavorite(this, prefsKey);
-                favBadge.setText(now ? "★" : "☆");
-                favBadge.setTextColor(now ? 0xFFFFD54F : 0xCCFFFFFF);
-            });
-            thumbWrap.addView(favBadge);
+            // Heart (top-left) + overflow ⋮ (top-right); hidden while multi-selecting.
+            if (!mSelecting) {
+                addFavoriteHeart(thumbWrap, prefsKey);
+                addOverflowMenuButton(thumbWrap, entry);
+            }
             cell.addView(thumbWrap);
         }
 
@@ -1196,7 +1245,47 @@ public class LauncherActivity extends Activity {
         meta.setPadding(0, dp(2), 0, 0);
         cell.addView(meta);
 
+        if (mSelecting && canDeleteEntry(entry)) {
+            TextView check = new TextView(this);
+            boolean on = mSelectedPaths.contains(entry.path);
+            check.setText(on ? "✓" : "○");
+            check.setTextColor(on ? 0xFF8AB4F8 : 0xCCFFFFFF);
+            check.setTextSize(18);
+            check.setGravity(Gravity.CENTER);
+            check.setPadding(dp(4), dp(2), dp(4), dp(2));
+            GradientDrawable checkBg = new GradientDrawable();
+            checkBg.setColor(0x99000000);
+            checkBg.setCornerRadius(dp(10));
+            check.setBackground(checkBg);
+            // Overlay on first child when possible; otherwise append under meta.
+            if (cell.getChildCount() > 0 && cell.getChildAt(0) instanceof FrameLayout) {
+                FrameLayout wrap = (FrameLayout) cell.getChildAt(0);
+                FrameLayout.LayoutParams clp = new FrameLayout.LayoutParams(
+                        ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                clp.gravity = Gravity.TOP | Gravity.START;
+                clp.setMargins(dp(4), dp(4), 0, 0);
+                wrap.addView(check, clp);
+            } else if (cell.getChildCount() > 0) {
+                View first = cell.getChildAt(0);
+                cell.removeViewAt(0);
+                FrameLayout wrap = new FrameLayout(this);
+                wrap.setLayoutParams(new LinearLayout.LayoutParams(iconPx, iconPx));
+                wrap.addView(first, new FrameLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+                FrameLayout.LayoutParams clp = new FrameLayout.LayoutParams(
+                        ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                clp.gravity = Gravity.TOP | Gravity.START;
+                clp.setMargins(dp(4), dp(4), 0, 0);
+                wrap.addView(check, clp);
+                cell.addView(wrap, 0);
+            }
+        }
+
         cell.setOnClickListener(v -> {
+            if (mSelecting) {
+                if (canDeleteEntry(entry)) toggleSelection(entry);
+                return;
+            }
             if (entry.kind == BrowserEntry.Kind.HOST) {
                 openSmbHost(entry.path);
             } else if (entry.kind == BrowserEntry.Kind.SHARE) {
@@ -1204,6 +1293,7 @@ public class LauncherActivity extends Activity {
                 saveBrowseState();
                 reload();
             } else if (entry.isDir()) {
+                exitSelectMode(false);
                 if (entry.smb) {
                     mSmbPath = entry.path;
                 } else {
@@ -1216,6 +1306,326 @@ public class LauncherActivity extends Activity {
             }
         });
         return cell;
+    }
+
+    /** Outline / filled heart on media thumbs; same path size for both states. */
+    private void addFavoriteHeart(FrameLayout thumbWrap, String prefsKey) {
+        ImageView fav = new ImageView(this);
+        int size = dp(22);
+        boolean isFav = VideoPrefs.isFavorite(this, prefsKey);
+        fav.setImageDrawable(heartDrawable(isFav));
+        fav.setPadding(dp(4), dp(4), dp(4), dp(4));
+        FrameLayout.LayoutParams favLp = new FrameLayout.LayoutParams(size + dp(8), size + dp(8));
+        favLp.gravity = Gravity.TOP | Gravity.START;
+        favLp.setMargins(dp(0), dp(0), 0, 0);
+        fav.setLayoutParams(favLp);
+        fav.setOnClickListener(v -> {
+            boolean now = VideoPrefs.toggleFavorite(this, prefsKey);
+            fav.setImageDrawable(heartDrawable(now));
+        });
+        thumbWrap.addView(fav);
+    }
+
+    /** Same geometry for filled (red) and stroked (white) so sizes match. */
+    private Drawable heartDrawable(boolean favorited) {
+        final int color = favorited ? 0xFFE53935 : 0xE6FFFFFF;
+        final boolean fill = favorited;
+        final float stroke = dp(2);
+        return new Drawable() {
+            private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+            private final Path path = new Path();
+
+            @Override
+            public void draw(Canvas canvas) {
+                float w = getBounds().width();
+                float h = getBounds().height();
+                if (w <= 0 || h <= 0) return;
+                float pad = stroke;
+                float l = pad, t = pad, r = w - pad, b = h - pad;
+                float cx = (l + r) * 0.5f;
+                path.reset();
+                // Identical heart outline for both states.
+                path.moveTo(cx, b * 0.92f);
+                path.cubicTo(l + (r - l) * 0.05f, t + (b - t) * 0.55f,
+                        l - (r - l) * 0.05f, t + (b - t) * 0.08f,
+                        cx, t + (b - t) * 0.28f);
+                path.cubicTo(r + (r - l) * 0.05f, t + (b - t) * 0.08f,
+                        r - (r - l) * 0.05f, t + (b - t) * 0.55f,
+                        cx, b * 0.92f);
+                path.close();
+                paint.setColor(color);
+                paint.setStrokeWidth(stroke);
+                paint.setStrokeJoin(Paint.Join.ROUND);
+                paint.setStrokeCap(Paint.Cap.ROUND);
+                if (fill) {
+                    paint.setStyle(Paint.Style.FILL);
+                    canvas.drawPath(path, paint);
+                } else {
+                    paint.setStyle(Paint.Style.STROKE);
+                    canvas.drawPath(path, paint);
+                }
+            }
+
+            @Override
+            public void setAlpha(int alpha) {
+                paint.setAlpha(alpha);
+            }
+
+            @Override
+            public void setColorFilter(ColorFilter colorFilter) {
+                paint.setColorFilter(colorFilter);
+            }
+
+            @Override
+            public int getOpacity() {
+                return PixelFormat.TRANSLUCENT;
+            }
+
+            @Override
+            public int getIntrinsicWidth() {
+                return dp(22);
+            }
+
+            @Override
+            public int getIntrinsicHeight() {
+                return dp(22);
+            }
+        };
+    }
+
+    /** Vertical ⋮ on top-right; opens a menu with Delete. */
+    private void addOverflowMenuButton(FrameLayout thumbWrap, BrowserEntry entry) {
+        if (!canDeleteEntry(entry)) return;
+        TextView more = new TextView(this);
+        more.setText("⋮");
+        more.setTextColor(0xE6FFFFFF);
+        more.setTextSize(22);
+        more.setGravity(Gravity.CENTER);
+        more.setPadding(dp(8), dp(2), dp(6), dp(4));
+        more.setBackground(null);
+        more.setShadowLayer(3f, 0f, 1f, 0x99000000);
+        FrameLayout.LayoutParams moreLp = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        moreLp.gravity = Gravity.TOP | Gravity.END;
+        moreLp.setMargins(0, dp(0), dp(0), 0);
+        more.setLayoutParams(moreLp);
+        more.setOnClickListener(v -> showEntryOverflowMenu(v, entry));
+        thumbWrap.addView(more);
+    }
+
+    /** Dark popup matching browser chrome (0xFF101018), not the system light menu. */
+    private void showEntryOverflowMenu(View anchor, BrowserEntry entry) {
+        TextView item = new TextView(this);
+        item.setText("删除");
+        item.setTextColor(0xFFE8EAED);
+        item.setTextSize(12);
+        item.setGravity(Gravity.CENTER);
+        item.setPadding(dp(18), dp(10), dp(18), dp(10));
+        item.setMinWidth(dp(72));
+
+        GradientDrawable panel = new GradientDrawable();
+        panel.setColor(0xFF101018);
+        panel.setCornerRadius(dp(8));
+        panel.setStroke(dp(1), 0xFF2A2A36);
+        item.setBackground(panel);
+
+        final PopupWindow popup = new PopupWindow(item,
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, true);
+        popup.setOutsideTouchable(true);
+        popup.setElevation(dp(6));
+        item.setOnClickListener(v -> {
+            popup.dismiss();
+            confirmDeleteOne(entry);
+        });
+        // Below the ⋮ anchor, aligned to its end edge.
+        popup.showAsDropDown(anchor, 0, dp(2), Gravity.END);
+    }
+
+    /** Folders / media tiles can be deleted; hosts and shares cannot. */
+    private static boolean canDeleteEntry(BrowserEntry e) {
+        return e != null && (e.kind == BrowserEntry.Kind.DIR || e.isVideo() || e.isPhoto());
+    }
+
+    private boolean hasDeletableEntries() {
+        for (BrowserEntry e : mVisibleEntries) {
+            if (canDeleteEntry(e)) return true;
+        }
+        return false;
+    }
+
+    private void enterSelectMode() {
+        if (!hasDeletableEntries()) {
+            Toast.makeText(this, "当前列表没有可删除项", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        mSelecting = true;
+        mSelectedPaths.clear();
+        updateManageButtons();
+        showEntries(new ArrayList<>(mVisibleEntries), mStatus.getText() != null
+                ? mStatus.getText().toString() : "选择要删除的项");
+        mStatus.setText("点选项目，再点删除");
+    }
+
+    private void exitSelectMode(boolean refreshUi) {
+        if (!mSelecting && mSelectedPaths.isEmpty()) {
+            updateManageButtons();
+            return;
+        }
+        mSelecting = false;
+        mSelectedPaths.clear();
+        updateManageButtons();
+        if (refreshUi && !mVisibleEntries.isEmpty()) {
+            String status = mStatus.getText() != null ? mStatus.getText().toString() : "";
+            if (status.contains("点选") || status.contains("已选")) {
+                status = String.format(Locale.CHINA, "%d 项", mVisibleEntries.size());
+            }
+            showEntries(new ArrayList<>(mVisibleEntries), status);
+        }
+    }
+
+    private void updateManageButtons() {
+        if (mSelectBtn == null || mDeleteBtn == null || mCancelSelectBtn == null) return;
+        boolean canManage = hasDeletableEntries();
+        if (mSelecting) {
+            mSelectBtn.setVisibility(View.GONE);
+            mDeleteBtn.setVisibility(View.VISIBLE);
+            mCancelSelectBtn.setVisibility(View.VISIBLE);
+            int n = mSelectedPaths.size();
+            mDeleteBtn.setText(n > 0 ? ("删除" + n) : "删除");
+            mDeleteBtn.setEnabled(n > 0);
+            mDeleteBtn.setAlpha(n > 0 ? 1f : 0.45f);
+        } else {
+            mSelectBtn.setVisibility(canManage ? View.VISIBLE : View.GONE);
+            mDeleteBtn.setVisibility(View.GONE);
+            mCancelSelectBtn.setVisibility(View.GONE);
+        }
+    }
+
+    private void toggleSelection(BrowserEntry entry) {
+        if (!canDeleteEntry(entry)) return;
+        if (mSelectedPaths.contains(entry.path)) {
+            mSelectedPaths.remove(entry.path);
+        } else {
+            mSelectedPaths.add(entry.path);
+        }
+        updateManageButtons();
+        String base = String.format(Locale.CHINA, "已选 %d 项", mSelectedPaths.size());
+        showEntries(new ArrayList<>(mVisibleEntries), base);
+    }
+
+    private void confirmDeleteOne(BrowserEntry entry) {
+        if (!canDeleteEntry(entry)) return;
+        String msg = entry.kind == BrowserEntry.Kind.DIR
+                ? ("确定删除文件夹「" + entry.name + "」及其全部内容？此操作不可恢复。")
+                : ("确定删除「" + entry.name + "」？此操作不可恢复。");
+        new android.app.AlertDialog.Builder(this)
+                .setTitle("删除")
+                .setMessage(msg)
+                .setPositiveButton("删除", (d, w) -> {
+                    List<BrowserEntry> one = new ArrayList<>();
+                    one.add(entry);
+                    performDelete(one);
+                })
+                .setNegativeButton("取消", null)
+                .show();
+    }
+
+    private void confirmDeleteSelected() {
+        if (mSelectedPaths.isEmpty()) {
+            Toast.makeText(this, "请先选择要删除的项", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        List<BrowserEntry> targets = selectedEntries();
+        if (targets.isEmpty()) {
+            Toast.makeText(this, "请先选择要删除的项", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        boolean hasDir = false;
+        for (BrowserEntry e : targets) {
+            if (e.kind == BrowserEntry.Kind.DIR) {
+                hasDir = true;
+                break;
+            }
+        }
+        String msg = hasDir
+                ? String.format(Locale.CHINA, "确定删除已选的 %d 项（含文件夹）？此操作不可恢复。", targets.size())
+                : String.format(Locale.CHINA, "确定删除已选的 %d 项？此操作不可恢复。", targets.size());
+        new android.app.AlertDialog.Builder(this)
+                .setTitle("批量删除")
+                .setMessage(msg)
+                .setPositiveButton("删除", (d, w) -> performDelete(targets))
+                .setNegativeButton("取消", null)
+                .show();
+    }
+
+    private List<BrowserEntry> selectedEntries() {
+        List<BrowserEntry> out = new ArrayList<>();
+        for (BrowserEntry e : mVisibleEntries) {
+            if (mSelectedPaths.contains(e.path) && canDeleteEntry(e)) out.add(e);
+        }
+        return out;
+    }
+
+    private void performDelete(List<BrowserEntry> targets) {
+        if (targets == null || targets.isEmpty()) return;
+        mStatus.setText("正在删除…");
+        final List<BrowserEntry> copy = new ArrayList<>(targets);
+        mIo.execute(() -> {
+            int ok = 0;
+            int fail = 0;
+            String lastErr = null;
+            for (BrowserEntry e : copy) {
+                try {
+                    if (e.smb) {
+                        SmbRepository.get().delete(e.path, e.kind == BrowserEntry.Kind.DIR);
+                    } else {
+                        if (!deleteLocalRecursive(new File(e.path))) {
+                            throw new Exception("无法删除 " + e.name);
+                        }
+                    }
+                    ok++;
+                } catch (Exception ex) {
+                    fail++;
+                    lastErr = ex.getMessage();
+                    android.util.Log.w("OsvLauncher", "delete failed: " + e.path, ex);
+                }
+            }
+            final int okF = ok;
+            final int failF = fail;
+            final String errF = lastErr;
+            runOnUiThread(() -> {
+                mSelecting = false;
+                mSelectedPaths.clear();
+                updateManageButtons();
+                if (failF == 0) {
+                    Toast.makeText(this, String.format(Locale.CHINA, "已删除 %d 项", okF),
+                            Toast.LENGTH_SHORT).show();
+                } else {
+                    Toast.makeText(this, String.format(Locale.CHINA,
+                            "删除完成：成功 %d，失败 %d%s",
+                            okF, failF, errF != null ? ("（" + errF + "）") : ""),
+                            Toast.LENGTH_LONG).show();
+                }
+                reload();
+            });
+        });
+    }
+
+    private static boolean deleteLocalRecursive(File f) {
+        if (f == null || !f.exists()) return true;
+        File storageRoot = Environment.getExternalStorageDirectory();
+        if (storageRoot != null && f.getAbsolutePath().equals(storageRoot.getAbsolutePath())) {
+            return false;
+        }
+        if (f.isDirectory()) {
+            File[] kids = f.listFiles();
+            if (kids != null) {
+                for (File k : kids) {
+                    if (!deleteLocalRecursive(k)) return false;
+                }
+            }
+        }
+        return f.delete();
     }
 
     private static boolean isJpegName(String name) {
