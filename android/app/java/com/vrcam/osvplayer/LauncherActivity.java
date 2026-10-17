@@ -2,7 +2,10 @@ package com.vrcam.osvplayer;
 
 import android.Manifest;
 import android.app.Activity;
+import android.content.BroadcastReceiver;
+import android.content.Context;
 import android.content.Intent;
+import android.content.IntentFilter;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
 import android.graphics.Bitmap;
@@ -21,6 +24,8 @@ import android.os.Build;
 import android.os.Bundle;
 import android.os.Environment;
 import android.os.ParcelFileDescriptor;
+import android.os.storage.StorageManager;
+import android.os.storage.StorageVolume;
 import android.provider.OpenableColumns;
 import android.provider.Settings;
 import android.database.Cursor;
@@ -40,6 +45,7 @@ import android.widget.TextView;
 import android.widget.Toast;
 
 import java.io.File;
+import java.lang.reflect.Method;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.LinkedHashSet;
@@ -58,6 +64,7 @@ public class LauncherActivity extends Activity {
     private static final int ICON_LOCAL = 0;
     private static final int ICON_SMB = 1;
     private static final int ICON_FAV = 2;
+    private static final int ICON_USB = 3;
     /** Favorites: root shows 视频/照片 folders; then each folder's list. */
     private static final int FAV_ROOT = 0;
     private static final int FAV_VIDEOS = 1;
@@ -65,18 +72,43 @@ public class LauncherActivity extends Activity {
     private static final String FAV_PATH_VIDEOS = "__fav__/videos";
     private static final String FAV_PATH_PHOTOS = "__fav__/photos";
 
+    /** Removable / secondary volume shown as a left-nav entry. */
+    private static final class ExtVolume {
+        final String id;
+        final String label;
+        final File root;
+
+        ExtVolume(String id, String label, File root) {
+            this.id = id;
+            this.label = label;
+            this.root = root;
+        }
+    }
+
     private LinearLayout mFileList;
     private TextView mStatus;
     private TextView mPathView;
     private Button mTabLocal;
     private Button mTabSmb;
     private Button mTabFav;
+    private LinearLayout mUsbTabsHost;
+    private final List<Button> mUsbButtons = new ArrayList<>();
     private Button mAddHostBtn;
     private Button mSelectBtn;
     private Button mDeleteBtn;
     private Button mCancelSelectBtn;
+    private boolean mStorageReceiverRegistered;
+
+    private final BroadcastReceiver mStorageReceiver = new BroadcastReceiver() {
+        @Override
+        public void onReceive(Context context, Intent intent) {
+            refreshUsbSideNav();
+        }
+    };
 
     private int mMode = MODE_LOCAL;
+    /** Root of the current local volume (primary or USB). */
+    private File mLocalRoot;
     private File mLocalDir;
     /** null = host scan list; set after opening a host */
     private String mSmbHost;
@@ -103,7 +135,8 @@ public class LauncherActivity extends Activity {
         super.onCreate(savedInstanceState);
         mThumbs = new ThumbnailCache(this);
         mSmbCache = new SmbPlayCache(this);
-        mLocalDir = Environment.getExternalStorageDirectory();
+        mLocalRoot = primaryStorage();
+        mLocalDir = mLocalRoot;
 
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.HORIZONTAL);
@@ -117,6 +150,9 @@ public class LauncherActivity extends Activity {
         mTabLocal = makeSideNav("本地视频", ICON_LOCAL, true);
         mTabSmb = makeSideNav("SMB", ICON_SMB, false);
         mTabFav = makeSideNav("我的收藏", ICON_FAV, false);
+        mUsbTabsHost = new LinearLayout(this);
+        mUsbTabsHost.setOrientation(LinearLayout.VERTICAL);
+        mUsbTabsHost.setGravity(Gravity.CENTER_HORIZONTAL);
         LinearLayout.LayoutParams navLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         navLp.bottomMargin = dp(8);
@@ -124,13 +160,27 @@ public class LauncherActivity extends Activity {
         mTabSmb.setLayoutParams(navLp);
         mTabFav.setLayoutParams(new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-        mTabLocal.setOnClickListener(v -> setMode(MODE_LOCAL));
+        mTabLocal.setOnClickListener(v -> {
+            File primary = primaryStorage();
+            if (!samePath(mLocalRoot, primary)) {
+                mLocalRoot = primary;
+                mLocalDir = primary;
+            }
+            setMode(MODE_LOCAL);
+        });
         mTabSmb.setOnClickListener(v -> setMode(MODE_SMB));
         mTabFav.setOnClickListener(v -> setMode(MODE_FAV));
         side.addView(mTabLocal);
         side.addView(mTabSmb);
+        side.addView(mUsbTabsHost, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         side.addView(mTabFav);
-        root.addView(side, new LinearLayout.LayoutParams(sideNavWidth(), ViewGroup.LayoutParams.MATCH_PARENT));
+        ScrollView sideScroll = new ScrollView(this);
+        sideScroll.setFillViewport(true);
+        sideScroll.setVerticalScrollBarEnabled(false);
+        sideScroll.addView(side, new ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        root.addView(sideScroll, new LinearLayout.LayoutParams(sideNavWidth(), ViewGroup.LayoutParams.MATCH_PARENT));
 
         LinearLayout main = new LinearLayout(this);
         main.setOrientation(LinearLayout.VERTICAL);
@@ -208,6 +258,8 @@ public class LauncherActivity extends Activity {
         root.addView(main, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f));
 
         setContentView(root);
+        registerStorageReceiver();
+        refreshUsbSideNav();
 
         Uri uri = getIntent() != null ? getIntent().getData() : null;
         if (uri != null && Intent.ACTION_VIEW.equals(getIntent().getAction())) {
@@ -301,6 +353,14 @@ public class LauncherActivity extends Activity {
                     path.close();
                     paint.setStyle(Paint.Style.STROKE);
                     canvas.drawPath(path, paint);
+                } else if (kind == ICON_USB) {
+                    // USB stick: body + connector.
+                    paint.setStyle(Paint.Style.STROKE);
+                    canvas.drawRoundRect(w * 0.28f, h * 0.30f, w * 0.72f, h * 0.88f,
+                            w * 0.08f, w * 0.08f, paint);
+                    canvas.drawRect(w * 0.38f, h * 0.10f, w * 0.62f, h * 0.32f, paint);
+                    paint.setStyle(Paint.Style.FILL);
+                    canvas.drawCircle(w * 0.50f, h * 0.58f, w * 0.07f, paint);
                 } else {
                     float ax = w * 0.26f, ay = h * 0.30f;
                     float bx = w * 0.74f, by = h * 0.30f;
@@ -391,10 +451,7 @@ public class LauncherActivity extends Activity {
         if (mode == MODE_FAV) {
             mFavSection = FAV_ROOT;
         }
-        styleTab(mTabLocal, mode == MODE_LOCAL);
-        styleTab(mTabSmb, mode == MODE_SMB);
-        styleTab(mTabFav, mode == MODE_FAV);
-        mAddHostBtn.setVisibility(mode == MODE_SMB && mSmbHost == null ? View.VISIBLE : View.GONE);
+        updateSideTabs();
         if (mode == MODE_SMB) {
             // Avoid VPN default route so LAN SMB is reachable
             SmbNetwork.bindProcessToWifi(this);
@@ -406,9 +463,18 @@ public class LauncherActivity extends Activity {
     }
 
     private void updateSideTabs() {
-        styleTab(mTabLocal, mMode == MODE_LOCAL);
+        boolean onPrimary = mMode == MODE_LOCAL && isPrimaryVolume();
+        styleTab(mTabLocal, onPrimary);
         styleTab(mTabSmb, mMode == MODE_SMB);
         styleTab(mTabFav, mMode == MODE_FAV);
+        for (Button b : mUsbButtons) {
+            Object tag = b.getTag();
+            boolean on = false;
+            if (mMode == MODE_LOCAL && tag instanceof ExtVolume && mLocalRoot != null) {
+                on = samePath(((ExtVolume) tag).root, mLocalRoot);
+            }
+            styleTab(b, on);
+        }
         mAddHostBtn.setVisibility(mMode == MODE_SMB && mSmbHost == null ? View.VISIBLE : View.GONE);
     }
 
@@ -431,6 +497,8 @@ public class LauncherActivity extends Activity {
     private void saveBrowseState() {
         getPrefs().edit()
                 .putInt("browse_mode", mMode)
+                .putString("browse_local_root",
+                        mLocalRoot != null ? mLocalRoot.getAbsolutePath() : "")
                 .putString("browse_local_dir",
                         mLocalDir != null ? mLocalDir.getAbsolutePath() : "")
                 .putString("browse_smb_host", mSmbHost != null ? mSmbHost : "")
@@ -446,17 +514,24 @@ public class LauncherActivity extends Activity {
     private void restoreBrowseState() {
         SharedPreferences sp = getPrefs();
         int mode = sp.getInt("browse_mode", MODE_LOCAL);
+        String rootPath = sp.getString("browse_local_root", "");
         String local = sp.getString("browse_local_dir", "");
         String host = sp.getString("browse_smb_host", "");
         String path = sp.getString("browse_smb_path", "");
         int favSection = sp.getInt("browse_fav_section", FAV_ROOT);
 
-        File storageRoot = Environment.getExternalStorageDirectory();
-        mLocalDir = storageRoot;
+        File primary = primaryStorage();
+        mLocalRoot = primary;
+        if (rootPath != null && !rootPath.isEmpty()) {
+            File r = new File(rootPath);
+            if (r.isDirectory() && isKnownVolumeRoot(r)) {
+                mLocalRoot = r;
+            }
+        }
+        mLocalDir = mLocalRoot;
         if (local != null && !local.isEmpty()) {
             File f = new File(local);
-            if (f.isDirectory() && f.exists()
-                    && f.getAbsolutePath().startsWith(storageRoot.getAbsolutePath())) {
+            if (f.isDirectory() && pathUnder(f, mLocalRoot)) {
                 mLocalDir = f;
             }
         }
@@ -477,6 +552,7 @@ public class LauncherActivity extends Activity {
         } else {
             mMode = MODE_LOCAL;
         }
+        refreshUsbSideNav();
         updateSideTabs();
         if (mMode == MODE_SMB) {
             SmbNetwork.bindProcessToWifi(this);
@@ -541,6 +617,7 @@ public class LauncherActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
+        refreshUsbSideNav();
         if (consumePendingAdjacentPlay()) {
             return;
         }
@@ -579,15 +656,13 @@ public class LauncherActivity extends Activity {
             return;
         }
         if (mMode == MODE_LOCAL) {
-            File root = Environment.getExternalStorageDirectory();
+            File root = mLocalRoot != null ? mLocalRoot : primaryStorage();
             File parent = mLocalDir != null ? mLocalDir.getParentFile() : null;
-            if (parent != null && parent.exists()
-                    && parent.getAbsolutePath().startsWith(root.getAbsolutePath())
-                    && !isLocalRoot()) {
+            if (parent != null && parent.exists() && pathUnder(parent, root) && !isLocalRoot()) {
                 mLocalDir = parent;
             } else {
                 mLocalDir = root;
-                mStatus.setText("已在存储根目录");
+                mStatus.setText(isPrimaryVolume() ? "已在存储根目录" : "已在外部存储根目录");
             }
             saveBrowseState();
             reload();
@@ -622,9 +697,9 @@ public class LauncherActivity extends Activity {
     }
 
     private boolean isLocalRoot() {
-        File root = Environment.getExternalStorageDirectory();
+        File root = mLocalRoot != null ? mLocalRoot : primaryStorage();
         if (mLocalDir == null || root == null) return true;
-        return mLocalDir.getAbsolutePath().equals(root.getAbsolutePath());
+        return samePath(mLocalDir, root);
     }
 
     /** Browser top: local storage root, SMB host scan list, or favorites root. */
@@ -702,6 +777,7 @@ public class LauncherActivity extends Activity {
     @Override
     protected void onDestroy() {
         saveBrowseState();
+        unregisterStorageReceiver();
         if (isFinishing()) {
             try {
                 SmbStreamingSession.releaseCurrent();
@@ -713,6 +789,171 @@ public class LauncherActivity extends Activity {
             }
         }
         super.onDestroy();
+    }
+
+    private void registerStorageReceiver() {
+        if (mStorageReceiverRegistered) return;
+        IntentFilter f = new IntentFilter();
+        f.addAction(Intent.ACTION_MEDIA_MOUNTED);
+        f.addAction(Intent.ACTION_MEDIA_UNMOUNTED);
+        f.addAction(Intent.ACTION_MEDIA_EJECT);
+        f.addAction(Intent.ACTION_MEDIA_REMOVED);
+        f.addAction(Intent.ACTION_MEDIA_BAD_REMOVAL);
+        f.addDataScheme("file");
+        try {
+            registerReceiver(mStorageReceiver, f);
+            mStorageReceiverRegistered = true;
+        } catch (Exception e) {
+            android.util.Log.w("OsvLauncher", "storage receiver: " + e.getMessage());
+        }
+    }
+
+    private void unregisterStorageReceiver() {
+        if (!mStorageReceiverRegistered) return;
+        try {
+            unregisterReceiver(mStorageReceiver);
+        } catch (Exception ignored) {
+        }
+        mStorageReceiverRegistered = false;
+    }
+
+    private File primaryStorage() {
+        File f = Environment.getExternalStorageDirectory();
+        return f != null ? f : new File("/storage/emulated/0");
+    }
+
+    private static boolean samePath(File a, File b) {
+        if (a == null || b == null) return false;
+        return a.getAbsolutePath().equals(b.getAbsolutePath());
+    }
+
+    private static boolean pathUnder(File child, File root) {
+        if (child == null || root == null) return false;
+        String c = child.getAbsolutePath();
+        String r = root.getAbsolutePath();
+        if (c.equals(r)) return true;
+        if (!r.endsWith("/")) r = r + "/";
+        return c.startsWith(r);
+    }
+
+    private boolean isPrimaryVolume() {
+        return samePath(mLocalRoot != null ? mLocalRoot : primaryStorage(), primaryStorage());
+    }
+
+    private boolean isKnownVolumeRoot(File f) {
+        if (f == null) return false;
+        if (samePath(f, primaryStorage())) return true;
+        for (ExtVolume v : listRemovableVolumes()) {
+            if (samePath(f, v.root)) return true;
+        }
+        return false;
+    }
+
+    private List<ExtVolume> listRemovableVolumes() {
+        List<ExtVolume> out = new ArrayList<>();
+        StorageManager sm = getSystemService(StorageManager.class);
+        if (sm == null) return out;
+        File primary = primaryStorage();
+        try {
+            for (StorageVolume v : sm.getStorageVolumes()) {
+                if (v == null || v.isPrimary()) continue;
+                if (!Environment.MEDIA_MOUNTED.equals(v.getState())
+                        && !Environment.MEDIA_MOUNTED_READ_ONLY.equals(v.getState())) {
+                    continue;
+                }
+                File dir = volumeDirectory(v);
+                if (dir == null || !dir.isDirectory() || samePath(dir, primary)) continue;
+                String label = v.getDescription(this);
+                if (label == null || label.trim().isEmpty()) {
+                    label = v.isRemovable() ? "U盘" : "外部存储";
+                } else {
+                    label = label.trim();
+                }
+                String id = v.getUuid();
+                if (id == null || id.isEmpty()) id = dir.getAbsolutePath();
+                out.add(new ExtVolume(id, label, dir));
+            }
+        } catch (Exception e) {
+            android.util.Log.w("OsvLauncher", "list volumes: " + e.getMessage());
+        }
+        return out;
+    }
+
+    private static File volumeDirectory(StorageVolume volume) {
+        if (volume == null) return null;
+        if (Build.VERSION.SDK_INT >= 30) {
+            try {
+                File d = volume.getDirectory();
+                if (d != null) return d;
+            } catch (Exception ignored) {
+            }
+        }
+        try {
+            Method m = StorageVolume.class.getMethod("getPath");
+            Object p = m.invoke(volume);
+            if (p instanceof String && !((String) p).isEmpty()) {
+                return new File((String) p);
+            }
+        } catch (Exception ignored) {
+        }
+        return null;
+    }
+
+    private void openUsbVolume(ExtVolume vol) {
+        if (vol == null || vol.root == null || !vol.root.isDirectory()) {
+            Toast.makeText(this, "外部存储不可用", Toast.LENGTH_SHORT).show();
+            refreshUsbSideNav();
+            return;
+        }
+        exitSelectMode(false);
+        mLocalRoot = vol.root;
+        mLocalDir = vol.root;
+        mMode = MODE_LOCAL;
+        SmbNetwork.clearProcessBind(this);
+        saveBrowseState();
+        updateSideTabs();
+        reload();
+    }
+
+    private void refreshUsbSideNav() {
+        if (mUsbTabsHost == null) return;
+        List<ExtVolume> vols = listRemovableVolumes();
+        mUsbTabsHost.removeAllViews();
+        mUsbButtons.clear();
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.bottomMargin = dp(8);
+        for (ExtVolume vol : vols) {
+            Button b = makeSideNav(vol.label, ICON_USB, false);
+            b.setLayoutParams(lp);
+            b.setMaxLines(2);
+            b.setEllipsize(android.text.TextUtils.TruncateAt.END);
+            b.setTag(vol);
+            final ExtVolume captured = vol;
+            b.setOnClickListener(v -> openUsbVolume(captured));
+            mUsbTabsHost.addView(b);
+            mUsbButtons.add(b);
+        }
+        // Current USB root went away while browsing it.
+        if (mMode == MODE_LOCAL && mLocalRoot != null && !isPrimaryVolume()) {
+            boolean still = false;
+            for (ExtVolume vol : vols) {
+                if (samePath(vol.root, mLocalRoot)) {
+                    still = true;
+                    break;
+                }
+            }
+            if (!still || !mLocalRoot.isDirectory()) {
+                Toast.makeText(this, "外部存储已断开，已回到本地", Toast.LENGTH_SHORT).show();
+                mLocalRoot = primaryStorage();
+                mLocalDir = mLocalRoot;
+                saveBrowseState();
+                if (!needStoragePermission()) {
+                    reload();
+                }
+            }
+        }
+        updateSideTabs();
     }
 
     private void promptAddHost() {
@@ -872,20 +1113,25 @@ public class LauncherActivity extends Activity {
     }
 
     private void loadLocal() {
-        if (mLocalDir == null || !mLocalDir.exists() || !mLocalDir.isDirectory()) {
-            mLocalDir = Environment.getExternalStorageDirectory();
+        if (mLocalRoot == null || !mLocalRoot.isDirectory()) {
+            mLocalRoot = primaryStorage();
+        }
+        if (mLocalDir == null || !mLocalDir.exists() || !mLocalDir.isDirectory()
+                || !pathUnder(mLocalDir, mLocalRoot)) {
+            mLocalDir = mLocalRoot;
             saveBrowseState();
             mStatus.setText("上次目录不可用，已回到存储根目录");
         }
         mPathView.setText(mLocalDir.getAbsolutePath());
         if (mStatus.getText() == null || !mStatus.getText().toString().contains("不可用")) {
-            mStatus.setText("正在列出本地文件夹…");
+            mStatus.setText(isPrimaryVolume() ? "正在列出本地文件夹…" : "正在列出外部存储…");
         }
         final File dir = mLocalDir;
+        final String label = isPrimaryVolume() ? "本地" : "外部存储";
         mIo.execute(() -> {
             List<BrowserEntry> entries = listLocal(dir);
             runOnUiThread(() -> showEntries(entries, String.format(Locale.CHINA,
-                    "本地 %d 项（文件夹、.osv、.mp4、.jpg）", entries.size())));
+                    "%s %d 项（文件夹、.osv、.mp4、.jpg）", label, entries.size())));
         });
     }
 
@@ -1779,12 +2025,10 @@ public class LauncherActivity extends Activity {
         });
     }
 
-    private static boolean deleteLocalRecursive(File f) {
+    private boolean deleteLocalRecursive(File f) {
         if (f == null || !f.exists()) return true;
-        File storageRoot = Environment.getExternalStorageDirectory();
-        if (storageRoot != null && f.getAbsolutePath().equals(storageRoot.getAbsolutePath())) {
-            return false;
-        }
+        // Never delete a volume root (primary or USB).
+        if (isKnownVolumeRoot(f)) return false;
         if (f.isDirectory()) {
             File[] kids = f.listFiles();
             if (kids != null) {
