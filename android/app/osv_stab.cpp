@@ -18,6 +18,8 @@
 void OsvStabStart(JavaVM*, jobject, int64_t) {}
 void OsvStabStop() {}
 void OsvStabNoteTiming(int64_t, int64_t) {}
+void OsvStabAnchor(int64_t) {}
+bool OsvStabOpeningReady() { return true; }
 bool OsvStabMatrix(int64_t, float[16]) { return false; }
 
 #else
@@ -30,6 +32,7 @@ constexpr float kMaxVelDeg = 200.f;
 constexpr float kResponsiveness = 1.f;
 constexpr float kMaxCorrDeg = 10.f;
 constexpr int kReadCap = 256 * 1024;
+constexpr int kBurstWorkers = 4;
 
 constexpr float kLensA[4] = {-0.0060261087f, 0.0048986990f, -0.7059469223f, 0.7082221508f};
 
@@ -278,6 +281,40 @@ Quat quatFromFloats(const std::vector<float>& f) {
     return qNorm({f[0], f[1], f[2], f[3]});
 }
 
+int jniRead(JNIEnv* env, jobject act, jmethodID cacheMid, jmethodID readMid, jbyteArray buf, int64_t off, uint8_t* dst,
+            int len) {
+    if (!env || !readMid || !buf || len <= 0) return -1;
+    int got = 0;
+    while (got < len) {
+        int chunk = std::min(len - got, kReadCap);
+        jint n = -1;
+        if (cacheMid) {
+            n = env->CallIntMethod(act, cacheMid, (jlong)(off + got), buf, (jint)chunk);
+            if (env->ExceptionCheck()) {
+                env->ExceptionClear();
+                n = -1;
+            }
+        }
+        if (n != chunk) {
+            n = env->CallIntMethod(act, readMid, (jlong)(off + got), buf, (jint)chunk);
+            if (env->ExceptionCheck()) {
+                env->ExceptionClear();
+                return -1;
+            }
+        }
+        if (n <= 0) return got > 0 ? got : (int)n;
+        if (n > chunk) n = chunk;
+        env->GetByteArrayRegion(buf, 0, n, reinterpret_cast<jbyte*>(dst + got));
+        if (env->ExceptionCheck()) {
+            env->ExceptionClear();
+            return -1;
+        }
+        got += n;
+        if (n < chunk) break;
+    }
+    return got;
+}
+
 struct JniIo {
     JavaVM* vm = nullptr;
     jobject activity = nullptr;
@@ -286,8 +323,11 @@ struct JniIo {
     jclass cls = nullptr;
     jmethodID lenMid = nullptr;
     jmethodID readMid = nullptr;
+    jmethodID cacheMid = nullptr;
     jmethodID paceMid = nullptr;
     jmethodID closeMid = nullptr;
+    jmethodID poseLoadMid = nullptr;
+    jmethodID poseSaveMid = nullptr;
     jbyteArray buf = nullptr;
 
     bool attach() {
@@ -320,6 +360,22 @@ struct JniIo {
         readMid = env->GetMethodID(cls, "stabRead", "(J[BI)I");
         paceMid = env->GetMethodID(cls, "stabIoPace", "()I");
         closeMid = env->GetMethodID(cls, "stabClose", "()V");
+        if (env->ExceptionCheck()) env->ExceptionClear();
+        cacheMid = env->GetMethodID(cls, "stabReadCached", "(J[BI)I");
+        if (env->ExceptionCheck()) {
+            env->ExceptionClear();
+            cacheMid = nullptr;
+        }
+        poseLoadMid = env->GetMethodID(cls, "stabPoseLoad", "()[B");
+        if (env->ExceptionCheck()) {
+            env->ExceptionClear();
+            poseLoadMid = nullptr;
+        }
+        poseSaveMid = env->GetMethodID(cls, "stabPoseSave", "([B)V");
+        if (env->ExceptionCheck()) {
+            env->ExceptionClear();
+            poseSaveMid = nullptr;
+        }
         jbyteArray a = env->NewByteArray(kReadCap);
         if (!a) return false;
         buf = (jbyteArray)env->NewGlobalRef(a);
@@ -337,22 +393,7 @@ struct JniIo {
         return (int)v;
     }
     int read(int64_t off, uint8_t* dst, int len) {
-        if (!env || !readMid || len <= 0) return -1;
-        int got = 0;
-        while (got < len) {
-            int chunk = std::min(len - got, kReadCap);
-            jint n = env->CallIntMethod(activity, readMid, (jlong)(off + got), buf, (jint)chunk);
-            if (env->ExceptionCheck()) {
-                env->ExceptionClear();
-                return -1;
-            }
-            if (n <= 0) return got > 0 ? got : (int)n;
-            if (n > chunk) n = chunk;
-            env->GetByteArrayRegion(buf, 0, n, reinterpret_cast<jbyte*>(dst + got));
-            got += n;
-            if (n < chunk) break;
-        }
-        return got;
+        return jniRead(env, activity, cacheMid, readMid, buf, off, dst, len);
     }
 };
 
@@ -400,6 +441,9 @@ struct StabState {
     JavaVM* vm = nullptr;
     jobject activity = nullptr;
     std::atomic<bool> stop{false};
+    std::atomic<bool> openingReady{false};
+    std::atomic<bool> anchored{false};
+    std::atomic<int64_t> anchorUs{0};
     std::atomic<int64_t> positionUs{0};
     std::atomic<int64_t> durationUs{0};
     std::atomic<int> frameCount{0};
@@ -413,6 +457,7 @@ struct StabState {
     int samplesN = 0;
     int loaded = 0;
     bool fullDone = false;
+    bool poseSaved = false;
     float basis[9]{};
     float fps = 30.f;
     float readoutS = 0.018301f;
@@ -423,6 +468,19 @@ struct StabState {
         int n = frameCount.load();
         if (n <= 0) return -1;
         int64_t pos = positionUs.load();
+        if (pos < 0) pos = 0;
+        int64_t dur = durationUs.load();
+        double f = dur > 0 ? (double)pos / (double)dur * n : (double)pos / 1e6 * fps;
+        int fi = (int)std::llround(f);
+        if (fi < 0) fi = 0;
+        if (fi >= n) fi = n - 1;
+        return fi;
+    }
+
+    int frameForUs(int64_t pos) const {
+        int n = (int)raw.size();
+        if (n <= 0) n = frameCount.load();
+        if (n <= 0) return 0;
         if (pos < 0) pos = 0;
         int64_t dur = durationUs.load();
         double f = dur > 0 ? (double)pos / (double)dur * n : (double)pos / 1e6 * fps;
@@ -494,27 +552,27 @@ struct StabState {
         return false;
     }
 
-    bool readExact(JniIo& io, int64_t off, uint8_t* dst, int n) {
+    bool readExact(JniIo& io, int64_t off, uint8_t* dst, int n, bool paced) {
         int got = 0;
         while (got < n) {
-            if (!waitIo(io)) return false;
+            if (stop.load()) return false;
+            if (paced && !waitIo(io)) return false;
             int r = io.read(off + got, dst + got, n - got);
-            if (r < 0) return false;
-            if (r == 0) return false;
+            if (r <= 0) return false;
             got += r;
         }
         return true;
     }
 
-    bool readBox(JniIo& io, int64_t pos, int64_t fileSize, int64_t& size, char tag[4], int& header) {
+    bool readBox(JniIo& io, int64_t pos, int64_t fileSize, int64_t& size, char tag[4], int& header, bool paced) {
         uint8_t hdr[16];
         if (pos < 0 || pos + 8 > fileSize) return false;
-        if (!readExact(io, pos, hdr, 8)) return false;
+        if (!readExact(io, pos, hdr, 8, paced)) return false;
         std::memcpy(tag, hdr + 4, 4);
         uint32_t sz = be32(hdr);
         header = 8;
         if (sz == 1) {
-            if (!readExact(io, pos + 8, hdr, 8)) return false;
+            if (!readExact(io, pos + 8, hdr, 8, paced)) return false;
             size = (int64_t)be64(hdr);
             header = 16;
         } else if (sz == 0) {
@@ -871,7 +929,156 @@ bool buildSamples(const std::vector<uint8_t>& moov, std::vector<SampleLoc>& out)
     return true;
 }
 
+struct BurstJob {
+    int si = -1;
+    int64_t off = 0;
+    int size = 0;
+    std::vector<uint8_t> bytes;
+    bool ok = false;
+};
+
+void parallelRead(JavaVM* vm, jobject activity, jmethodID cacheMid, jmethodID readMid, std::vector<BurstJob>& jobs,
+                  const std::atomic<bool>& stop) {
+    if (jobs.empty() || !vm || !activity || !readMid) return;
+    int workers = std::min(kBurstWorkers, (int)jobs.size());
+    std::atomic<int> next{0};
+    std::vector<std::thread> threads;
+    threads.reserve((size_t)workers);
+    for (int t = 0; t < workers; t++) {
+        threads.emplace_back([&]() {
+            JNIEnv* env = nullptr;
+            bool att = false;
+            if (vm->GetEnv(reinterpret_cast<void**>(&env), JNI_VERSION_1_6) != JNI_OK) {
+                if (vm->AttachCurrentThread(&env, nullptr) != JNI_OK) return;
+                att = true;
+            }
+            jbyteArray buf = env->NewByteArray(kReadCap);
+            if (!buf) {
+                if (att) vm->DetachCurrentThread();
+                return;
+            }
+            while (!stop.load()) {
+                int i = next.fetch_add(1);
+                if (i >= (int)jobs.size()) break;
+                BurstJob& job = jobs[i];
+                if (job.size <= 0 || job.size > 4 * 1024 * 1024) continue;
+                job.bytes.assign((size_t)job.size, 0);
+                int got = 0;
+                bool ok = true;
+                while (got < job.size) {
+                    if (stop.load()) {
+                        ok = false;
+                        break;
+                    }
+                    int r = jniRead(env, activity, cacheMid, readMid, buf, job.off + got, job.bytes.data() + got,
+                                    job.size - got);
+                    if (r <= 0) {
+                        ok = false;
+                        break;
+                    }
+                    got += r;
+                }
+                job.ok = ok && got == job.size;
+            }
+            env->DeleteLocalRef(buf);
+            if (att) vm->DetachCurrentThread();
+        });
+    }
+    for (auto& th : threads) {
+        if (th.joinable()) th.join();
+    }
+}
+
+bool loadPose(JniIo& io, StabState& st) {
+    if (!io.env || !io.poseLoadMid) return false;
+    jbyteArray arr = (jbyteArray)io.env->CallObjectMethod(io.activity, io.poseLoadMid);
+    if (io.env->ExceptionCheck()) {
+        io.env->ExceptionClear();
+        return false;
+    }
+    if (!arr) return false;
+    jsize nbytes = io.env->GetArrayLength(arr);
+    std::vector<uint8_t> b;
+    if (nbytes > 0) {
+        b.resize((size_t)nbytes);
+        io.env->GetByteArrayRegion(arr, 0, nbytes, reinterpret_cast<jbyte*>(b.data()));
+    }
+    io.env->DeleteLocalRef(arr);
+    if (io.env->ExceptionCheck()) {
+        io.env->ExceptionClear();
+        return false;
+    }
+    if (b.size() < 52 || std::memcmp(b.data(), "OSV2", 4) != 0) return false;
+    uint32_t frames = 0;
+    std::memcpy(&frames, b.data() + 4, 4);
+    if (frames < 1 || frames > 500000) return false;
+    if (b.size() != 52u + (size_t)frames * 16u) return false;
+    float fps = 0.f, readout = 0.f, basis[9]{};
+    std::memcpy(&fps, b.data() + 8, 4);
+    std::memcpy(&readout, b.data() + 12, 4);
+    std::memcpy(basis, b.data() + 16, sizeof(basis));
+    if (basis[0] != basis[0]) return false;
+    float q0 = 0.f;
+    std::memcpy(&q0, b.data() + 52, 4);
+    if (q0 != q0) return false;
+    int64_t dur = st.durationUs.load();
+    if (dur > 0) {
+        float expect = (float)frames * 1e6f / (float)dur;
+        if (expect < 1.f || expect > 240.f) return false;
+        fps = std::min(240.f, std::max(1.f, expect));
+    } else if (!(fps >= 1.f && fps <= 240.f)) {
+        return false;
+    }
+    st.fps = fps;
+    if (readout >= 0.008f && readout <= 0.040f) st.readoutS = readout;
+    std::memcpy(st.basis, basis, sizeof(basis));
+    st.raw.assign(frames, {});
+    const uint8_t* qp = b.data() + 52;
+    for (uint32_t i = 0; i < frames; i++) {
+        std::memcpy(&st.raw[i].q, qp + (size_t)i * 16u, 16);
+        st.raw[i].has = true;
+    }
+    {
+        std::lock_guard<std::mutex> g(st.matMu);
+        st.mats.assign(frames, {});
+        st.frameCount.store((int)frames);
+    }
+    st.loaded = (int)frames;
+    st.recomputeAll();
+    return st.fullDone;
+}
+
+void savePose(JniIo& io, StabState& st) {
+    if (st.poseSaved || !io.env || !io.poseSaveMid || !st.fullDone || st.raw.empty()) return;
+    for (const auto& s : st.raw)
+        if (!s.has) return;
+    const int n = (int)st.raw.size();
+    std::vector<uint8_t> b(52u + (size_t)n * 16u);
+    std::memcpy(b.data(), "OSV2", 4);
+    uint32_t frames = (uint32_t)n;
+    std::memcpy(b.data() + 4, &frames, 4);
+    std::memcpy(b.data() + 8, &st.fps, 4);
+    std::memcpy(b.data() + 12, &st.readoutS, 4);
+    std::memcpy(b.data() + 16, st.basis, sizeof(st.basis));
+    for (int i = 0; i < n; i++) std::memcpy(b.data() + 52 + (size_t)i * 16u, &st.raw[i].q, 16);
+    jbyteArray arr = io.env->NewByteArray((jsize)b.size());
+    if (!arr) return;
+    io.env->SetByteArrayRegion(arr, 0, (jsize)b.size(), reinterpret_cast<const jbyte*>(b.data()));
+    io.env->CallVoidMethod(io.activity, io.poseSaveMid, arr);
+    if (io.env->ExceptionCheck()) io.env->ExceptionClear();
+    io.env->DeleteLocalRef(arr);
+    st.poseSaved = true;
+    Log::Write(Log::Level::Info, Fmt("osv stab pose cached frames=%d", n));
+}
+
 void runStab(const std::shared_ptr<StabState>& st) {
+    struct OpenGuard {
+        StabState* s;
+        ~OpenGuard() {
+            if (s) s->openingReady.store(true);
+        }
+    } guard{st.get()};
+
     JniIo io;
     io.vm = st->vm;
     io.activity = st->activity;
@@ -881,7 +1088,10 @@ void runStab(const std::shared_ptr<StabState>& st) {
         return;
     }
     basisFromLens(kLensA, st->basis);
-    if (!st->waitIo(io)) {
+    if (loadPose(io, *st)) {
+        st->openingReady.store(true);
+        Log::Write(Log::Level::Info, Fmt("osv stab pose cache hit frames=%d", st->frameCount.load()));
+        while (!st->stop.load()) std::this_thread::sleep_for(std::chrono::milliseconds(50));
         io.detach();
         return;
     }
@@ -902,7 +1112,7 @@ void runStab(const std::shared_ptr<StabState>& st) {
         int64_t sz = 0;
         char tag[4];
         int header = 8;
-        if (!st->readBox(io, pos, fileSize, sz, tag, header)) break;
+        if (!st->readBox(io, pos, fileSize, sz, tag, header, false)) break;
         if (std::memcmp(tag, "moov", 4) == 0) {
             moovAt = pos;
             moovSize = sz;
@@ -916,7 +1126,7 @@ void runStab(const std::shared_ptr<StabState>& st) {
         return;
     }
     std::vector<uint8_t> moov((size_t)moovSize);
-    if (!st->readExact(io, moovAt, moov.data(), (int)moov.size())) {
+    if (!st->readExact(io, moovAt, moov.data(), (int)moov.size(), false)) {
         Log::Write(Log::Level::Info, "osv stab: moov read failed");
         io.detach();
         return;
@@ -946,22 +1156,22 @@ void runStab(const std::shared_ptr<StabState>& st) {
         if (st->readoutS < 0.001f) st->readoutS = st->fps > 40.f ? 0.016228f : 0.018301f;
     };
 
-    auto readSample = [&](int si, std::vector<uint8_t>& bytes) -> bool {
+    auto readSample = [&](int si, std::vector<uint8_t>& bytes, bool paced) -> bool {
         if (si < 0 || si >= (int)locs.size()) return false;
         int32_t sz = locs[si].size;
         if (sz <= 0 || sz > 4 * 1024 * 1024) return false;
         bytes.resize(sz);
         for (int t = 0; t < 3 && !st->stop.load(); t++) {
-            if (!st->waitIo(io)) return false;
-            if (st->readExact(io, locs[si].off, bytes.data(), sz)) return true;
-            std::this_thread::sleep_for(std::chrono::milliseconds(60));
+            if (paced && !st->waitIo(io)) return false;
+            if (st->readExact(io, locs[si].off, bytes.data(), sz, false)) return true;
+            std::this_thread::sleep_for(std::chrono::milliseconds(40));
         }
         return false;
     };
 
     std::vector<uint8_t> bytes;
     SampleParse parsed;
-    bool got0 = readSample(0, bytes);
+    bool got0 = readSample(0, bytes, false);
     if (got0) {
         float frameDur = 1.f / st->fps;
         parseSample(bytes.data(), bytes.size(), st->readoutS, frameDur, parsed);
@@ -1000,6 +1210,8 @@ void runStab(const std::shared_ptr<StabState>& st) {
         }
         st->loaded = n;
         st->recomputeAll();
+        savePose(io, *st);
+        st->openingReady.store(true);
         Log::Write(Log::Level::Info, Fmt("osv stab single-sample frames=%d", n));
         while (!st->stop.load()) std::this_thread::sleep_for(std::chrono::milliseconds(50));
         io.detach();
@@ -1014,13 +1226,103 @@ void runStab(const std::shared_ptr<StabState>& st) {
                Fmt("osv stab frames=%d bias=%d fps=%.3f readoutMs=%.2f mount=%d", frames, st->bias, st->fps,
                    st->readoutS * 1000.f, parsed.hasMount ? 1 : 0));
 
-    auto storeQuat = [&](int si, const Quat& q) {
+    auto ingest = [&](int si, const uint8_t* data, int n) {
+        if (si < 0 || si >= st->samplesN) return;
+        st->sampleDone[si] = 1;
+        if (!data || n <= 0) return;
+        SampleParse sp;
+        parseSample(data, (size_t)n, st->readoutS, 1.f / std::max(st->fps, 1.f), sp);
+        if (sp.quats.empty()) return;
         int fi = si - st->bias;
-        if (fi < 0 || fi >= (int)st->raw.size()) return;
-        if (st->raw[fi].has) return;
-        st->raw[fi].q = q;
+        if (fi < 0 || fi >= (int)st->raw.size() || st->raw[fi].has) return;
+        st->raw[fi].q = sp.quats[sp.quats.size() / 2];
         st->raw[fi].has = true;
         st->loaded++;
+    };
+
+    for (int i = 0; i < 800 && !st->stop.load() && !st->anchored.load(); i++) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    int64_t aUs = st->anchored.load() ? st->anchorUs.load() : st->positionUs.load();
+    int ahead = std::max(8, (int)std::lround(st->fps * 4.f));
+    if (ahead > 240) ahead = 240;
+    int back = std::max(0, (int)std::lround(st->fps * 0.5f));
+    int anchor = st->frameForUs(aUs);
+    int winLo = std::max(0, anchor - back);
+    int winHi = st->raw.empty() ? -1 : std::min((int)st->raw.size() - 1, anchor + ahead);
+    std::vector<BurstJob> jobs;
+    if (winHi >= winLo) {
+        for (int fi = winLo; fi <= winHi; fi++) {
+            int si = fi + st->bias;
+            if (si < 0 || si >= st->samplesN || st->sampleDone[si]) continue;
+            int32_t sz = locs[si].size;
+            if (sz <= 0 || sz > 4 * 1024 * 1024) {
+                st->sampleDone[si] = 1;
+                continue;
+            }
+            BurstJob job;
+            job.si = si;
+            job.off = locs[si].off;
+            job.size = sz;
+            jobs.push_back(std::move(job));
+        }
+    }
+    const auto burstT0 = std::chrono::steady_clock::now();
+    parallelRead(st->vm, st->activity, io.cacheMid, io.readMid, jobs, st->stop);
+    int got = 0;
+    for (auto& job : jobs) {
+        if (!job.ok) {
+            if (job.si >= 0) st->sampleDone[job.si] = 1;
+            continue;
+        }
+        int before = st->loaded;
+        ingest(job.si, job.bytes.data(), job.size);
+        if (st->loaded > before) got++;
+    }
+    if (winHi >= winLo && anchor >= 0 && anchor < (int)st->raw.size()) {
+        if (st->raw[anchor].has) {
+            int a = anchor, b = anchor;
+            while (a > winLo && st->raw[a - 1].has) a--;
+            while (b < winHi && st->raw[b + 1].has) b++;
+            st->recomputeSpan(a, b);
+        } else {
+            int runA = -1, bestA = -1, bestB = -1;
+            for (int i = winLo; i <= winHi; i++) {
+                if (st->raw[i].has) {
+                    if (runA < 0) runA = i;
+                    if (bestA < 0 || i - runA > bestB - bestA) {
+                        bestA = runA;
+                        bestB = i;
+                    }
+                } else {
+                    runA = -1;
+                }
+            }
+            if (bestA >= 0) st->recomputeSpan(bestA, bestB);
+        }
+    }
+    st->openingReady.store(true);
+    const int burstMs = (int)std::chrono::duration_cast<std::chrono::milliseconds>(
+                             std::chrono::steady_clock::now() - burstT0)
+                             .count();
+    Log::Write(Log::Level::Info, Fmt("osv stab opening frame=%d window=%d..%d got=%d/%d ms=%d anchor=%d", anchor,
+                                     winLo, winHi, got, (int)jobs.size(), burstMs, st->anchored.load() ? 1 : 0));
+
+    auto pickNear = [&](int want) {
+        std::vector<int> out;
+        if (want < 1 || st->samplesN <= 0) return out;
+        int center = st->currentFrame();
+        int centerSi = center >= 0 ? center + st->bias : st->bias;
+        if (centerSi < 0) centerSi = 0;
+        if (centerSi >= st->samplesN) centerSi = st->samplesN - 1;
+        for (int d = 0; d < st->samplesN && (int)out.size() < want; d++) {
+            int a = centerSi - d;
+            int b = centerSi + d;
+            if (b >= 0 && b < st->samplesN && !st->sampleDone[b]) out.push_back(b);
+            if ((int)out.size() >= want) break;
+            if (a >= 0 && a < st->samplesN && a != b && !st->sampleDone[a]) out.push_back(a);
+        }
+        return out;
     };
 
     while (!st->stop.load()) {
@@ -1031,43 +1333,66 @@ void runStab(const std::shared_ptr<StabState>& st) {
         }
         if (st->loaded >= (int)st->raw.size() && !st->raw.empty()) {
             st->recomputeAll();
+            savePose(io, *st);
             while (!st->stop.load()) std::this_thread::sleep_for(std::chrono::milliseconds(50));
             break;
         }
-        if (!st->waitIo(io)) break;
-        int si = -1;
-        int centerSi = center >= 0 ? center + st->bias : 0;
-        if (centerSi < 0) centerSi = 0;
-        if (centerSi >= st->samplesN) centerSi = st->samplesN - 1;
-        for (int d = 0; d < st->samplesN; d++) {
-            int a = centerSi - d;
-            int b = centerSi + d;
-            if (a >= 0 && !st->sampleDone[a]) {
-                si = a;
-                break;
+        int pace = io.pace();
+        if (pace >= 2) std::this_thread::sleep_for(std::chrono::milliseconds(40));
+        else if (pace == 1) std::this_thread::sleep_for(std::chrono::milliseconds(15));
+        if (st->stop.load()) break;
+        int want = pace <= 0 ? kBurstWorkers : (pace == 1 ? 1 : kBurstWorkers);
+        std::vector<int> sis = pickNear(want);
+        if (pace >= 2) {
+            // Cushion is thin: only the samples the held picture is about to show.
+            std::vector<int> kept;
+            int pad = std::max(8, (int)std::lround(st->fps * 4.f));
+            for (int si : sis) {
+                int fi = si - st->bias;
+                if (center >= 0 && std::abs(fi - center) <= pad) kept.push_back(si);
             }
-            if (b < st->samplesN && b != a && !st->sampleDone[b]) {
-                si = b;
-                break;
-            }
-            if (a < 0 && b >= st->samplesN) break;
+            sis.swap(kept);
         }
-        if (si < 0) {
-            st->recomputeAll();
-            std::this_thread::sleep_for(std::chrono::milliseconds(40));
+        if (sis.empty()) {
+            if (pace < 2) {
+                st->recomputeAll();
+                if (st->fullDone) savePose(io, *st);
+                std::this_thread::sleep_for(std::chrono::milliseconds(40));
+            }
             continue;
         }
-        SampleParse sp;
-        bool ok = readSample(si, bytes);
-        st->sampleDone[si] = 1;
-        if (!ok) continue;
-        float frameDur = 1.f / std::max(st->fps, 1.f);
-        parseSample(bytes.data(), bytes.size(), st->readoutS, frameDur, sp);
-        if (sp.quats.empty()) continue;
-        storeQuat(si, sp.quats[sp.quats.size() / 2]);
-        int fi = si - st->bias;
-        int pad = std::max(8, (int)(st->fps * 4.f));
-        if (center >= 0 && std::abs(fi - center) <= pad) st->recomputeAround(center);
+        if (sis.size() == 1) {
+            bool ok = readSample(sis[0], bytes, false);
+            if (!ok) {
+                st->sampleDone[sis[0]] = 1;
+                continue;
+            }
+            ingest(sis[0], bytes.data(), (int)bytes.size());
+        } else {
+            std::vector<BurstJob> batch;
+            batch.reserve(sis.size());
+            for (int si : sis) {
+                int32_t sz = locs[si].size;
+                if (sz <= 0 || sz > 4 * 1024 * 1024) {
+                    st->sampleDone[si] = 1;
+                    continue;
+                }
+                BurstJob job;
+                job.si = si;
+                job.off = locs[si].off;
+                job.size = sz;
+                batch.push_back(std::move(job));
+            }
+            parallelRead(st->vm, st->activity, io.cacheMid, io.readMid, batch, st->stop);
+            for (auto& job : batch) {
+                if (!job.ok) {
+                    if (job.si >= 0) st->sampleDone[job.si] = 1;
+                    continue;
+                }
+                ingest(job.si, job.bytes.data(), job.size);
+            }
+        }
+        if (center >= 0) st->recomputeAround(center);
     }
     io.detach();
 }
@@ -1086,7 +1411,14 @@ void OsvStabStart(JavaVM* vm, jobject activity, int64_t durationUs) {
         std::lock_guard<std::mutex> g(gLife);
         gState = st;
     }
-    st->thread = std::thread([st]() { runStab(st); });
+    st->thread = std::thread([st]() {
+        try {
+            runStab(st);
+        } catch (...) {
+            st->openingReady.store(true);
+            Log::Write(Log::Level::Error, "osv stab: worker failed");
+        }
+    });
     Log::Write(Log::Level::Info, Fmt("osv stab start durationUs=%lld", (long long)durationUs));
 }
 
@@ -1112,6 +1444,30 @@ void OsvStabNoteTiming(int64_t positionUs, int64_t durationUs) {
     if (!st) return;
     st->positionUs.store(positionUs);
     if (durationUs > 0) st->durationUs.store(durationUs);
+}
+
+void OsvStabAnchor(int64_t positionUs) {
+    std::shared_ptr<StabState> st;
+    {
+        std::lock_guard<std::mutex> g(gLife);
+        st = gState;
+    }
+    if (!st) return;
+    bool expected = false;
+    if (!st->anchored.compare_exchange_strong(expected, true)) return;
+    if (positionUs < 0) positionUs = 0;
+    st->anchorUs.store(positionUs);
+    st->positionUs.store(positionUs);
+}
+
+bool OsvStabOpeningReady() {
+    std::shared_ptr<StabState> st;
+    {
+        std::lock_guard<std::mutex> g(gLife);
+        st = gState;
+    }
+    if (!st) return true;
+    return st->openingReady.load();
 }
 
 bool OsvStabMatrix(int64_t positionUs, float colMajor16[16]) {

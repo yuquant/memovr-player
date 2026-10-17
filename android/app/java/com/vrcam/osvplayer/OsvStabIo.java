@@ -33,7 +33,9 @@ final class OsvStabIo {
             int bar = body.lastIndexOf('|');
             String smbPath = bar >= 0 ? body.substring(0, bar) : body;
             if (smbPath.isEmpty()) throw new IOException("empty smb path");
-            LocalRangeProxy.ContentSource src = SmbRepository.get().openContentSource(smbPath, false);
+            // Four pipes: djmd is one tiny sample per chunk, so the opening
+            // window is latency-bound. These are not the video prefetch pipes.
+            LocalRangeProxy.ContentSource src = SmbRepository.get().openSideSource(smbPath, 4);
             OsvStabIo io = new OsvStabIo();
             io.smb = src;
             io.length = src.length();

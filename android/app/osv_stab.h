@@ -11,6 +11,18 @@ void OsvStabStop();
 void OsvStabNoteTiming(int64_t positionUs, int64_t durationUs);
 
 /**
+ * First picture the player will actually show (after the startup seek).
+ * The opening IMU window is built around this timestamp.
+ */
+void OsvStabAnchor(int64_t positionUs);
+
+/**
+ * False while the opening window is still being read.
+ * True when it is published, stab is idle, or the clip has no djmd.
+ */
+bool OsvStabOpeningReady();
+
+/**
  * Column-major 4×4 for the frame at `positionUs`.
  * False → leave the picture unstabilized (identity).
  */

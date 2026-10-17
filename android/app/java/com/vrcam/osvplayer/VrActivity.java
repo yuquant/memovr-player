@@ -6,7 +6,12 @@ import android.os.Bundle;
 import android.os.ParcelFileDescriptor;
 import android.util.Log;
 
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
 import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -212,6 +217,77 @@ public class VrActivity extends NativeActivity {
         } catch (Exception e) {
             Log.w(TAG, "stab read failed: " + e.getMessage());
             return -1;
+        }
+    }
+
+    /** Video prefetch cache. -1 when this range is not on disk yet. */
+    public int stabReadCached(long offset, byte[] dst, int len) {
+        String key = videoKey != null ? videoKey : "";
+        if (!key.startsWith("smb:")) return -1;
+        return SmbStreamingSession.copyIfCached(offset, dst, len);
+    }
+
+    /** Parsed quats from a previous open of this same path+size. Null if none. */
+    public byte[] stabPoseLoad() {
+        File f = stabPoseFile();
+        if (f == null || !f.isFile()) return null;
+        long n = f.length();
+        if (n < 52 || n > 16L * 1024 * 1024) return null;
+        byte[] b = new byte[(int) n];
+        try (FileInputStream in = new FileInputStream(f)) {
+            int got = 0;
+            while (got < b.length) {
+                int r = in.read(b, got, b.length - got);
+                if (r < 0) return null;
+                got += r;
+            }
+            return b;
+        } catch (Exception e) {
+            Log.w(TAG, "stab pose load: " + e.getMessage());
+            return null;
+        }
+    }
+
+    public void stabPoseSave(byte[] data) {
+        if (data == null || data.length < 52 || data.length > 16 * 1024 * 1024) return;
+        File f = stabPoseFile();
+        if (f == null) return;
+        File tmp = new File(f.getParentFile(), f.getName() + ".tmp");
+        try (FileOutputStream out = new FileOutputStream(tmp)) {
+            out.write(data);
+            out.getFD().sync();
+        } catch (Exception e) {
+            //noinspection ResultOfMethodCallIgnored
+            tmp.delete();
+            Log.w(TAG, "stab pose save: " + e.getMessage());
+            return;
+        }
+        //noinspection ResultOfMethodCallIgnored
+        f.delete();
+        if (!tmp.renameTo(f)) {
+            //noinspection ResultOfMethodCallIgnored
+            tmp.delete();
+        }
+    }
+
+    private File stabPoseFile() {
+        String key = videoKey != null && !videoKey.isEmpty() ? videoKey : videoPath;
+        if (key == null || key.isEmpty()) return null;
+        try {
+            MessageDigest md = MessageDigest.getInstance("SHA-256");
+            byte[] dig = md.digest(key.getBytes(StandardCharsets.UTF_8));
+            char[] hex = new char[32];
+            final char[] digits = "0123456789abcdef".toCharArray();
+            for (int i = 0; i < 16; i++) {
+                int v = dig[i] & 0xff;
+                hex[i * 2] = digits[v >>> 4];
+                hex[i * 2 + 1] = digits[v & 0xf];
+            }
+            File dir = new File(getCacheDir(), "osv_stab");
+            if (!dir.isDirectory() && !dir.mkdirs()) return null;
+            return new File(dir, new String(hex) + ".osvstab");
+        } catch (Exception e) {
+            return null;
         }
     }
 

@@ -15,6 +15,7 @@ import com.hierynomus.smbj.connection.Connection;
 import com.hierynomus.smbj.session.Session;
 import com.hierynomus.smbj.share.DiskShare;
 
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -397,6 +398,77 @@ public final class SmbRepository {
         if (multiPipe && first.size >= BIG_FILE_FOR_MULTI_PIPE) {
             expandPipesAsync(mux, p.share, filePath, EXTRA_PLAY_PIPES);
         }
+        return mux;
+    }
+
+    /**
+     * Separate multiplex for djmd. Pipes are opened together so the first
+     * seconds of samples can be in flight at once. Not the video prefetch set.
+     */
+    public LocalRangeProxy.ContentSource openSideSource(String smbPath, int pipes) throws IOException {
+        Parsed p = parse(smbPath);
+        String filePath = p.relative.replace('/', '\\');
+        synchronized (lock) {
+            ensureSession();
+        }
+        int n = Math.max(1, Math.min(pipes, 4));
+        SmbConfig cfg = playPipeConfig != null ? playPipeConfig : playConfig();
+        ExecutorService pool = Executors.newFixedThreadPool(n, r -> {
+            Thread t = new Thread(r, "osv-stab-pipe");
+            t.setDaemon(true);
+            return t;
+        });
+        List<CompletableFuture<PlayPipe>> futs = new ArrayList<>();
+        for (int i = 0; i < n; i++) {
+            futs.add(CompletableFuture.supplyAsync(() -> {
+                try {
+                    return openPlayPipeWith(cfg, p.share, filePath);
+                } catch (Exception e) {
+                    Log.w(TAG, "side pipe: " + e.getMessage());
+                    return null;
+                }
+            }, pool));
+        }
+        pool.shutdown();
+        long start = System.nanoTime();
+        long deadline = start + 8_000_000_000L;
+        while (System.nanoTime() < deadline) {
+            int done = 0;
+            for (CompletableFuture<PlayPipe> f : futs) {
+                if (f.isDone()) done++;
+            }
+            if (done == futs.size()) break;
+            if (done >= 1 && System.nanoTime() - start > 800_000_000L) break;
+            try {
+                Thread.sleep(15);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                break;
+            }
+        }
+        List<PlayPipe> opened = new ArrayList<>();
+        for (CompletableFuture<PlayPipe> f : futs) {
+            if (!f.isDone()) {
+                f.whenComplete((pipe, err) -> {
+                    if (pipe != null) pipe.close();
+                });
+                continue;
+            }
+            PlayPipe pipe;
+            try {
+                pipe = f.getNow(null);
+            } catch (Exception e) {
+                pipe = null;
+            }
+            if (pipe != null) opened.add(pipe);
+        }
+        if (opened.isEmpty()) throw new IOException("SMB 姿态连接失败");
+        int readCap = playMaxReadSize > 0 ? playMaxReadSize : 8 * 1024 * 1024;
+        MultiplexSource mux = new MultiplexSource(opened.get(0), readCap);
+        for (int i = 1; i < opened.size(); i++) {
+            if (!mux.addPipe(opened.get(i))) opened.get(i).close();
+        }
+        Log.i(TAG, "stab side pipes=" + mux.pipeCount() + " " + filePath);
         return mux;
     }
 

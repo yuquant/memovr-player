@@ -1,6 +1,7 @@
 #include "player.h"
 #include "pch.h"
 #include "common.h"
+#include "osv_stab.h"
 #include <jni.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -662,6 +663,16 @@ void CPlayer::runStereo(ANativeWindow* leftWin, ANativeWindow* rightWin) {
     int previewBudget = (mHevcCount <= 1) ? 8 : 1;
     int previewWait = 0;
     int64_t waitSamplesSinceUs = NowUs();
+    // Hold the first picture until the opening IMU window is smoothed, but
+    // never longer than this after that picture is on screen.
+    bool stabGate = true;
+    bool stabAnchored = false;
+    int64_t stabHoldSinceUs = 0;
+    auto stabHold = [&]() -> bool {
+        if (!stabGate || OsvStabOpeningReady()) return false;
+        if (stabHoldSinceUs == 0) stabHoldSinceUs = NowUs();
+        return NowUs() - stabHoldSinceUs < 2000000;
+    };
 
     int stallRecoverCount = 0;
     // Not static: a previous clip must not leave this thread believing it is still held.
@@ -726,6 +737,11 @@ void CPlayer::runStereo(ANativeWindow* leftWin, ANativeWindow* rightWin) {
             continue;
         }
 
+        if (!stabAnchored) {
+            OsvStabAnchor(mPositionUs.load());
+            stabAnchored = true;
+        }
+
         if (mPaused.load() && !scrubPreview && !previewPending) {
             if (mClockOn.load()) {
                 mClockT0Us.store(clockT0ForPts(mPositionUs.load())); // keep clock frozen at current pos
@@ -755,12 +771,15 @@ void CPlayer::runStereo(ANativeWindow* leftWin, ANativeWindow* rightWin) {
             }
         }
 
-        // First picture of this seek is already on screen. Keep it there until the
-        // cushion is ready — do not play the next frames into an empty cache.
+        // First picture of this seek is already on screen. Keep it until the
+        // SMB cushion is ready and the opening stabilization window is in,
+        // so playback does not run into an empty cache or an unstabilized start.
         if (shownDuringHold) {
-            if (!bufferHold) {
+            const bool waitingStab = stabHold();
+            if (!bufferHold && !waitingStab) {
                 shownDuringHold = false;
                 holdReportUs = -1;
+                stabGate = false;
             } else {
                 if (mClockOn.load()) {
                     mClockT0Us.store(clockT0ForPts(mPositionUs.load()));
@@ -778,9 +797,14 @@ void CPlayer::runStereo(ANativeWindow* leftWin, ANativeWindow* rightWin) {
                 mClockT0Us.store(clockT0ForPts(mPositionUs.load()));
             }
             Log::Write(Log::Level::Info,
-                       Fmt("preview frame pts=%lld hold=%d", (long long)mPositionUs.load(), bufferHold ? 1 : 0));
-            if (bufferHold && !scrubPreview) shownDuringHold = true;
-            else holdReportUs = -1;
+                       Fmt("preview frame pts=%lld hold=%d stab=%d", (long long)mPositionUs.load(), bufferHold ? 1 : 0,
+                           (stabGate && !OsvStabOpeningReady()) ? 1 : 0));
+            const bool wantStab = stabGate && !OsvStabOpeningReady();
+            if ((bufferHold || wantStab) && !scrubPreview) shownDuringHold = true;
+            else {
+                holdReportUs = -1;
+                if (!scrubPreview) stabGate = false;
+            }
         }
         if (scrubPreview && presented) {
             scrubPreview = false;

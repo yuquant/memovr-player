@@ -1303,7 +1303,9 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
                 bool stabOn = false;
                 if (fisheye && !tbFish && m_player) {
                     const int64_t shown = m_player->getPositionUs();
-                    const int64_t prefetch = m_pendingSeekTargetUs >= 0 ? m_pendingSeekTargetUs : shown;
+                    const int64_t queued = m_player->getSeekTargetUs();
+                    const int64_t prefetch = m_pendingSeekTargetUs >= 0 ? m_pendingSeekTargetUs
+                                             : (queued >= 0 ? queued : shown);
                     OsvStabNoteTiming(prefetch, m_player->getDurationUs());
                     stabOn = OsvStabMatrix(shown, stab);
                 }

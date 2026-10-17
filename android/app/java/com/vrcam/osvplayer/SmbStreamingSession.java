@@ -231,6 +231,46 @@ public final class SmbStreamingSession {
         return 2;
     }
 
+    /**
+     * Bytes already in the local play cache. -1 if any block in the range is still
+     * missing, so the caller falls back to its own SMB read.
+     */
+    public static int copyIfCached(long offset, byte[] dst, int len) {
+        if (dst == null || len <= 0 || offset < 0) return -1;
+        SmbStreamingSession s;
+        synchronized (SmbStreamingSession.class) {
+            s = sCurrent;
+        }
+        if (s == null || s.closed) return -1;
+        return s.copyIfFilled(offset, dst, len);
+    }
+
+    private int copyIfFilled(long offset, byte[] dst, int len) {
+        if (len > dst.length || offset > size || offset + (long) len > size) return -1;
+        if (blockSize <= 0) return -1;
+        int first = (int) (offset / blockSize);
+        int last = (int) ((offset + (long) len - 1L) / blockSize);
+        if (first < 0 || last >= blockCount) return -1;
+        synchronized (metaLock) {
+            if (closed) return -1;
+            for (int i = first; i <= last; i++) {
+                if (!filled.get(i)) return -1;
+            }
+        }
+        try {
+            int got = 0;
+            while (got < len) {
+                ByteBuffer bb = ByteBuffer.wrap(dst, got, len - got);
+                int n = cacheCh.read(bb, offset + got);
+                if (n <= 0) return -1;
+                got += n;
+            }
+            return got;
+        } catch (Exception e) {
+            return -1;
+        }
+    }
+
     /** Peek without clearing — VrActivity captures ownership at onCreate. */
     public static SmbStreamingSession peekCurrent() {
         synchronized (SmbStreamingSession.class) {

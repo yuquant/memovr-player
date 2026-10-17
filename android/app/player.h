@@ -43,6 +43,8 @@ public:
 
     int64_t getDurationUs() const { return mDurationUs.load(); }
     int64_t getPositionUs() const { return mPositionUs.load(); }
+    /** Queued seek, or -1 when the worker has already taken it. */
+    int64_t getSeekTargetUs() const { return mSeekTargetUs.load(); }
     float getVolume() const { return mVolume.load(); }
     bool isPaused() const { return mPaused.load(); }
     void togglePause();
