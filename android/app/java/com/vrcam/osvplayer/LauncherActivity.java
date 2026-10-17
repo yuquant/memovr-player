@@ -617,6 +617,7 @@ public class LauncherActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
+        if (mThumbs != null) mThumbs.resumeAfterPlayback();
         refreshUsbSideNav();
         if (consumePendingAdjacentPlay()) {
             return;
@@ -2050,6 +2051,8 @@ public class LauncherActivity extends Activity {
         VrActivity.photoMode = entry.isPhoto();
         VrActivity.setPlayQueue(entry.isPhoto() ? mLastPhotoPlaylist : mLastOsvPlaylist, entry);
         VrActivity.videoKey = entry.prefsKey();
+        // Stop gallery thumb SMB so the play stream keeps the link.
+        if (mThumbs != null) mThumbs.pauseForPlayback();
         if (entry.isPhoto()) {
             VrActivity.videoMode = resolveJpegMode(entry);
             startVr(entry.name, -1);
@@ -2086,6 +2089,7 @@ public class LauncherActivity extends Activity {
                 android.util.Log.e("OsvSmb", "stream play failed", e);
                 SmbStreamingSession.releaseCurrent();
                 runOnUiThread(() -> {
+                    if (mThumbs != null) mThumbs.resumeAfterPlayback();
                     mStatus.setText("SMB 播放失败: " + e.getMessage());
                     Toast.makeText(this, "无法播放: " + e.getMessage(), Toast.LENGTH_LONG).show();
                 });

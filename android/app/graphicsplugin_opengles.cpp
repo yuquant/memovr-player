@@ -1817,7 +1817,37 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
     static bool IsApproxSbsErpAspect(int w, int h) {
         if (w < 16 || h < 16) return false;
         const float ratio = w / (float)h;
-        return ratio >= 1.90f && ratio <= 2.12f;
+        return ratio >= 1.85f && ratio <= 2.20f;
+    }
+
+    void ReclassifyVideoModeBySize(int width, int height) override {
+        if (!m_options || width < 16 || height < 16) return;
+        // Dual-fisheye .osv is identified by djmd / path — do not override from aspect.
+        if (m_options->VideoMode == "190-FISHEYE") return;
+        // Kandao Q3U already tagged TB via kfix — keep even if size parse is odd.
+        if (m_options->VideoMode == "200-FISHEYE-TB") return;
+
+        std::string want;
+        if (height == width * 2) {
+            want = "200-FISHEYE-TB";
+        } else if (IsApproxSbsErpAspect(width, height)) {
+            want = "SBS-ERP-VR180";
+        } else {
+            want = "2D";
+        }
+        if (m_options->VideoMode == want) return;
+        Log::Write(Log::Level::Info,
+                   Fmt("reclassify VideoMode %s → %s from coded size %dx%d",
+                       m_options->VideoMode.c_str(), want.c_str(), width, height));
+        m_options->VideoMode = want;
+        if (want == "SBS-ERP-VR180" || want == "200-FISHEYE-TB" || want == "2D") {
+            m_colorMode = 0;
+            m_contrast = 1.f;
+            m_saturation = 1.f;
+            m_exposure = 1.f;
+            m_gamma = 1.f;
+        }
+        ApplyVideoModeGeometry(width, height);
     }
 
     /**

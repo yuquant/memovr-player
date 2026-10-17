@@ -1,6 +1,7 @@
 package com.vrcam.osvplayer;
 
 import android.graphics.BitmapFactory;
+import android.media.MediaMetadataRetriever;
 import android.os.ParcelFileDescriptor;
 import android.system.Os;
 import android.system.OsConstants;
@@ -10,6 +11,8 @@ import java.io.File;
 import java.io.FileInputStream;
 import java.io.RandomAccessFile;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Locale;
 
 /**
@@ -30,9 +33,10 @@ public final class Mp4Probe {
     /**
      * Acceptable W/H for SBS ERP VR180 (nominal 2.0; each eye is ~1:1).
      * Must NOT include common flat ratios: 16:9≈1.78, 21:9≈2.33.
+     * Slightly wide so near-2 packs (e.g. 4096×2160≈1.90, lightly cropped) still match.
      */
-    private static final float SBS_RATIO_MIN = 1.90f;
-    private static final float SBS_RATIO_MAX = 2.12f;
+    private static final float SBS_RATIO_MIN = 1.85f;
+    private static final float SBS_RATIO_MAX = 2.20f;
 
     private Mp4Probe() {}
 
@@ -47,7 +51,8 @@ public final class Mp4Probe {
             byte[] buf = new byte[take];
             raf.seek(len - take);
             raf.readFully(buf);
-            String mode = detectFromBytes(buf);
+            int[] mmr = sizeFromRetrieverPath(localPath);
+            String mode = detectFromBytes(buf, mmr);
             if (!MODE_2D.equals(mode)) return mode;
             // Rare: moov at start — also scan head for size / kfix
             if (len > take) {
@@ -55,7 +60,7 @@ public final class Mp4Probe {
                 int head = (int) Math.min(len, 512 * 1024);
                 byte[] hbuf = new byte[head];
                 raf.readFully(hbuf);
-                return detectFromBytes(hbuf);
+                return detectFromBytes(hbuf, mmr);
             }
             return mode;
         } catch (Exception e) {
@@ -91,7 +96,8 @@ public final class Mp4Probe {
                 System.arraycopy(buf, 0, slim, 0, n);
                 buf = slim;
             }
-            String mode = detectFromBytes(buf);
+            int[] mmr = sizeFromRetrieverFd(pfd);
+            String mode = detectFromBytes(buf, mmr);
             if (!MODE_2D.equals(mode)) return mode;
             if (len > take) {
                 int head = (int) Math.min(len, 512 * 1024);
@@ -109,7 +115,7 @@ public final class Mp4Probe {
                         System.arraycopy(hbuf, 0, slim, 0, n);
                         hbuf = slim;
                     }
-                    return detectFromBytes(hbuf);
+                    return detectFromBytes(hbuf, mmr);
                 }
             }
             return mode;
@@ -198,7 +204,7 @@ public final class Mp4Probe {
                 System.arraycopy(buf, 0, slim, 0, n);
                 buf = slim;
             }
-            return detectFromBytes(buf);
+            return detectFromBytes(buf, null);
         } catch (Exception e) {
             Log.w(TAG, "detect smb failed: " + e.getMessage());
             return MODE_2D;
@@ -213,6 +219,14 @@ public final class Mp4Probe {
     }
 
     static String detectFromBytes(byte[] buf) {
+        return detectFromBytes(buf, null);
+    }
+
+    /**
+     * @param preferredSize optional MediaMetadataRetriever / extractor size; preferred over
+     *                      box-scan when present (box scan can hit false fourcc matches).
+     */
+    static String detectFromBytes(byte[] buf, int[] preferredSize) {
         if (buf == null || buf.length < 16) return MODE_2D;
         // DJI .osv: dual fisheye + djmd. Without this, a square HEVC sample
         // looks like flat 2D when the file browser omits the .osv name.
@@ -221,7 +235,10 @@ public final class Mp4Probe {
             return MODE_OSV_FISHEYE;
         }
         boolean kandao = hasKandaoKfix(buf);
-        int[] wh = findVisualSize(buf);
+        int[] wh = preferredSize;
+        if (wh == null || wh[0] < 16 || wh[1] < 16) {
+            wh = findVisualSize(buf);
+        }
         boolean tb = wh != null && wh[0] > 0 && wh[1] == wh[0] * 2;
         if (kandao || tb) {
             Log.i(TAG, "mode=" + MODE_TB_FISHEYE_200
@@ -236,6 +253,59 @@ public final class Mp4Probe {
         Log.i(TAG, "mode=" + MODE_2D
                 + (wh != null ? (" size=" + wh[0] + "x" + wh[1]) : " size=?"));
         return MODE_2D;
+    }
+
+    private static int[] sizeFromRetrieverPath(String path) {
+        MediaMetadataRetriever r = new MediaMetadataRetriever();
+        try {
+            r.setDataSource(path);
+            return sizeFromRetriever(r);
+        } catch (Exception e) {
+            Log.w(TAG, "mmr path failed: " + e.getMessage());
+            return null;
+        } finally {
+            try {
+                r.release();
+            } catch (Exception ignored) {
+            }
+        }
+    }
+
+    private static int[] sizeFromRetrieverFd(ParcelFileDescriptor pfd) {
+        if (pfd == null) return null;
+        ParcelFileDescriptor dup = null;
+        MediaMetadataRetriever r = new MediaMetadataRetriever();
+        try {
+            // Dup so MMR seeking does not disturb the caller's FD offset.
+            dup = pfd.dup();
+            r.setDataSource(dup.getFileDescriptor());
+            return sizeFromRetriever(r);
+        } catch (Exception e) {
+            Log.w(TAG, "mmr fd failed: " + e.getMessage());
+            return null;
+        } finally {
+            try {
+                r.release();
+            } catch (Exception ignored) {
+            }
+            if (dup != null) {
+                try {
+                    dup.close();
+                } catch (Exception ignored) {
+                }
+            }
+        }
+    }
+
+    private static int[] sizeFromRetriever(MediaMetadataRetriever r) {
+        String ws = r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH);
+        String hs = r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT);
+        if (ws == null || hs == null) return null;
+        int w = Integer.parseInt(ws);
+        int h = Integer.parseInt(hs);
+        if (w < 16 || h < 16) return null;
+        Log.i(TAG, "mmr size=" + w + "x" + h);
+        return new int[]{w, h};
     }
 
     /** True when an stsd / sample entry fourcc {@code djmd} appears in the scan window. */
@@ -367,15 +437,26 @@ public final class Mp4Probe {
                 || indexOfAscii(buf, start, end, "Ultra") >= 0);
     }
 
+    /**
+     * Collect coded sizes from VisualSampleEntry (hvc1/hev1/avc1/av01) and tkhd.
+     * Prefers TB (h==2w), then SBS (~2:1), then largest area — never the first
+     * random fourcc hit in mdat/codec config.
+     */
     private static int[] findVisualSize(byte[] buf) {
+        List<int[]> cands = new ArrayList<>();
         for (String fourcc : new String[]{"hvc1", "hev1", "avc1", "av01"}) {
             int t = 0;
             while ((t = indexOfAscii(buf, t, fourcc)) >= 0) {
-                if (t + 28 <= buf.length) {
-                    int w = u16be(buf, t + 24);
-                    int h = u16be(buf, t + 26);
-                    if (w >= 16 && h >= 16 && w <= 16384 && h <= 16384) {
-                        return new int[]{w, h};
+                // ISO BMFF: box = size(4)+type(4)+body. VisualSampleEntry width/height
+                // are at body offsets 24/26 → type-relative t+28 / t+30.
+                if (t >= 4 && t + 32 <= buf.length) {
+                    long boxSize = u32be(buf, t - 4);
+                    if (boxSize >= 86L && boxSize <= 10_000_000L) {
+                        int w = u16be(buf, t + 28);
+                        int h = u16be(buf, t + 30);
+                        if (w >= 16 && h >= 16 && w <= 16384 && h <= 16384) {
+                            cands.add(new int[]{w, h});
+                        }
                     }
                 }
                 t += 4;
@@ -390,13 +471,43 @@ public final class Mp4Probe {
                     if (off + 8 <= buf.length) {
                         int w = (int) (u32be(buf, off) >> 16);
                         int h = (int) (u32be(buf, off + 4) >> 16);
-                        if (w >= 16 && h >= 16) return new int[]{w, h};
+                        if (w >= 16 && h >= 16 && w <= 16384 && h <= 16384) {
+                            cands.add(new int[]{w, h});
+                        }
                     }
                 }
             }
             t += 4;
         }
-        return null;
+        return pickBestSize(cands);
+    }
+
+    private static int[] pickBestSize(List<int[]> cands) {
+        if (cands == null || cands.isEmpty()) return null;
+        int[] bestTb = null;
+        long bestTbArea = -1;
+        int[] bestSbs = null;
+        long bestSbsArea = -1;
+        int[] bestAny = null;
+        long bestAnyArea = -1;
+        for (int[] wh : cands) {
+            long area = (long) wh[0] * (long) wh[1];
+            if (area > bestAnyArea) {
+                bestAnyArea = area;
+                bestAny = wh;
+            }
+            if (wh[0] > 0 && wh[1] == wh[0] * 2 && area > bestTbArea) {
+                bestTbArea = area;
+                bestTb = wh;
+            }
+            if (isApproxSbsErpAspect(wh[0], wh[1]) && area > bestSbsArea) {
+                bestSbsArea = area;
+                bestSbs = wh;
+            }
+        }
+        if (bestTb != null) return bestTb;
+        if (bestSbs != null) return bestSbs;
+        return bestAny;
     }
 
     private static int indexOfAscii(byte[] buf, int from, String ascii) {

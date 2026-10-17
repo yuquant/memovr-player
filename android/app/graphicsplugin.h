@@ -52,6 +52,9 @@ struct IGraphicsPlugin {
 
     virtual void SetVideoWidthHeight(int32_t videoWidth, int32_t videoHeight) {};
 
+    /** After MediaExtractor reports coded size: fix 2D↔SBS (and TB-by-size) if probe was wrong. */
+    virtual void ReclassifyVideoModeBySize(int width, int height) { (void)width; (void)height; }
+
     virtual void SetPlayer(CPlayer* player) {}
     virtual void SetPhotoMode(bool photo) { (void)photo; }
 

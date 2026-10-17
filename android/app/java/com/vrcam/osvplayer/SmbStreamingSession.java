@@ -40,18 +40,10 @@ public final class SmbStreamingSession {
      * keyframe read while the 10s cushion keeps filling.
      */
     private static final int INITIAL_BUFFER_BLOCKS = 1;
-    /** Resume playback after a cache-end pause once this much media is ahead. */
+    /** Do not read further until this much media is cached ahead of the demuxer. */
     private static final double RESUME_AHEAD_SEC = 10.0;
-    /** Keep prefetching up to this much media ahead, then idle until under 10s. */
+    /** Keep prefetching until this much media is cached ahead of the demuxer. */
     private static final double TARGET_AHEAD_SEC = 20.0;
-    /**
-     * Stop demuxer reads once the cached run past the read cursor is shorter than
-     * this. A keyframe is ~2MB; 0.8s of this bitrate is well above that, so the
-     * read never blocks inside SMB. 0.4s measured from the on-screen position was
-     * too late: the extractor sits on the cache edge while the picture still has
-     * ~1–2s queued, and each keyframe hitch looked like a stutter every couple seconds.
-     */
-    private static final double CACHE_END_SEC = 0.8;
     /** Used only until the player reports duration (~40 Mbps). */
     private static final double FALLBACK_BYTES_PER_SEC = 5.0 * 1024 * 1024;
     private static final int PREFETCH_WORKERS = 4;
@@ -98,8 +90,6 @@ public final class SmbStreamingSession {
     private final AtomicBoolean pictureFirst = new AtomicBoolean(false);
     private final AtomicBoolean snapConfirmed = new AtomicBoolean(true);
     private volatile long snapWaitSinceNs;
-    /** Blocks to pull for the seek picture before the 10s cushion (~one keyframe). */
-    private static final int PICTURE_FIRST_BLOCKS = 8;
     private long lastStatusLogNs;
 
     private SmbStreamingSession(LocalRangeProxy.ContentSource source, File cacheFile,
@@ -226,8 +216,8 @@ public final class SmbStreamingSession {
         }
         if (s == null || s.closed) return 0;
         if (!s.playbackPrimed.get() || s.rebufferHold.get()) return 2;
-        if (s.aheadSatisfiedFrom(s.playbackByte(), TARGET_AHEAD_SEC)) return 0;
-        if (s.aheadSatisfiedFrom(s.playbackByte(), RESUME_AHEAD_SEC)) return 1;
+        if (s.aheadSatisfiedFrom(s.consumptionHead(), TARGET_AHEAD_SEC)) return 0;
+        if (s.aheadSatisfiedFrom(s.consumptionHead(), RESUME_AHEAD_SEC)) return 1;
         return 2;
     }
 
@@ -555,19 +545,16 @@ public final class SmbStreamingSession {
     private void noteDecoderSnap(long offset, int want) {
         if (want < 32 * 1024 || offset < 0 || offset >= size) return;
         if (offset >= size - 8L * blockSize && offset > 32L * blockSize) return;
-        // Steady playback and the first open must not move the window.
-        // Seek sets pictureFirst before the extractor touches the new keyframe.
-        if (!pictureFirst.get() && snapConfirmed.get()) return;
-        long estimate = playbackAnchorByte();
-        long predicted = playbackByte();
-        long slack = Math.max(4L * blockSize, bytesForSeconds(2));
-        boolean far = Math.abs(offset - predicted) > slack;
-        if (snapConfirmed.get() && !far) return;
+        long frontier = readFrontier.get();
+        long slack = Math.max(8L * blockSize, bytesForSeconds(8));
+        // Sequential reads stay on the frontier. A real seek/layout miss is far
+        // from it — retarget so prefetch is not filling a window the demuxer left.
+        if (frontier > 0 && Math.abs(offset - frontier) <= slack) return;
         long block = (offset / blockSize) * (long) blockSize;
+        long estimate = playbackAnchorByte();
         byteCorrection.set(block - estimate);
         correctionKnown.set(true);
         snapConfirmed.set(true);
-        pictureFirst.set(true);
         readFrontier.set(block);
         playheadOffset.set(block);
         fillingToTarget.set(true);
@@ -606,32 +593,15 @@ public final class SmbStreamingSession {
     }
 
     /**
-     * Byte the demuxer will read next, when that cursor is still in the playback
-     * neighborhood. Moov/index probes far from the picture are ignored so they
-     * cannot drag the cushion to EOF.
+     * Next byte the demuxer will read. The 10s hold and 20s prefetch are measured
+     * from here. Time×size/duration is only a hint before the first real read.
      */
-    private long demandHead() {
-        long play = playbackByte();
+    private long consumptionHead() {
         long read = readFrontier.get();
-        if (read <= 0) return play;
-        long slack = Math.max(8L * blockSize, bytesForSeconds(8));
-        if (read < play - slack || read > play + slack) return play;
-        return read;
-    }
-
-    /**
-     * First byte the prefetch window must cover (picture and demuxer).
-     * Step back ~2s so the keyframe before a seek point is already downloading
-     * when the decoder asks for the first picture.
-     */
-    private long prefetchFrom() {
-        long play = playbackByte();
-        long demand = demandHead();
-        long from = Math.min(play, demand);
-        long back = bytesForSeconds(2);
-        if (from > back) from -= back;
-        else from = 0;
-        return from;
+        if (read > 0 && read < size) return read;
+        long off = playheadOffset.get();
+        if (off > 0 && off < size) return off;
+        return playbackByte();
     }
 
     /**
@@ -645,16 +615,13 @@ public final class SmbStreamingSession {
         if (s == null || s.closed) return false;
         if (positionUs >= 0) {
             long prev = s.playbackUs.getAndSet(positionUs);
-            // Seek / resume: the old read cursor is a different part of the file.
+            // Only a real seek should retarget the cushion. A 0.4s PTS wobble
+            // used to restart prefetch every GOP and collapse throughput.
             long delta = positionUs - prev;
-            // Ignore the sync-sample pullback (picture PTS is up to a GOP before the
-            // bar). Treating that as another seek restarted the 10s download.
-            boolean keyframePullback = s.pictureFirst.get() && delta < 0 && -delta < 8_000_000L;
-            if (!keyframePullback && (delta > 400_000L || delta < -400_000L)) {
+            if (delta > 5_000_000L || delta < -3_000_000L) {
                 s.pictureFirst.set(true);
                 s.fillingToTarget.set(true);
                 if (!s.correctionKnown.get()) {
-                    // Decoder must read the real keyframe before workers fill a guess.
                     s.snapConfirmed.set(false);
                     s.snapWaitSinceNs = System.nanoTime();
                 } else {
@@ -669,30 +636,27 @@ public final class SmbStreamingSession {
     }
 
     private boolean refreshHold() {
-        long anchor = playbackByte();
-        long demand = demandHead();
-        boolean restCached = aheadSatisfiedFrom(demand, 1.0e9);
-        double ahead = aheadSecondsFrom(demand);
-        double playAhead = aheadSecondsFrom(anchor);
+        long head = consumptionHead();
+        boolean restCached = aheadSatisfiedFrom(head, 1.0e9);
+        double ahead = aheadSecondsFrom(head);
         long now = System.nanoTime();
         if (now - lastStatusLogNs > 2_000_000_000L) {
             lastStatusLogNs = now;
             Log.i(TAG, "buf readAheadSec=" + String.format(java.util.Locale.US, "%.1f", ahead)
-                    + " playAheadSec=" + String.format(java.util.Locale.US, "%.1f", playAhead)
                     + " held=" + rebufferHold.get()
                     + " primed=" + playbackPrimed.get()
                     + " posUs=" + playbackUs.get()
+                    + " head=" + head
                     + " bps=" + (long) bytesPerSecond());
         }
         if (!playbackPrimed.get()) {
-            boolean primeRest = aheadSatisfiedFrom(anchor, 1.0e9);
-            if (aheadSatisfiedFrom(anchor, RESUME_AHEAD_SEC) || primeRest) {
+            if (aheadSatisfiedFrom(head, RESUME_AHEAD_SEC) || restCached) {
                 playbackPrimed.set(true);
                 rebufferHold.set(false);
                 sBuffering.set(false);
                 publishHud();
                 Log.i(TAG, "prime ready, start playback aheadSec="
-                        + String.format(java.util.Locale.US, "%.1f", aheadSecondsFrom(anchor)));
+                        + String.format(java.util.Locale.US, "%.1f", ahead));
                 return false;
             }
             rebufferHold.set(true);
@@ -703,36 +667,32 @@ public final class SmbStreamingSession {
             }
             return true;
         }
-        if (rebufferHold.get()) {
-            if (aheadSatisfiedFrom(demand, RESUME_AHEAD_SEC) || restCached) {
+        // Ahead of the demuxer: under 10s, stop reads so workers (not the decoder
+        // thread) refill. At/above 10s, play, while prefetch keeps going to 20s.
+        if (restCached || aheadSatisfiedFrom(head, RESUME_AHEAD_SEC)) {
+            if (rebufferHold.get()) {
                 rebufferHold.set(false);
                 sBuffering.set(false);
                 publishHud();
                 Log.i(TAG, "resume playback readAheadSec="
                         + String.format(java.util.Locale.US, "%.1f", ahead));
-                return false;
             }
-            return true;
+            return false;
         }
-        // Demuxer is about to fall off the cached run. Stop reads (do not download
-        // on the decoder thread) and rebuild a 10s cushion.
-        if (!restCached && ahead < CACHE_END_SEC) {
+        if (!rebufferHold.get()) {
             rebufferHold.set(true);
             fillingToTarget.set(true);
             sBuffering.set(true);
             publishHud();
             Log.i(TAG, "cache end → hold until " + (int) RESUME_AHEAD_SEC
-                    + "s readAheadSec=" + String.format(java.util.Locale.US, "%.1f", ahead)
-                    + " playAheadSec=" + String.format(java.util.Locale.US, "%.1f", playAhead));
-            return true;
+                    + "s readAheadSec=" + String.format(java.util.Locale.US, "%.1f", ahead));
         }
-        return false;
+        return true;
     }
 
     /**
-     * Next hole in the 20s window ahead of the demuxer (and the picture).
-     * Below 10s (or already topping up): keep filling until 20s.
-     * At or above 20s: stop until the read cursor falls back under 10s.
+     * Next hole in the 20s window ahead of the demuxer cursor.
+     * Keep filling whenever that window is short of 20s; idle only once it is full.
      */
     private int claimNextPrefetchBlock() {
         if (pictureFirst.get() && !snapConfirmed.get()) {
@@ -743,33 +703,20 @@ public final class SmbStreamingSession {
             playheadOffset.set(at);
             Log.i(TAG, "snap wait elapsed, prefetch estimate byte=" + at);
         }
-        if (pictureFirst.get()) {
-            long origin = playbackByte();
-            int picStart = (int) (origin / blockSize);
-            if (picStart > 0) picStart--;
-            int picLimit = Math.min(blockCount, picStart + PICTURE_FIRST_BLOCKS);
-            for (int bi = picStart; bi < picLimit; bi++) {
-                synchronized (metaLock) {
-                    if (filled.get(bi)) continue;
-                }
-                if (inflight.containsKey(bi)) continue;
-                return bi;
-            }
-            pictureFirst.set(false);
-            Log.i(TAG, "picture bytes ready, one cushion from " + origin);
-        }
-        long from = prefetchFrom();
-        long cover = Math.max(playbackByte(), demandHead());
+        pictureFirst.set(false);
+        // Measured from the demuxer cursor, not the on-screen time estimate.
+        // Idle only at 20s; anything less keeps the pipes full so playback
+        // does not fall through to one-at-a-time SMB reads (few MB/s, ~1s hits).
+        long cover = consumptionHead();
+        long from = cover;
+        long back = bytesForSeconds(2);
+        if (from > back) from -= back;
         int start = Math.max(0, (int) (from / blockSize));
         if (aheadSatisfiedFrom(cover, TARGET_AHEAD_SEC)) {
             fillingToTarget.set(false);
             return -1;
         }
-        if (!aheadSatisfiedFrom(cover, RESUME_AHEAD_SEC)) {
-            fillingToTarget.set(true);
-        } else if (!fillingToTarget.get()) {
-            return -1;
-        }
+        fillingToTarget.set(true);
         long limitOff = Math.min(size, cover + bytesForSeconds(TARGET_AHEAD_SEC) + blockSize);
         int limit = (int) ((limitOff + blockSize - 1) / blockSize);
         limit = Math.min(blockCount, Math.max(start + 1, limit));
@@ -919,14 +866,17 @@ public final class SmbStreamingSession {
 
     /** High-water of sequential sample reads. The 10s/20s cushion is measured from here. */
     private void noteReadFrontier(long offset, int readSize) {
-        if (pictureFirst.get()) return;
-        long end = offset + Math.max(0, readSize);
-        long play = playbackByte();
-        long slack = Math.max(8L * blockSize, bytesForSeconds(8));
+        if (offset < 0 || readSize <= 0) return;
+        // Tail is moov/index, not the picture the demuxer is about to play.
+        if (offset >= size - 8L * blockSize && offset > 32L * blockSize) return;
+        long end = offset + readSize;
         long prev = readFrontier.get();
-        boolean nearPlay = Math.abs(offset - play) <= slack;
-        boolean nearPrev = prev > 0 && Math.abs(offset - prev) <= slack;
-        if (!nearPlay && !nearPrev) return;
+        if (prev > 0) {
+            long slack = Math.max(8L * blockSize, bytesForSeconds(8));
+            if (offset > prev + slack || end + slack < prev) return;
+        } else if (readSize < 32 * 1024) {
+            return;
+        }
         while (true) {
             long cur = readFrontier.get();
             if (end <= cur) return;
@@ -956,6 +906,18 @@ public final class SmbStreamingSession {
                 }
                 ByteBuffer bb = ByteBuffer.wrap(data, 0, want);
                 int n = cacheCh.read(bb, offset);
+                // Never report EOF mid-file — MediaExtractor treats 0 as EOS and the
+                // player used to loop to t=0 (progress bar reset).
+                if (n <= 0 && offset < SmbStreamingSession.this.size) {
+                    ensureRange(offset, want);
+                    bb.clear();
+                    bb.limit(want);
+                    n = cacheCh.read(bb, offset);
+                }
+                if (n <= 0 && offset < SmbStreamingSession.this.size) {
+                    Log.w(TAG, "onRead zero mid-file off=" + offset + " want=" + want);
+                    throw new ErrnoException("onRead", OsConstants.EIO);
+                }
                 return Math.max(n, 0);
             } catch (IOException e) {
                 Log.w(TAG, "onRead fail: " + e.getMessage());

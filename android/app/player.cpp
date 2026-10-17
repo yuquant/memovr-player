@@ -839,7 +839,15 @@ void CPlayer::runStereo(ANativeWindow* leftWin, ANativeWindow* rightWin) {
         if (!mPaused.load() && mClockOn.load() && mPositionUs.load() > 0 && fedSample && stallRecoverCount < 5) {
             const int64_t diff = mediaNowUs() - mPositionUs.load();
             if (diff > 5000000) {
-                // If it's been 5 seconds stuck, force a re-seek to unstuck MediaCodec
+                // SMB underrun: freeze clock and let the cushion refill — a re-seek
+                // restarts the 10s download and makes mid-clip hitching much worse.
+                bufferHold = PollBufferHold(mPositionUs.load());
+                if (bufferHold) {
+                    mClockT0Us.store(clockT0ForPts(mPositionUs.load()));
+                    std::this_thread::sleep_for(std::chrono::milliseconds(15));
+                    continue;
+                }
+                // Local / non-SMB: force a re-seek to unstick MediaCodec.
                 Log::Write(Log::Level::Info, Fmt("Stall detected, auto recover %d. pos=%lld diff=%lld", stallRecoverCount, (long long)mPositionUs.load(), (long long)diff));
                 stallRecoverCount++;
                 applySeek(mPositionUs.load());
@@ -891,20 +899,46 @@ void CPlayer::runStereo(ANativeWindow* leftWin, ANativeWindow* rightWin) {
         int32_t index = AMediaExtractor_getSampleTrackIndex(ex);
         int64_t pts = AMediaExtractor_getSampleTime(ex);
         if (index < 0) {
-            // Check if we hit EOF/EOS
+            // Extractor idle: either true EOF, or a transient SMB/cache hole.
+            // Never loop to 0 unless we are actually near the end — mid-file -1
+            // used to reset the progress bar after ~800ms of underrun.
             if (!fedSample) {
-                // If we haven't fed a single sample after a seek/start, just wait.
-                // Sometimes extractor returns -1 transiently.
                 std::this_thread::sleep_for(std::chrono::milliseconds(5));
                 continue;
             }
             if (eosSinceUs == 0) eosSinceUs = NowUs();
-            if (NowUs() - eosSinceUs < 800000) { // give it more time before declaring EOS
+            const int64_t idleUs = NowUs() - eosSinceUs;
+            const int64_t pos = mPositionUs.load();
+            const int64_t dur = mDurationUs.load();
+            const bool nearEnd = dur > 1'000'000 && pos >= dur - 2'000'000;
+
+            if (!nearEnd) {
+                bufferHold = PollBufferHold(pos);
+                if (mClockOn.load()) {
+                    mClockT0Us.store(clockT0ForPts(pos));
+                }
+                if (idleUs < 3'000'000) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(15));
+                    continue;
+                }
+                if (stallRecoverCount < 5) {
+                    Log::Write(Log::Level::Info,
+                               Fmt("extractor idle mid-file, recover at pos=%lld dur=%lld idleMs=%lld",
+                                   (long long)pos, (long long)dur, (long long)(idleUs / 1000)));
+                    stallRecoverCount++;
+                    applySeek(pos);
+                    continue;
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(30));
+                continue;
+            }
+
+            if (idleUs < 800000) {
                 std::this_thread::sleep_for(std::chrono::milliseconds(5));
                 continue;
             }
-            Log::Write(Log::Level::Info, Fmt("EOS detected, auto seeking to 0. pos=%lld dur=%lld fedSample=%d", 
-                                             (long long)mPositionUs.load(), (long long)mDurationUs.load(), fedSample));
+            Log::Write(Log::Level::Info, Fmt("EOS near end, loop to 0. pos=%lld dur=%lld",
+                                             (long long)pos, (long long)dur));
             applySeek(0);
             if (scrubPreview) scrubPreviewSinceUs = NowUs();
             continue;

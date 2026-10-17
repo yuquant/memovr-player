@@ -21,6 +21,8 @@ import java.util.List;
 import java.util.Locale;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 
 /**
  * Disk + memory thumbnail cache. Extracts one frame from the first video track (one channel).
@@ -41,6 +43,25 @@ public final class ThumbnailCache {
     private final ExecutorService pool = Executors.newFixedThreadPool(2);
     private final Handler main = new Handler(Looper.getMainLooper());
     private final Object diskMu = new Object();
+    /** True while VR/SMB playback owns the network — skip new thumb fetches. */
+    private final AtomicBoolean paused = new AtomicBoolean(false);
+    private final AtomicInteger pauseGen = new AtomicInteger(0);
+
+    /** Pause thumbnail SMB/local work so play prefetch is not starved. */
+    public void pauseForPlayback() {
+        paused.set(true);
+        pauseGen.incrementAndGet();
+        Log.i(TAG, "paused for playback");
+    }
+
+    public void resumeAfterPlayback() {
+        paused.set(false);
+        Log.i(TAG, "resumed after playback");
+    }
+
+    private boolean thumbWorkAllowed(int gen) {
+        return !paused.get() && gen == pauseGen.get();
+    }
 
     public ThumbnailCache(Context context) {
         appCtx = context.getApplicationContext();
@@ -143,6 +164,7 @@ public final class ThumbnailCache {
         File disk = diskFile(key);
         if (disk.exists()) {
             pool.execute(() -> {
+                if (paused.get()) return;
                 Bitmap b = BitmapFactory.decodeFile(disk.getAbsolutePath());
                 if (b != null && isUsefulFrame(b)) {
                     touch(disk);
@@ -162,8 +184,12 @@ public final class ThumbnailCache {
     }
 
     private void extractSmbAsync(ImageView view, BrowserEntry entry, SmbPlayCache playCache, String key) {
+        if (paused.get()) return;
+        final int gen = pauseGen.get();
         pool.execute(() -> {
+            if (!thumbWorkAllowed(gen)) return;
             Bitmap b = SmbThumbFetcher.fetch(appCtx, entry, playCache);
+            if (!thumbWorkAllowed(gen)) return;
             if (b == null || !isUsefulFrame(b)) return;
             memory.put(key, b);
             saveDisk(key, b);
@@ -175,12 +201,16 @@ public final class ThumbnailCache {
 
     private void requestExtract(ImageView view, BrowserEntry entry, String playUrlOrNull) {
         if (entry.isDir()) return;
+        if (paused.get()) return;
         final String key = cacheKey(entry);
         final String localPath = !entry.smb ? entry.path : null;
         final String httpUrl = entry.smb ? playUrlOrNull : null;
         if (localPath == null && (httpUrl == null || httpUrl.isEmpty())) return;
+        final int gen = pauseGen.get();
         pool.execute(() -> {
+            if (!thumbWorkAllowed(gen)) return;
             Bitmap b = localPath != null ? extractFile(localPath) : extractHttp(httpUrl);
+            if (!thumbWorkAllowed(gen)) return;
             if (b == null || !isUsefulFrame(b)) return;
             memory.put(key, b);
             saveDisk(key, b);
@@ -192,10 +222,14 @@ public final class ThumbnailCache {
 
     public void prefetchLocal(BrowserEntry entry) {
         if (entry == null || entry.isDir() || entry.smb) return;
+        if (paused.get()) return;
         String key = cacheKey(entry);
         if (memory.get(key) != null || diskFile(key).exists()) return;
+        final int gen = pauseGen.get();
         pool.execute(() -> {
+            if (!thumbWorkAllowed(gen)) return;
             Bitmap b = extractFile(entry.path);
+            if (!thumbWorkAllowed(gen)) return;
             if (b == null || !isUsefulFrame(b)) return;
             memory.put(key, b);
             saveDisk(key, b);

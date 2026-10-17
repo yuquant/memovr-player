@@ -1603,6 +1603,8 @@ struct OpenXrProgram : IOpenXrProgram {
             Log::Write(Log::Level::Error, "failed to open osv file");
             return false;
         }
+        // Authoritative coded size from MediaExtractor — correct probe misses on ~2:1 SBS.
+        m_graphicsPlugin->ReclassifyVideoModeBySize(m_videoWidth, m_videoHeight);
         if (m_options.VideoMode == "190-FISHEYE" || m_options.VideoMode == "200-FISHEYE-TB") {
             OsvStabStart(m_options.Vm, m_options.Activity, m_player->getDurationUs());
         }
