@@ -1373,84 +1373,63 @@ struct OpenXrProgram : IOpenXrProgram {
             return false;
         }
 
-        // Keep equirect layers modest: 3072×2 previously ANR'd the launcher on exit.
-        // SBS ERP only needs one eye-half blit; 1920 is enough with layer sharpening.
-        auto clampDim = [&](uint32_t v, uint32_t cap) {
-            v = std::max(v, 1u);
-            v = std::min(v, cap);
-            if (m_maxSwapchainWidth > 0) v = std::min(v, m_maxSwapchainWidth);
-            if (m_maxSwapchainHeight > 0) v = std::min(v, m_maxSwapchainHeight);
-            return v;
-        };
-
-        const bool sbsErp = m_options.VideoMode == "SBS-ERP-VR180";
-        // Per-eye equirect image: SBS uses left/right half of the coded frame.
-        const uint32_t srcW = sbsErp ? (uint32_t)std::max(videoWidth / 2, 1) : (uint32_t)std::max(videoWidth, 1);
+        // One full-frame image, shared by both eyes (subImage crops each SBS half).
+        // Two per-eye color swapchains at 3072 previously ANR'd the launcher on exit;
+        // shrinking the picture to 1920 was the old workaround. If this single image
+        // cannot be allocated at the coded size, fall through to the projection path,
+        // which samples the decoder texture directly instead of downscaling it.
+        const uint32_t srcW = (uint32_t)std::max(videoWidth, 2);
         const uint32_t srcH = (uint32_t)std::max(videoHeight, 1);
-        // Only SBS enables this path today; keep caps modest to avoid exit ANRs.
-        const uint32_t tryCaps[] = {1920u, 1536u, 1280u};
-
-        auto tryCreatePair = [&](uint32_t w, uint32_t h) -> bool {
-            DestroyVideoEquirectSwapchains();
-            for (int eye = 0; eye < Side::COUNT; eye++) {
-                XrSwapchainCreateInfo swapchainCreateInfo{XR_TYPE_SWAPCHAIN_CREATE_INFO};
-                swapchainCreateInfo.arraySize = 1;
-                swapchainCreateInfo.format = m_colorSwapchainFormat;
-                swapchainCreateInfo.width = w;
-                swapchainCreateInfo.height = h;
-                swapchainCreateInfo.mipCount = 1;
-                swapchainCreateInfo.faceCount = 1;
-                swapchainCreateInfo.sampleCount = 1;
-                swapchainCreateInfo.usageFlags = XR_SWAPCHAIN_USAGE_SAMPLED_BIT | XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT;
-
-                Swapchain swapchain{};
-                swapchain.width = (int32_t)w;
-                swapchain.height = (int32_t)h;
-                XrResult cr = xrCreateSwapchain(m_session, &swapchainCreateInfo, &swapchain.handle);
-                if (XR_FAILED(cr)) {
-                    Log::Write(Log::Level::Warning, Fmt("video equirect create fail eye=%d %dx%d res=%d", eye, w, h, cr));
-                    DestroyVideoEquirectSwapchains();
-                    return false;
-                }
-
-                uint32_t imageCount = 0;
-                XrResult er = xrEnumerateSwapchainImages(swapchain.handle, 0, &imageCount, nullptr);
-                if (XR_FAILED(er) || imageCount == 0) {
-                    xrDestroySwapchain(swapchain.handle);
-                    DestroyVideoEquirectSwapchains();
-                    return false;
-                }
-                std::vector<XrSwapchainImageBaseHeader*> images =
-                    m_graphicsPlugin->AllocateSwapchainImageStructs(imageCount, swapchainCreateInfo);
-                er = xrEnumerateSwapchainImages(swapchain.handle, imageCount, &imageCount, images[0]);
-                if (XR_FAILED(er)) {
-                    xrDestroySwapchain(swapchain.handle);
-                    DestroyVideoEquirectSwapchains();
-                    return false;
-                }
-
-                m_videoEquirectSwapchains.push_back(swapchain);
-                m_videoEquirectImages[swapchain.handle] = std::move(images);
-            }
-            Log::Write(Log::Level::Info, Fmt("video equirect layers %dx%d (src %dx%d)", w, h, srcW, srcH));
-            return m_videoEquirectSwapchains.size() == Side::COUNT;
-        };
-
-        for (uint32_t cap : tryCaps) {
-            uint32_t w = clampDim(srcW, cap);
-            uint32_t h = clampDim(srcH, cap);
-            // Never go below ~1440 if the runtime allows — too soft for Quest 3.
-            const uint32_t minDim = std::min(1440u, cap);
-            if (w < minDim) w = clampDim(minDim, cap);
-            if (h < minDim) h = clampDim(minDim, cap);
-            if (tryCreatePair(w, h)) {
-                m_useVideoEquirect = true;
-                return true;
-            }
+        if ((m_maxSwapchainWidth > 0 && srcW > m_maxSwapchainWidth) ||
+            (m_maxSwapchainHeight > 0 && srcH > m_maxSwapchainHeight)) {
+            Log::Write(Log::Level::Warning,
+                       Fmt("video %ux%u exceeds swapchain max %ux%u — projection path", srcW, srcH, m_maxSwapchainWidth,
+                           m_maxSwapchainHeight));
+            m_useVideoEquirect = false;
+            return false;
         }
 
-        m_useVideoEquirect = false;
-        return false;
+        XrSwapchainCreateInfo swapchainCreateInfo{XR_TYPE_SWAPCHAIN_CREATE_INFO};
+        swapchainCreateInfo.arraySize = 1;
+        swapchainCreateInfo.format = m_colorSwapchainFormat;
+        swapchainCreateInfo.width = srcW;
+        swapchainCreateInfo.height = srcH;
+        swapchainCreateInfo.mipCount = 1;
+        swapchainCreateInfo.faceCount = 1;
+        swapchainCreateInfo.sampleCount = 1;
+        swapchainCreateInfo.usageFlags = XR_SWAPCHAIN_USAGE_SAMPLED_BIT | XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT;
+
+        Swapchain swapchain{};
+        swapchain.width = (int32_t)srcW;
+        swapchain.height = (int32_t)srcH;
+        XrResult cr = xrCreateSwapchain(m_session, &swapchainCreateInfo, &swapchain.handle);
+        if (XR_FAILED(cr)) {
+            Log::Write(Log::Level::Warning, Fmt("video equirect create fail %ux%u res=%d — projection path", srcW, srcH, cr));
+            m_useVideoEquirect = false;
+            return false;
+        }
+
+        uint32_t imageCount = 0;
+        XrResult er = xrEnumerateSwapchainImages(swapchain.handle, 0, &imageCount, nullptr);
+        if (XR_FAILED(er) || imageCount == 0) {
+            xrDestroySwapchain(swapchain.handle);
+            m_useVideoEquirect = false;
+            return false;
+        }
+        std::vector<XrSwapchainImageBaseHeader*> images =
+            m_graphicsPlugin->AllocateSwapchainImageStructs(imageCount, swapchainCreateInfo);
+        er = xrEnumerateSwapchainImages(swapchain.handle, imageCount, &imageCount, images[0]);
+        if (XR_FAILED(er)) {
+            xrDestroySwapchain(swapchain.handle);
+            m_useVideoEquirect = false;
+            return false;
+        }
+
+        m_videoEquirectSwapchains.push_back(swapchain);
+        m_videoEquirectImages[swapchain.handle] = std::move(images);
+        m_useVideoEquirect = true;
+        Log::Write(Log::Level::Info, Fmt("video equirect layer %ux%u (one image, eyes crop SBS)", srcW, srcH));
+        return true;
     }
 
     void RenderFrame() override {
@@ -1482,8 +1461,12 @@ struct OpenXrProgram : IOpenXrProgram {
             } else if (RenderLayer(frameState.predictedDisplayTime, projectionLayerViews, layer)) {
                 if (m_hasLayerSettingsExt) {
                     m_layerSettings = {XR_TYPE_COMPOSITION_LAYER_SETTINGS_FB};
-                    m_layerSettings.layerFlags = XR_COMPOSITION_LAYER_SETTINGS_QUALITY_SUPER_SAMPLING_BIT_FB |
-                                                 XR_COMPOSITION_LAYER_SETTINGS_QUALITY_SHARPENING_BIT_FB;
+                    m_layerSettings.layerFlags = XR_COMPOSITION_LAYER_SETTINGS_QUALITY_SUPER_SAMPLING_BIT_FB;
+                    // Sharpening turns magnified ERP edges into stairs. SBS stays unsharpened;
+                    // other projection modes keep the quality sharpen.
+                    if (m_options.VideoMode != "SBS-ERP-VR180") {
+                        m_layerSettings.layerFlags |= XR_COMPOSITION_LAYER_SETTINGS_QUALITY_SHARPENING_BIT_FB;
+                    }
                     layer.next = &m_layerSettings;
                 }
                 layers.push_back(reinterpret_cast<XrCompositionLayerBaseHeader*>(&layer));
@@ -1520,7 +1503,7 @@ struct OpenXrProgram : IOpenXrProgram {
         CHECK(viewCountOutput == viewCapacityInput);
         CHECK(viewCountOutput == m_swapchains.size());
         if (!m_useAndroidVideoSurface) {
-            CHECK(m_videoEquirectSwapchains.size() == Side::COUNT);
+            CHECK(m_videoEquirectSwapchains.size() == 1);
         }
 
         // HUD aim / interaction (same as projection path).
@@ -1569,51 +1552,23 @@ struct OpenXrProgram : IOpenXrProgram {
             spherePose.position.z = (m_views[0].pose.position.z + m_views[1].pose.position.z) * 0.5f;
         }
 
-        // Decoder output is already the equirect image. Crop each SBS half in the layer.
+        // One equirect image for both eyes. Android surface is the decoder buffer;
+        // the GL fallback blits that same coded frame once. Each eye crops its SBS half.
+        XrSwapchain videoSwapchain = XR_NULL_HANDLE;
+        int32_t fullW = 0;
+        int32_t fullH = 0;
+        bool flipVertical = false;
         if (m_useAndroidVideoSurface && m_androidSwapchain != XR_NULL_HANDLE) {
-            const bool swapEyes = m_graphicsPlugin->IsSwapEyes();
-            const int32_t fullW = std::max(m_videoWidth, 2);
-            const int32_t fullH = std::max(m_videoHeight, 1);
-            const int32_t leftW = fullW / 2;
-            for (int eye = 0; eye < Side::COUNT; eye++) {
-                const bool leftHalf = swapEyes ? (eye != 0) : (eye == 0);
-                const int32_t eyeW = leftHalf ? leftW : (fullW - leftW);
-                equirectLayers[eye] = {XR_TYPE_COMPOSITION_LAYER_EQUIRECT2_KHR};
-                equirectLayers[eye].layerFlags = 0;
-                equirectLayers[eye].space = m_appSpace;
-                equirectLayers[eye].eyeVisibility = (eye == Side::LEFT) ? XR_EYE_VISIBILITY_LEFT : XR_EYE_VISIBILITY_RIGHT;
-                equirectLayers[eye].subImage.swapchain = m_androidSwapchain;
-                equirectLayers[eye].subImage.imageRect.offset = {leftHalf ? 0 : leftW, 0};
-                equirectLayers[eye].subImage.imageRect.extent = {eyeW, fullH};
-                equirectLayers[eye].pose = spherePose;
-                equirectLayers[eye].radius = 0.f;
-                equirectLayers[eye].centralHorizontalAngle = centralH;
-                equirectLayers[eye].upperVerticalAngle = upperV;
-                equirectLayers[eye].lowerVerticalAngle = lowerV;
-                void* layerNext = nullptr;
-                if (m_hasLayerSettingsExt) {
-                    equirectSettings[eye] = {XR_TYPE_COMPOSITION_LAYER_SETTINGS_FB};
-                    equirectSettings[eye].layerFlags = XR_COMPOSITION_LAYER_SETTINGS_QUALITY_SUPER_SAMPLING_BIT_FB |
-                                                       XR_COMPOSITION_LAYER_SETTINGS_QUALITY_SHARPENING_BIT_FB;
-                    equirectSettings[eye].next = nullptr;
-                    layerNext = &equirectSettings[eye];
-                }
-                if (m_hasImageLayoutExt) {
-                    m_equirectFlip[eye] = {XR_TYPE_COMPOSITION_LAYER_IMAGE_LAYOUT_FB};
-                    m_equirectFlip[eye].flags = XR_COMPOSITION_LAYER_IMAGE_LAYOUT_VERTICAL_FLIP_BIT_FB;
-                    m_equirectFlip[eye].next = layerNext;
-                    equirectLayers[eye].next = &m_equirectFlip[eye];
-                } else if (layerNext) {
-                    equirectLayers[eye].next = layerNext;
-                }
-            }
+            videoSwapchain = m_androidSwapchain;
+            fullW = std::max(m_videoWidth, 2);
+            fullH = std::max(m_videoHeight, 1);
+            flipVertical = m_hasImageLayoutExt;
         } else {
-        // Repeat frames (60fps on 120Hz) keep the last released image. Re-blitting
-        // every refresh makes the render thread miss the compositor deadline.
-        const bool redrawEquirect = !m_equirectLayerReady || m_graphicsPlugin->VideoEquirectNeedsRedraw();
-        if (redrawEquirect) {
-            for (int eye = 0; eye < Side::COUNT; eye++) {
-                const Swapchain& vsc = m_videoEquirectSwapchains[eye];
+            // Repeat frames (60fps on 120Hz) keep the last released image. Re-blitting
+            // every refresh makes the render thread miss the compositor deadline.
+            const Swapchain& vsc = m_videoEquirectSwapchains[0];
+            const bool redrawEquirect = !m_equirectLayerReady || m_graphicsPlugin->VideoEquirectNeedsRedraw();
+            if (redrawEquirect) {
                 XrSwapchainImageAcquireInfo acquireInfo{XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO};
                 uint32_t imageIndex = 0;
                 CHECK_XRCMD(xrAcquireSwapchainImage(vsc.handle, &acquireInfo, &imageIndex));
@@ -1622,37 +1577,52 @@ struct OpenXrProgram : IOpenXrProgram {
                 CHECK_XRCMD(xrWaitSwapchainImage(vsc.handle, &waitInfo));
 
                 const XrSwapchainImageBaseHeader* image = m_videoEquirectImages[vsc.handle][imageIndex];
-                m_graphicsPlugin->RenderVideoEquirectEye(eye, image, m_colorSwapchainFormat, vsc.width, vsc.height);
+                m_graphicsPlugin->RenderVideoEquirectFrame(image, m_colorSwapchainFormat, vsc.width, vsc.height);
 
                 XrSwapchainImageReleaseInfo releaseInfo{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
                 CHECK_XRCMD(xrReleaseSwapchainImage(vsc.handle, &releaseInfo));
+                m_graphicsPlugin->MarkVideoEquirectRedrawn();
+                m_equirectLayerReady = true;
             }
-            m_graphicsPlugin->MarkVideoEquirectRedrawn();
-            m_equirectLayerReady = true;
+            videoSwapchain = vsc.handle;
+            fullW = vsc.width;
+            fullH = vsc.height;
         }
 
+        const bool swapEyes = m_graphicsPlugin->IsSwapEyes();
+        const int32_t leftW = fullW / 2;
         for (int eye = 0; eye < Side::COUNT; eye++) {
-            const Swapchain& vsc = m_videoEquirectSwapchains[eye];
+            const bool leftHalf = swapEyes ? (eye != 0) : (eye == 0);
+            const int32_t eyeW = leftHalf ? leftW : (fullW - leftW);
             equirectLayers[eye] = {XR_TYPE_COMPOSITION_LAYER_EQUIRECT2_KHR};
             equirectLayers[eye].layerFlags = 0;
             equirectLayers[eye].space = m_appSpace;
             equirectLayers[eye].eyeVisibility = (eye == Side::LEFT) ? XR_EYE_VISIBILITY_LEFT : XR_EYE_VISIBILITY_RIGHT;
-            equirectLayers[eye].subImage.swapchain = vsc.handle;
-            equirectLayers[eye].subImage.imageRect.offset = {0, 0};
-            equirectLayers[eye].subImage.imageRect.extent = {vsc.width, vsc.height};
+            equirectLayers[eye].subImage.swapchain = videoSwapchain;
+            equirectLayers[eye].subImage.imageRect.offset = {leftHalf ? 0 : leftW, 0};
+            equirectLayers[eye].subImage.imageRect.extent = {eyeW, fullH};
             equirectLayers[eye].pose = spherePose;
-            equirectLayers[eye].radius = 0.f;  // infinite / skybox-style
+            equirectLayers[eye].radius = 0.f;
             equirectLayers[eye].centralHorizontalAngle = centralH;
             equirectLayers[eye].upperVerticalAngle = upperV;
             equirectLayers[eye].lowerVerticalAngle = lowerV;
-
+            void* layerNext = nullptr;
             if (m_hasLayerSettingsExt) {
                 equirectSettings[eye] = {XR_TYPE_COMPOSITION_LAYER_SETTINGS_FB};
-                equirectSettings[eye].layerFlags = XR_COMPOSITION_LAYER_SETTINGS_QUALITY_SUPER_SAMPLING_BIT_FB |
-                                                   XR_COMPOSITION_LAYER_SETTINGS_QUALITY_SHARPENING_BIT_FB;
-                equirectLayers[eye].next = &equirectSettings[eye];
+                // Supersample the sphere lookup. Quality sharpening is left off: on ERP
+                // it locks bilinear stairs into hard edges.
+                equirectSettings[eye].layerFlags = XR_COMPOSITION_LAYER_SETTINGS_QUALITY_SUPER_SAMPLING_BIT_FB;
+                equirectSettings[eye].next = nullptr;
+                layerNext = &equirectSettings[eye];
             }
-        }
+            if (flipVertical) {
+                m_equirectFlip[eye] = {XR_TYPE_COMPOSITION_LAYER_IMAGE_LAYOUT_FB};
+                m_equirectFlip[eye].flags = XR_COMPOSITION_LAYER_IMAGE_LAYOUT_VERTICAL_FLIP_BIT_FB;
+                m_equirectFlip[eye].next = layerNext;
+                equirectLayers[eye].next = &m_equirectFlip[eye];
+            } else if (layerNext) {
+                equirectLayers[eye].next = layerNext;
+            }
         }
 
         // Transparent projection layer for HUD / rays on top.

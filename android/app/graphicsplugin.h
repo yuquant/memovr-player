@@ -45,6 +45,11 @@ struct IGraphicsPlugin {
     // Fisheye → equirect unwrap into an OpenXR swapchain image (compositor layer path).
     virtual void RenderVideoEquirectEye(int eye, const XrSwapchainImageBaseHeader* swapchainImage, int64_t swapchainFormat,
                                         int width, int height) {}
+    // Copy the whole decoder frame once. Eyes crop SBS halves in the Equirect2 subImage.
+    virtual void RenderVideoEquirectFrame(const XrSwapchainImageBaseHeader* swapchainImage, int64_t swapchainFormat,
+                                          int width, int height) {
+        RenderVideoEquirectEye(0, swapchainImage, swapchainFormat, width, height);
+    }
     // Transparent eye buffer with HUD/rays only (drawn above video equirect layers).
     virtual void RenderHudOnly(const XrCompositionLayerProjectionView& layerView, const XrSwapchainImageBaseHeader* swapchainImage,
                                int64_t swapchainFormat, int eye) {}

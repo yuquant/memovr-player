@@ -1620,7 +1620,7 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
         Log::Write(Log::Level::Info, Fmt("frame interpolation history %dx%d", w, h));
     }
 
-    void DrawOesEquirect(int eye, int eyeIndex, bool sbsErp) {
+    void DrawOesEquirect(int eye, int eyeIndex, bool sbsErp, bool fullFrame = false) {
         constexpr float kHalfFovDeg = 95.f;
         constexpr float kDeg2Rad = 0.01745329251f;
         const float centralH = (kHalfFovDeg * 2.f) * kDeg2Rad;
@@ -1635,7 +1635,12 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
         glUniform1f(m_eqCentralHLoc, centralH);
         glUniform1f(m_eqUpperVLoc, upperV);
         glUniform1f(m_eqLowerVLoc, lowerV);
-        if (sbsErp) {
+        if (fullFrame) {
+            // Whole SBS frame, 1:1. Each eye's Equirect2 subImage crops its half.
+            glUniform1i(m_eqUnwrapLoc, 0);
+            glUniform2f(m_eqUvScaleLoc, 1.f, 1.f);
+            glUniform2f(m_eqUvOffsetLoc, 0.f, 0.f);
+        } else if (sbsErp) {
             const bool leftHalf = m_swapEyes ? (eye != 0) : (eye == 0);
             glUniform1i(m_eqUnwrapLoc, 0);
             glUniform2f(m_eqUvScaleLoc, 0.5f, 1.f);
@@ -1758,7 +1763,11 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
             }
         }
 
-        const bool interp = m_frameInterp && sbsErp && m_warpProgram && m_mvProgram;
+        // Full-frame blit (eye < 0) stays 1:1 with the coded picture. Motion-interp
+        // history would be several extra copies of that frame and is what made the
+        // old per-eye layers expensive to tear down.
+        const bool fullFrame = eye < 0;
+        const bool interp = !fullFrame && m_frameInterp && sbsErp && m_warpProgram && m_mvProgram;
         if (interp) {
             EnsureInterpTargets(width, height);
             CaptureInterpEye(eye, eyeIndex, sbsErp);
@@ -1779,10 +1788,10 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
         glClearColor(0.f, 0.f, 0.f, 1.f);
         glClear(GL_COLOR_BUFFER_BIT);
 
-        if (interp && m_histCount[eye] >= 1) {
+        if (interp && eye >= 0 && m_histCount[eye] >= 1) {
             DrawWarpedEye(eye, FrameInterpT());
         } else {
-            DrawOesEquirect(eye, eyeIndex, sbsErp);
+            DrawOesEquirect(fullFrame ? 0 : eye, eyeIndex, sbsErp, fullFrame);
         }
 
         if (m_showModePatch) {
@@ -1801,6 +1810,11 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
 
         glUseProgram(0);
         glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    }
+
+    void RenderVideoEquirectFrame(const XrSwapchainImageBaseHeader* swapchainImage, int64_t swapchainFormat, int width,
+                                  int height) override {
+        RenderVideoEquirectEye(-1, swapchainImage, swapchainFormat, width, height);
     }
 
     void RenderHudOnly(const XrCompositionLayerProjectionView& layerView, const XrSwapchainImageBaseHeader* swapchainImage,
