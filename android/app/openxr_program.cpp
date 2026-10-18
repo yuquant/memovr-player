@@ -1023,6 +1023,9 @@ struct OpenXrProgram : IOpenXrProgram {
                 CHECK_XRCMD(xrBeginSession(m_session, &sessionBeginInfo));
                 m_sessionRunning = true;
                 ApplyRuntimePerfHints();
+                // Double-tap passthrough ends the session. Begin again, then
+                // reopen the decoder on the same file.
+                if (m_suspendedPlayback) ResumeSuspendedPlayback();
                 break;
             }
             case XR_SESSION_STATE_STOPPING: {
@@ -1030,9 +1033,26 @@ struct OpenXrProgram : IOpenXrProgram {
                 m_sessionRunning = false;
                 m_registeredRenderTid = 0;
                 m_registeredDecoderTid = 0;
-                // The surface swapchain must be idle before xrEndSession.
-                if (m_player) m_player->stop();
-                DestroyAndroidVideoSurface();
+                // Passthrough / system UI stops the session without the user
+                // leaving playback. Keep the file open and restart on READY.
+                if (!m_requestExit && m_player) {
+                    m_suspendPosUs = m_player->getPositionUs();
+                    m_suspendedPlayback = true;
+                    m_suspendAndroidSurface = m_useAndroidVideoSurface;
+                    Log::Write(Log::Level::Info,
+                               Fmt("session stopping at %lld us, resume when focused", (long long)m_suspendPosUs));
+                    m_graphicsPlugin->EndVideoFrame();
+                    m_player->stop();
+                    if (m_suspendAndroidSurface) {
+                        DestroyAndroidVideoSurface();
+                        // No GL equirect image on this path. Don't sample a destroyed surface.
+                        m_useVideoEquirect = false;
+                    }
+                } else {
+                    // The surface swapchain must be idle before xrEndSession.
+                    if (m_player) m_player->stop();
+                    DestroyAndroidVideoSurface();
+                }
                 CHECK_XRCMD(xrEndSession(m_session))
                 break;
             }
@@ -1838,6 +1858,46 @@ struct OpenXrProgram : IOpenXrProgram {
         m_prefsSaved = true;
     }
 
+    void ResumeSuspendedPlayback() {
+        if (!m_suspendedPlayback || !m_player || m_requestExit) {
+            m_suspendedPlayback = false;
+            return;
+        }
+        m_suspendedPlayback = false;
+        ANativeWindow* leftWin = nullptr;
+        ANativeWindow* rightWin = nullptr;
+        if (m_suspendAndroidSurface && CreateAndroidVideoSurface(m_videoWidth, m_videoHeight)) {
+            m_useVideoEquirect = true;
+            leftWin = m_androidWindow;
+            m_player->setCompositorPaced(true);
+        } else {
+            m_player->setCompositorPaced(false);
+            leftWin = m_graphicsPlugin->GetVideoWindow(0);
+            rightWin = m_graphicsPlugin->GetVideoWindow(1);
+            if (!leftWin && !rightWin) {
+                if (!m_graphicsPlugin->CreateVideoSurfaces(m_videoWidth, m_videoHeight)) {
+                    Log::Write(Log::Level::Error, "resume CreateVideoSurfaces failed");
+                    return;
+                }
+                if (m_graphicsPlugin->WantsVideoEquirectLayer()) {
+                    CreateVideoEquirectSwapchains(m_videoWidth, m_videoHeight);
+                }
+                leftWin = m_graphicsPlugin->GetVideoWindow(0);
+                rightWin = m_graphicsPlugin->GetVideoWindow(1);
+            }
+        }
+        if (!leftWin && !rightWin) {
+            Log::Write(Log::Level::Error, "resume has no video window");
+            return;
+        }
+        const int64_t pos = m_suspendPosUs;
+        if (pos > 0) m_player->seekToUs(pos);
+        m_player->start(leftWin, rightWin, m_graphicsPlugin->GetVideoSync());
+        if (pos > 0) m_player->seekToUs(pos);
+        m_equirectLayerReady = false;
+        Log::Write(Log::Level::Info, Fmt("resumed playback at %lld us", (long long)pos));
+    }
+
     bool StartPlayer() override {
         bool photo = false;
         if (JNIEnv* env = GetJniEnv()) {
@@ -1981,6 +2041,7 @@ struct OpenXrProgram : IOpenXrProgram {
         DestroyVideoEquirectSwapchains();
         DestroyAndroidVideoSurface();
         m_graphicsPlugin->ReleaseVideoSurfaces();
+        m_suspendedPlayback = false;
         m_requestExit = true;
         if (m_session != XR_NULL_HANDLE && m_sessionRunning) {
             xrRequestExitSession(m_session);
@@ -2009,6 +2070,9 @@ struct OpenXrProgram : IOpenXrProgram {
     XrSessionState m_sessionState{XR_SESSION_STATE_UNKNOWN};
     bool m_sessionRunning{false};
     bool m_requestExit{false};
+    bool m_suspendedPlayback{false};
+    bool m_suspendAndroidSurface{false};
+    int64_t m_suspendPosUs{0};
     bool m_hadFocusedSession{false};
 
     XrEventDataBuffer m_eventDataBuffer;
