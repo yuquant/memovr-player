@@ -19,6 +19,7 @@
 #include <cmath>
 #include <algorithm>
 #include <chrono>
+#include <time.h>
 #include <common/xr_linear.h>
 
 namespace {
@@ -79,7 +80,7 @@ static const char* s_uiFragmentShader = R"_(
     uniform vec4 uRect; // L, R, B, T
     uniform float uRadius; // radius
     uniform float uAspect; // screen aspect
-    uniform int uMode; // 0=Rect, 1=Play, 2=Pause, 3=Time, 4=Speed MB/s, 5=0.2x label, 6=Heart, 7=SkipPrev, 8=SkipNext, 9=Speaker
+    uniform int uMode; // 0=Rect, 1=Play, 2=Pause, 3=Time, 4=Speed MB/s, 5=0.2x label, 6=Heart, 7=SkipPrev, 8=SkipNext, 9=Speaker, 10=FI
     // Heart (mode 6): uTimeFmt 1=filled, 0=outline
     uniform int uTimeSec; 
     uniform int uTimeFmt; // 0=MM:SS, 1=HH:MM:SS, 2=speed (uTimeSec = MB/s * 10)
@@ -380,6 +381,29 @@ static const char* s_uiFragmentShader = R"_(
             }
             if (!on) discard;
             outColor = uColor;
+        } else if (uMode == 10) {
+            // "FI" — frame interpolation toggle
+            vec2 uv = (vPos - vec2(uRect.x, uRect.z)) / vec2(uRect.y - uRect.x, uRect.w - uRect.z);
+            int chars = 2;
+            float totalW = float(chars * 3 + (chars - 1));
+            vec2 px = uv * vec2(totalW, 5.0);
+            int charIdx = int(px.x / 4.0);
+            float localX = px.x - float(charIdx * 4);
+            if (localX > 3.0) discard;
+            if (charIdx >= chars) discard;
+            vec2 cp = vec2(localX, px.y);
+            float d = 100.0;
+            if (charIdx == 0) {
+                d = min(d, dSeg(cp, vec2(0.45, 0.5), vec2(0.45, 4.5)));
+                d = min(d, dSeg(cp, vec2(0.45, 4.5), vec2(2.6, 4.5)));
+                d = min(d, dSeg(cp, vec2(0.45, 2.5), vec2(2.15, 2.5)));
+            } else {
+                d = min(d, dSeg(cp, vec2(1.5, 0.5), vec2(1.5, 4.5)));
+            }
+            float thickness = 0.22;
+            float alpha = smoothstep(thickness, thickness - 0.12, d);
+            if (alpha < 0.01) discard;
+            outColor = vec4(uColor.rgb, uColor.a * alpha);
         }
     }
 )_";
@@ -425,7 +449,7 @@ static const char* s_fragmentShader = R"_(
     layout(location = 0) out vec4 outColor;
 
     // Pocket 3 D-Log M (Thatcher Freeman). 40% IRE -> 0.18 linear.
-    float dlogmToLinear(float x) {
+    vec3 dlogmToLinear(vec3 x) {
         const float xShift = -2.428226947784424;
         const float yShift = 0.9327186346054077;
         const float scale = 5.612990379333496;
@@ -434,20 +458,21 @@ static const char* s_fragmentShader = R"_(
         const float intercept = 0.5178895592689514;
         const float cut = 0.6034245491027832;
         const float midScale = 0.0145095;
-        float tmp = exp2(x * scale + yShift) + xShift;
-        float y = tmp < cut ? tmp * slope + intercept : tmp * slope2;
-        return max(y * midScale, 0.0);
+        vec3 tmp = exp2(x * scale + yShift) + xShift;
+        vec3 y = mix(tmp * slope + intercept, tmp * slope2, step(vec3(cut), tmp));
+        return max(y * midScale, vec3(0.0));
     }
 
     // DJI D-Log cinema (colour-science / X7 whitepaper).
-    float dlogCinemaToLinear(float x) {
-        return x <= 0.14 ? (x - 0.0929) / 6.025
-                         : (pow(10.0, 3.89616 * x - 2.27752) - 0.0108) / 0.9892;
+    vec3 dlogCinemaToLinear(vec3 x) {
+        return mix((x - 0.0929) / 6.025,
+                   (pow(vec3(10.0), 3.89616 * x - 2.27752) - 0.0108) / 0.9892,
+                   step(vec3(0.14), x));
     }
 
-    float rec709Oetf(float L) {
-        L = max(L, 0.0);
-        return L < 0.018 ? (4.5 * L) : (1.099 * pow(L, 0.45) - 0.099);
+    vec3 rec709Oetf(vec3 L) {
+        L = max(L, vec3(0.0));
+        return mix(4.5 * L, 1.099 * pow(L, vec3(0.45)) - 0.099, step(vec3(0.018), L));
     }
 
     vec3 gradeLinear(vec3 lin) {
@@ -456,14 +481,6 @@ static const char* s_fragmentShader = R"_(
         lin = pow(max(lin, vec3(1e-5)) / 0.18, vec3(c)) * 0.18;
         float y = dot(lin, vec3(0.2126, 0.7152, 0.0722));
         return mix(vec3(y), lin, uSat);
-    }
-
-    vec3 encode709(vec3 lin) {
-        return vec3(rec709Oetf(lin.r), rec709Oetf(lin.g), rec709Oetf(lin.b));
-    }
-
-    vec3 encode1886(vec3 lin) {
-        return pow(clamp(lin, 0.0, 1.0), vec3(1.0 / 2.4));
     }
 
     vec3 applyColor(vec3 rgb) {
@@ -475,20 +492,22 @@ static const char* s_fragmentShader = R"_(
         if (uColorMode == 0 || uColorMode == 5) {
             outRgb = rgb;
         } else if (uColorMode == 4) {
-            vec3 lin = vec3(dlogCinemaToLinear(rgb.r), dlogCinemaToLinear(rgb.g), dlogCinemaToLinear(rgb.b));
-            outRgb = encode709(gradeLinear(max(lin, vec3(0.0))));
+            outRgb = rec709Oetf(gradeLinear(dlogCinemaToLinear(rgb)));
         } else {
-            vec3 lin = vec3(dlogmToLinear(rgb.r), dlogmToLinear(rgb.g), dlogmToLinear(rgb.b));
-            lin = gradeLinear(lin);
+            vec3 lin = gradeLinear(dlogmToLinear(rgb));
             if (uColorMode == 1) {
                 outRgb = clamp(lin, 0.0, 1.0);
             } else if (uColorMode == 2) {
-                outRgb = encode709(lin);
+                outRgb = rec709Oetf(lin);
             } else {
-                outRgb = encode1886(lin);
+                outRgb = pow(clamp(lin, 0.0, 1.0), vec3(1.0 / 2.4));
             }
         }
-        return pow(max(outRgb, vec3(0.0)), vec3(max(uGamma, 0.05)));
+        // Default gamma is 1. Skip the extra pow on the ERP fill-rate path.
+        if (abs(uGamma - 1.0) > 0.001) {
+            outRgb = pow(max(outRgb, vec3(0.0)), vec3(max(uGamma, 0.05)));
+        }
+        return outRgb;
     }
 
     void main() {
@@ -554,9 +573,13 @@ static const char* s_equirectFragmentShader = R"_(
     uniform float uCentralH;
     uniform float uUpperV;
     uniform float uLowerV;
+    // 0 = already-equirect blit (SBS ERP half); 1 = fisheye → equirect unwrap
+    uniform int uUnwrapFisheye;
+    uniform vec2 uUvScale;
+    uniform vec2 uUvOffset;
     layout(location = 0) out vec4 outColor;
 
-    float dlogmToLinear(float x) {
+    vec3 dlogmToLinear(vec3 x) {
         const float xShift = -2.428226947784424;
         const float yShift = 0.9327186346054077;
         const float scale = 5.612990379333496;
@@ -565,19 +588,20 @@ static const char* s_equirectFragmentShader = R"_(
         const float intercept = 0.5178895592689514;
         const float cut = 0.6034245491027832;
         const float midScale = 0.0145095;
-        float tmp = exp2(x * scale + yShift) + xShift;
-        float y = tmp < cut ? tmp * slope + intercept : tmp * slope2;
-        return max(y * midScale, 0.0);
+        vec3 tmp = exp2(x * scale + yShift) + xShift;
+        vec3 y = mix(tmp * slope + intercept, tmp * slope2, step(vec3(cut), tmp));
+        return max(y * midScale, vec3(0.0));
     }
 
-    float dlogCinemaToLinear(float x) {
-        return x <= 0.14 ? (x - 0.0929) / 6.025
-                         : (pow(10.0, 3.89616 * x - 2.27752) - 0.0108) / 0.9892;
+    vec3 dlogCinemaToLinear(vec3 x) {
+        return mix((x - 0.0929) / 6.025,
+                   (pow(vec3(10.0), 3.89616 * x - 2.27752) - 0.0108) / 0.9892,
+                   step(vec3(0.14), x));
     }
 
-    float rec709Oetf(float L) {
-        L = max(L, 0.0);
-        return L < 0.018 ? (4.5 * L) : (1.099 * pow(L, 0.45) - 0.099);
+    vec3 rec709Oetf(vec3 L) {
+        L = max(L, vec3(0.0));
+        return mix(4.5 * L, 1.099 * pow(L, vec3(0.45)) - 0.099, step(vec3(0.018), L));
     }
 
     vec3 gradeLinear(vec3 lin) {
@@ -588,55 +612,109 @@ static const char* s_equirectFragmentShader = R"_(
         return mix(vec3(y), lin, uSat);
     }
 
-    vec3 encode709(vec3 lin) {
-        return vec3(rec709Oetf(lin.r), rec709Oetf(lin.g), rec709Oetf(lin.b));
-    }
-
-    vec3 encode1886(vec3 lin) {
-        return pow(clamp(lin, 0.0, 1.0), vec3(1.0 / 2.4));
-    }
-
     vec3 applyColor(vec3 rgb) {
         if (uLimited != 0) {
-            // Soft limited expand — hard 10-bit stretch amplifies Quest decode grain.
             rgb = clamp((rgb - vec3(16.0 / 255.0)) * (255.0 / 219.0), 0.0, 1.0);
         }
         vec3 outRgb = rgb;
         if (uColorMode == 0 || uColorMode == 5) {
             outRgb = rgb;
         } else if (uColorMode == 4) {
-            vec3 lin = vec3(dlogCinemaToLinear(rgb.r), dlogCinemaToLinear(rgb.g), dlogCinemaToLinear(rgb.b));
-            outRgb = encode709(gradeLinear(max(lin, vec3(0.0))));
+            outRgb = rec709Oetf(gradeLinear(dlogCinemaToLinear(rgb)));
         } else {
-            vec3 lin = vec3(dlogmToLinear(rgb.r), dlogmToLinear(rgb.g), dlogmToLinear(rgb.b));
-            lin = gradeLinear(lin);
-            if (uColorMode == 1) {
-                outRgb = clamp(lin, 0.0, 1.0);
-            } else if (uColorMode == 2) {
-                outRgb = encode709(lin);
-            } else {
-                outRgb = encode1886(lin);
-            }
+            vec3 lin = gradeLinear(dlogmToLinear(rgb));
+            if (uColorMode == 1) outRgb = clamp(lin, 0.0, 1.0);
+            else if (uColorMode == 2) outRgb = rec709Oetf(lin);
+            else outRgb = pow(clamp(lin, 0.0, 1.0), vec3(1.0 / 2.4));
         }
-        return pow(max(outRgb, vec3(0.0)), vec3(max(uGamma, 0.05)));
+        if (abs(uGamma - 1.0) > 0.001) {
+            outRgb = pow(max(outRgb, vec3(0.0)), vec3(max(uGamma, 0.05)));
+        }
+        return outRgb;
     }
 
     void main() {
-        float lon = (vUv.x - 0.5) * uCentralH;
-        float lat = mix(uLowerV, uUpperV, vUv.y);
-        float cosLat = cos(lat);
-        vec3 dir = normalize(vec3(cosLat * sin(lon), sin(lat), -cosLat * cos(lon)));
-        float theta = acos(clamp(-dir.z, -1.0, 1.0));
-        float phi = atan(dir.y, dir.x);
-        const float halfFov = 1.658062789;
-        float r = theta / halfFov;
-        if (r > 1.0) {
-            outColor = vec4(0.0, 0.0, 0.0, 1.0);
-            return;
+        vec2 uv;
+        if (uUnwrapFisheye != 0) {
+            float lon = (vUv.x - 0.5) * uCentralH;
+            float lat = mix(uLowerV, uUpperV, vUv.y);
+            float cosLat = cos(lat);
+            vec3 dir = normalize(vec3(cosLat * sin(lon), sin(lat), -cosLat * cos(lon)));
+            float theta = acos(clamp(-dir.z, -1.0, 1.0));
+            float phi = atan(dir.y, dir.x);
+            const float halfFov = 1.658062789;
+            float r = theta / halfFov;
+            if (r > 1.0) {
+                outColor = vec4(0.0, 0.0, 0.0, 1.0);
+                return;
+            }
+            uv = vec2(0.5) + 0.5 * r * vec2(cos(phi), sin(phi));
+        } else {
+            // SBS / mono ERP: compositor samples this image as equirect.
+            uv = vUv * uUvScale + uUvOffset;
         }
-        vec2 uv = vec2(0.5) + 0.5 * r * vec2(cos(phi), sin(phi));
         uv = (uTexMatrix * vec4(uv, 0.0, 1.0)).xy;
         outColor = vec4(clamp(applyColor(texture(videoTex, uv).rgb), 0.0, 1.0), 1.0);
+    }
+)_";
+
+// Block match prev→curr. One fragment per block. RG8 stores UV motion in ±kMvRange.
+static const char* s_mvFragmentShader = R"_(
+    #version 300 es
+    precision highp float;
+    uniform sampler2D uPrev;
+    uniform sampler2D uCurr;
+    layout(location = 0) out vec2 outMv;
+    const float kRange = 0.045;
+    void main() {
+        vec2 block = vec2(1.0 / 32.0);
+        vec2 uv = (gl_FragCoord.xy - 0.5) * block + block * 0.5;
+        vec2 taps[4] = vec2[](vec2(-0.28, -0.28), vec2(0.28, -0.28), vec2(-0.28, 0.28), vec2(0.28, 0.28));
+        float best = 1e6;
+        vec2 bestMv = vec2(0.0);
+        for (int y = -4; y <= 4; ++y) {
+            for (int x = -4; x <= 4; ++x) {
+                vec2 mv = vec2(float(x), float(y)) * block * 0.7;
+                float sad = 0.0;
+                for (int i = 0; i < 4; ++i) {
+                    vec2 p = clamp(uv + taps[i] * block, 0.001, 0.999);
+                    float a = dot(texture(uPrev, p).rgb, vec3(0.299, 0.587, 0.114));
+                    float b = dot(texture(uCurr, clamp(p + mv, 0.001, 0.999)).rgb, vec3(0.299, 0.587, 0.114));
+                    sad += abs(a - b);
+                }
+                if (sad < best) {
+                    best = sad;
+                    bestMv = mv;
+                }
+            }
+        }
+        outMv = clamp(bestMv / kRange, vec2(-1.0), vec2(1.0)) * 0.5 + 0.5;
+    }
+)_";
+
+// Motion-compensated blend. uT=0 is the previous frame, uT=1 is the current frame.
+static const char* s_warpFragmentShader = R"_(
+    #version 300 es
+    precision highp float;
+    in vec2 vUv;
+    uniform sampler2D uPrev;
+    uniform sampler2D uCurr;
+    uniform sampler2D uMv;
+    uniform float uT;
+    layout(location = 0) out vec4 outColor;
+    const float kRange = 0.045;
+    void main() {
+        vec3 curr = texture(uCurr, vUv).rgb;
+        if (uT >= 0.97) {
+            outColor = vec4(curr, 1.0);
+            return;
+        }
+        vec2 mv = (texture(uMv, vUv).xy - 0.5) * 2.0 * kRange;
+        vec3 prev = texture(uPrev, clamp(vUv - mv * uT, 0.001, 0.999)).rgb;
+        vec3 next = texture(uCurr, clamp(vUv + mv * (1.0 - uT), 0.001, 0.999)).rgb;
+        float diff = distance(prev, next);
+        float w = mix(uT, step(0.5, uT), smoothstep(0.10, 0.32, diff));
+        outColor = vec4(mix(prev, next, w), 1.0);
     }
 )_";
 
@@ -870,7 +948,6 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
         glAttachShader(m_equirectProgram, eqFrag);
         glLinkProgram(m_equirectProgram);
         CheckProgram(m_equirectProgram);
-        glDeleteShader(eqVert);
         glDeleteShader(eqFrag);
         m_eqVideoTexLoc = glGetUniformLocation(m_equirectProgram, "videoTex");
         m_eqTexMatrixLoc = glGetUniformLocation(m_equirectProgram, "uTexMatrix");
@@ -883,7 +960,44 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
         m_eqCentralHLoc = glGetUniformLocation(m_equirectProgram, "uCentralH");
         m_eqUpperVLoc = glGetUniformLocation(m_equirectProgram, "uUpperV");
         m_eqLowerVLoc = glGetUniformLocation(m_equirectProgram, "uLowerV");
+        m_eqUnwrapLoc = glGetUniformLocation(m_equirectProgram, "uUnwrapFisheye");
+        m_eqUvScaleLoc = glGetUniformLocation(m_equirectProgram, "uUvScale");
+        m_eqUvOffsetLoc = glGetUniformLocation(m_equirectProgram, "uUvOffset");
         glGenVertexArrays(1, &m_equirectVao);
+
+        GLuint mvFrag = glCreateShader(GL_FRAGMENT_SHADER);
+        glShaderSource(mvFrag, 1, &s_mvFragmentShader, nullptr);
+        glCompileShader(mvFrag);
+        CheckShader(mvFrag);
+        m_mvProgram = glCreateProgram();
+        glAttachShader(m_mvProgram, eqVert);
+        glAttachShader(m_mvProgram, mvFrag);
+        glLinkProgram(m_mvProgram);
+        CheckProgram(m_mvProgram);
+        glDeleteShader(eqVert);
+        glDeleteShader(mvFrag);
+        m_mvPrevLoc = glGetUniformLocation(m_mvProgram, "uPrev");
+        m_mvCurrLoc = glGetUniformLocation(m_mvProgram, "uCurr");
+
+        GLuint warpVert = glCreateShader(GL_VERTEX_SHADER);
+        glShaderSource(warpVert, 1, &s_equirectVertexShader, nullptr);
+        glCompileShader(warpVert);
+        CheckShader(warpVert);
+        GLuint warpFrag = glCreateShader(GL_FRAGMENT_SHADER);
+        glShaderSource(warpFrag, 1, &s_warpFragmentShader, nullptr);
+        glCompileShader(warpFrag);
+        CheckShader(warpFrag);
+        m_warpProgram = glCreateProgram();
+        glAttachShader(m_warpProgram, warpVert);
+        glAttachShader(m_warpProgram, warpFrag);
+        glLinkProgram(m_warpProgram);
+        CheckProgram(m_warpProgram);
+        glDeleteShader(warpVert);
+        glDeleteShader(warpFrag);
+        m_warpPrevLoc = glGetUniformLocation(m_warpProgram, "uPrev");
+        m_warpCurrLoc = glGetUniformLocation(m_warpProgram, "uCurr");
+        m_warpMvLoc = glGetUniformLocation(m_warpProgram, "uMv");
+        m_warpTLoc = glGetUniformLocation(m_warpProgram, "uT");
 
         glGenVertexArrays(1, &m_vao);
         glGenBuffers(1, &m_meshVbo);
@@ -1025,6 +1139,41 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
         }
         env->CallVoidMethod(m_stObj[eye], m_stGetMatrix, m_texMatrixArr);
         env->GetFloatArrayRegion(m_texMatrixArr, 0, 16, m_texMatrix[eye]);
+        if (m_stGetTs) {
+            m_videoTsNs[eye] = env->CallLongMethod(m_stObj[eye], m_stGetTs);
+            if (env->ExceptionCheck()) {
+                env->ExceptionClear();
+            }
+        }
+    }
+
+    float FrameInterpT() const {
+        if (m_histCount[0] < 2) return 1.f;
+        const int curr = m_histSlot[0];
+        const int prev = 1 - curr;
+        const int64_t t0 = m_histTs[0][prev];
+        const int64_t t1 = m_histTs[0][curr];
+        if (t1 <= t0 + 1000000LL) return 1.f;
+        struct timespec ts{};
+        clock_gettime(CLOCK_MONOTONIC, &ts);
+        // The layer is shown on the next refresh, so look slightly ahead.
+        const int64_t nowNs = (int64_t)ts.tv_sec * 1000000000LL + (int64_t)ts.tv_nsec + 4000000LL;
+        double t = (double)(nowNs - t0) / (double)(t1 - t0);
+        if (t < 0.0) t = 0.0;
+        if (t > 1.0) t = 1.0;
+        return (float)t;
+    }
+
+    bool VideoEquirectNeedsRedraw() const override {
+        if (m_videoTsNs[0] != m_equirectBlitTs || m_gradeSerial != m_equirectBlitGrade) return true;
+        if (!m_frameInterp || m_histCount[0] < 2) return false;
+        return fabsf(FrameInterpT() - m_lastSubmittedT) > 0.04f;
+    }
+
+    void MarkVideoEquirectRedrawn() override {
+        m_equirectBlitTs = m_videoTsNs[0];
+        m_equirectBlitGrade = m_gradeSerial;
+        m_lastSubmittedT = FrameInterpT();
     }
 
     void UpdateVideoTextures() override {
@@ -1036,8 +1185,8 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
         // both sample the same completed buffer (avoids mid-upload L/R tearing on
         // tall 3840x7680 frames when updateTexImage ran only during left-eye pass).
         if (IsSinglePlaneVideoMode() && m_videoReady && env) {
+            // Same GL context as the eye draws, so the latch is ordered without a flush.
             UpdateOneEyeTexture(0, env);
-            glFlush();
             m_singlePlaneTexLatched = true;
         }
     }
@@ -1106,6 +1255,7 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
         m_sync.queued[1] = 0;
         m_sync.drain = false;
         m_sync.inStereoRender = false;
+        ResetInterpHistory();
     }
 
     void CheckShader(GLuint shader) {
@@ -1246,17 +1396,17 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
         } else {
             glEnable(GL_CULL_FACE);
         }
-        glEnable(GL_DEPTH_TEST);
+        // Hemisphere / panel is a single surface. Skip depth so the eye buffer
+        // does not store a full-resolution depth image every frame.
+        glDisable(GL_DEPTH_TEST);
 
         const uint32_t depthTexture = GetDepthTexture(colorTexture);
 
         glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, colorTexture, 0);
         glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_TEXTURE_2D, depthTexture, 0);
 
-        // Clear swapchain and depth buffer.
         glClearColor(DarkSlateGray[0], DarkSlateGray[1], DarkSlateGray[2], DarkSlateGray[3]);
-        glClearDepthf(1.0f);
-        glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
+        glClear(GL_COLOR_BUFFER_BIT);
 
         glUseProgram(m_program);
         glBindVertexArray(m_vao);
@@ -1310,7 +1460,6 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
                         JNIEnv* env = GetJniEnv();
                         if (env) {
                             UpdateOneEyeTexture(0, env);
-                            glFlush();
                             m_singlePlaneTexLatched = true;
                         }
                     }
@@ -1415,10 +1564,172 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
         glBindFramebuffer(GL_FRAMEBUFFER, 0);
     }
 
+    bool IsSwapEyes() override {
+        EnsureSwapEyesLoaded();
+        return m_swapEyes;
+    }
+
+    void SetVideoPresentedByCompositor(bool on) override { m_videoFromCompositor = on; }
+
+    bool IsVideoPresentedByCompositor() const override { return m_videoFromCompositor; }
+
     bool WantsVideoEquirectLayer() const override {
-        // Disabled: high-res Equirect2 layers caused :vr process hangs / second-open crashes
-        // on Quest. Projection path + sRGB color keeps snow fixed; sharpness via eye buffer.
-        return false;
+        // SBS ERP is already equirect — blit each half into an Equirect2 layer and let
+        // the compositor sample the sphere (4XVR-style). Keep fisheye on the projection
+        // path for now (unwrap + stab are heavier / less proven here).
+        return m_options && m_options->VideoMode == "SBS-ERP-VR180";
+    }
+
+    void ResetInterpHistory() {
+        m_histCount[0] = m_histCount[1] = 0;
+        m_histSlot[0] = m_histSlot[1] = 0;
+        m_lastSubmittedT = -1.f;
+    }
+
+    void EnsureInterpTargets(int w, int h) {
+        if (w <= 0 || h <= 0) return;
+        if (m_histTex[0][0] != 0 && m_histW == w && m_histH == h) return;
+        if (m_histTex[0][0] != 0) glDeleteTextures(4, &m_histTex[0][0]);
+        if (m_mvTex[0] != 0) glDeleteTextures(2, m_mvTex);
+        memset(m_histTex, 0, sizeof(m_histTex));
+        m_mvTex[0] = m_mvTex[1] = 0;
+        glGenTextures(4, &m_histTex[0][0]);
+        glGenTextures(2, m_mvTex);
+        for (int i = 0; i < 4; i++) {
+            GLuint tex = (&m_histTex[0][0])[i];
+            glBindTexture(GL_TEXTURE_2D, tex);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+        }
+        for (int eye = 0; eye < 2; eye++) {
+            glBindTexture(GL_TEXTURE_2D, m_mvTex[eye]);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+            std::vector<uint8_t> zeroMv((size_t)kMvDim * (size_t)kMvDim * 2u, 128);
+            glTexImage2D(GL_TEXTURE_2D, 0, GL_RG8, kMvDim, kMvDim, 0, GL_RG, GL_UNSIGNED_BYTE, zeroMv.data());
+        }
+        glBindTexture(GL_TEXTURE_2D, 0);
+        m_histW = w;
+        m_histH = h;
+        ResetInterpHistory();
+        Log::Write(Log::Level::Info, Fmt("frame interpolation history %dx%d", w, h));
+    }
+
+    void DrawOesEquirect(int eye, int eyeIndex, bool sbsErp) {
+        constexpr float kHalfFovDeg = 95.f;
+        constexpr float kDeg2Rad = 0.01745329251f;
+        const float centralH = (kHalfFovDeg * 2.f) * kDeg2Rad;
+        const float upperV = kHalfFovDeg * kDeg2Rad;
+        const float lowerV = -kHalfFovDeg * kDeg2Rad;
+        glUseProgram(m_equirectProgram);
+        glActiveTexture(GL_TEXTURE0);
+        glBindTexture(GL_TEXTURE_EXTERNAL_OES, m_oesTex[eyeIndex]);
+        glUniform1i(m_eqVideoTexLoc, 0);
+        glUniformMatrix4fv(m_eqTexMatrixLoc, 1, GL_FALSE, m_texMatrix[eyeIndex]);
+        BindColorUniforms(m_eqColorModeLoc, m_eqLimitedLoc, m_eqExposureLoc, m_eqContrastLoc, m_eqGammaLoc, m_eqSatLoc);
+        glUniform1f(m_eqCentralHLoc, centralH);
+        glUniform1f(m_eqUpperVLoc, upperV);
+        glUniform1f(m_eqLowerVLoc, lowerV);
+        if (sbsErp) {
+            const bool leftHalf = m_swapEyes ? (eye != 0) : (eye == 0);
+            glUniform1i(m_eqUnwrapLoc, 0);
+            glUniform2f(m_eqUvScaleLoc, 0.5f, 1.f);
+            glUniform2f(m_eqUvOffsetLoc, leftHalf ? 0.f : 0.5f, 0.f);
+        } else {
+            glUniform1i(m_eqUnwrapLoc, 1);
+            glUniform2f(m_eqUvScaleLoc, 1.f, 1.f);
+            glUniform2f(m_eqUvOffsetLoc, 0.f, 0.f);
+        }
+        glBindVertexArray(m_equirectVao);
+        glDrawArrays(GL_TRIANGLES, 0, 3);
+        glBindVertexArray(0);
+    }
+
+    void ComputeEyeMotion(int eye) {
+        if (!m_mvProgram || m_histCount[eye] < 2) return;
+        const int curr = m_histSlot[eye];
+        const int prev = 1 - curr;
+        glBindFramebuffer(GL_FRAMEBUFFER, m_swapchainFramebuffer);
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, m_mvTex[eye], 0);
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_TEXTURE_2D, 0, 0);
+        glViewport(0, 0, kMvDim, kMvDim);
+        glDisable(GL_BLEND);
+        glDisable(GL_SCISSOR_TEST);
+        glUseProgram(m_mvProgram);
+        glActiveTexture(GL_TEXTURE0);
+        glBindTexture(GL_TEXTURE_2D, m_histTex[eye][prev]);
+        glUniform1i(m_mvPrevLoc, 0);
+        glActiveTexture(GL_TEXTURE1);
+        glBindTexture(GL_TEXTURE_2D, m_histTex[eye][curr]);
+        glUniform1i(m_mvCurrLoc, 1);
+        glBindVertexArray(m_equirectVao);
+        glDrawArrays(GL_TRIANGLES, 0, 3);
+        glBindVertexArray(0);
+        glActiveTexture(GL_TEXTURE1);
+        glBindTexture(GL_TEXTURE_2D, 0);
+        glActiveTexture(GL_TEXTURE0);
+    }
+
+    void CaptureInterpEye(int eye, int eyeIndex, bool sbsErp) {
+        const int64_t ts = m_videoTsNs[eyeIndex];
+        if (ts == 0 || m_histTex[eye][0] == 0) return;
+        if (m_histGrade != m_gradeSerial) {
+            m_histCount[0] = m_histCount[1] = 0;
+            m_histGrade = m_gradeSerial;
+        }
+        const int held = m_histSlot[eye];
+        if (m_histCount[eye] > 0 && m_histTs[eye][held] == ts) return;
+        int slot = 0;
+        if (m_histCount[eye] > 0) {
+            const int64_t gap = ts - m_histTs[eye][held];
+            if (gap < 5000000LL || gap > 100000000LL) m_histCount[eye] = 0;
+            else slot = 1 - held;
+        }
+        glBindFramebuffer(GL_FRAMEBUFFER, m_swapchainFramebuffer);
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, m_histTex[eye][slot], 0);
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_TEXTURE_2D, 0, 0);
+        glViewport(0, 0, m_histW, m_histH);
+        glDisable(GL_BLEND);
+        glDisable(GL_CULL_FACE);
+        glDisable(GL_DEPTH_TEST);
+        glDisable(GL_SCISSOR_TEST);
+        glClearColor(0.f, 0.f, 0.f, 1.f);
+        glClear(GL_COLOR_BUFFER_BIT);
+        DrawOesEquirect(eye, eyeIndex, sbsErp);
+        m_histSlot[eye] = slot;
+        m_histTs[eye][slot] = ts;
+        if (m_histCount[eye] < 2) m_histCount[eye]++;
+        if (m_histCount[eye] >= 2) ComputeEyeMotion(eye);
+    }
+
+    void DrawWarpedEye(int eye, float t) {
+        const int curr = m_histSlot[eye];
+        const int prev = (m_histCount[eye] >= 2) ? (1 - curr) : curr;
+        const float shown = (m_histCount[eye] >= 2) ? t : 1.f;
+        glUseProgram(m_warpProgram);
+        glActiveTexture(GL_TEXTURE0);
+        glBindTexture(GL_TEXTURE_2D, m_histTex[eye][prev]);
+        glUniform1i(m_warpPrevLoc, 0);
+        glActiveTexture(GL_TEXTURE1);
+        glBindTexture(GL_TEXTURE_2D, m_histTex[eye][curr]);
+        glUniform1i(m_warpCurrLoc, 1);
+        glActiveTexture(GL_TEXTURE2);
+        glBindTexture(GL_TEXTURE_2D, m_mvTex[eye]);
+        glUniform1i(m_warpMvLoc, 2);
+        glUniform1f(m_warpTLoc, shown);
+        glBindVertexArray(m_equirectVao);
+        glDrawArrays(GL_TRIANGLES, 0, 3);
+        glBindVertexArray(0);
+        glActiveTexture(GL_TEXTURE2);
+        glBindTexture(GL_TEXTURE_2D, 0);
+        glActiveTexture(GL_TEXTURE1);
+        glBindTexture(GL_TEXTURE_2D, 0);
+        glActiveTexture(GL_TEXTURE0);
     }
 
     void BindColorUniforms(GLint colorModeLoc, GLint limitedLoc, GLint exposureLoc, GLint contrastLoc, GLint gammaLoc,
@@ -1435,6 +1746,24 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
                                 int height) override {
         if (!m_equirectProgram || !swapchainImage || width <= 0 || height <= 0) return;
 
+        EnsureSwapEyesLoaded();
+        const bool sbsErp = m_options && m_options->VideoMode == "SBS-ERP-VR180";
+        const bool singlePlane = sbsErp || (m_options && (m_options->VideoMode == "200-FISHEYE-TB" || m_options->VideoMode == "2D"));
+        const int eyeIndex = singlePlane ? 0 : ((eye == 1 && m_oesTex[1] != 0) ? 1 : 0);
+        if (m_videoReady && !m_singlePlaneTexLatched) {
+            JNIEnv* env = GetJniEnv();
+            if (env) {
+                UpdateOneEyeTexture(eyeIndex, env);
+                if (singlePlane) m_singlePlaneTexLatched = true;
+            }
+        }
+
+        const bool interp = m_frameInterp && sbsErp && m_warpProgram && m_mvProgram;
+        if (interp) {
+            EnsureInterpTargets(width, height);
+            CaptureInterpEye(eye, eyeIndex, sbsErp);
+        }
+
         glBindFramebuffer(GL_FRAMEBUFFER, m_swapchainFramebuffer);
         PrepareSwapchainFramebuffer(swapchainFormat);
 
@@ -1446,36 +1775,15 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
         glDisable(GL_BLEND);
         glDisable(GL_CULL_FACE);
         glDisable(GL_DEPTH_TEST);
+        glDisable(GL_SCISSOR_TEST);
         glClearColor(0.f, 0.f, 0.f, 1.f);
         glClear(GL_COLOR_BUFFER_BIT);
 
-        const int eyeIndex = (eye == 1 && m_oesTex[1] != 0) ? 1 : 0;
-        if (m_videoReady) {
-            JNIEnv* env = GetJniEnv();
-            if (env) {
-                UpdateOneEyeTexture(eyeIndex, env);
-            }
+        if (interp && m_histCount[eye] >= 1) {
+            DrawWarpedEye(eye, FrameInterpT());
+        } else {
+            DrawOesEquirect(eye, eyeIndex, sbsErp);
         }
-
-        constexpr float kHalfFovDeg = 95.f;
-        constexpr float kDeg2Rad = 0.01745329251f;
-        const float centralH = (kHalfFovDeg * 2.f) * kDeg2Rad;
-        const float upperV = kHalfFovDeg * kDeg2Rad;
-        const float lowerV = -kHalfFovDeg * kDeg2Rad;
-
-        glUseProgram(m_equirectProgram);
-        glActiveTexture(GL_TEXTURE0);
-        glBindTexture(GL_TEXTURE_EXTERNAL_OES, m_oesTex[eyeIndex]);
-        glUniform1i(m_eqVideoTexLoc, 0);
-        glUniformMatrix4fv(m_eqTexMatrixLoc, 1, GL_FALSE, m_texMatrix[eyeIndex]);
-        BindColorUniforms(m_eqColorModeLoc, m_eqLimitedLoc, m_eqExposureLoc, m_eqContrastLoc, m_eqGammaLoc, m_eqSatLoc);
-        glUniform1f(m_eqCentralHLoc, centralH);
-        glUniform1f(m_eqUpperVLoc, upperV);
-        glUniform1f(m_eqLowerVLoc, lowerV);
-
-        glBindVertexArray(m_equirectVao);
-        glDrawArrays(GL_TRIANGLES, 0, 3);
-        glBindVertexArray(0);
 
         if (m_showModePatch) {
             static const float kModeColor[][3] = {
@@ -1781,6 +2089,16 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
                           0.22f, 0);
         }
         DrawUIElement(layerView, hudMvp, volBtnL, volBtnR, btnB, btnT, wR, wG, wB, vol > 0.02f ? 0.95f : 0.5f, 9, volPct, 0);
+        if (WantsVideoEquirectLayer() && !m_videoFromCompositor) {
+            const float fiL = 0.315f, fiR = 0.385f;
+            if (m_frameInterp) {
+                DrawUIElement(layerView, hudMvp, fiL - 0.004f, fiR + 0.004f, btnB - 0.004f, btnT + 0.004f, wR, wG, wB, 0.25f, 0);
+            }
+            DrawUIElement(layerView, hudMvp, fiL, fiR, btnB, btnT, wR, wG, wB, m_frameInterp ? 1.0f : 0.45f, 10);
+            if (m_hudHoverInterp) {
+                DrawUIElement(layerView, hudMvp, fiL - 0.008f, fiR + 0.008f, btnB - 0.008f, btnT + 0.008f, wR, wG, wB, 0.2f, 0);
+            }
+        }
         if (m_volumeSliderOpen) {
             const float sL = 0.252f, sR = 0.278f;
             const float sB = btnT + 0.012f;
@@ -2382,11 +2700,20 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
 
     void SetColorKnobs(int mode, float exposure, float contrast, float gamma, float saturation,
                        bool limitedExpand) override {
-        m_colorMode = std::max(0, std::min(mode, 5));
-        m_exposure = std::max(0.2f, std::min(3.0f, exposure));
-        m_contrast = std::max(0.05f, std::min(3.0f, contrast));
-        m_gamma = std::max(0.4f, std::min(2.2f, gamma));
-        m_saturation = std::max(0.0f, std::min(3.0f, saturation));
+        mode = std::max(0, std::min(mode, 5));
+        exposure = std::max(0.2f, std::min(3.0f, exposure));
+        contrast = std::max(0.05f, std::min(3.0f, contrast));
+        gamma = std::max(0.4f, std::min(2.2f, gamma));
+        saturation = std::max(0.0f, std::min(3.0f, saturation));
+        if (mode != m_colorMode || limitedExpand != m_limitedExpand || exposure != m_exposure || contrast != m_contrast ||
+            gamma != m_gamma || saturation != m_saturation) {
+            m_gradeSerial++;
+        }
+        m_colorMode = mode;
+        m_exposure = exposure;
+        m_contrast = contrast;
+        m_gamma = gamma;
+        m_saturation = saturation;
         m_limitedExpand = limitedExpand;
     }
 
@@ -2409,6 +2736,7 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
         m_hudHoverNext = false;
         m_hudHoverSlow = false;
         m_hudHoverVolume = false;
+        m_hudHoverInterp = false;
         m_volumeSliderHot = false;
         if (!IsPlaybackHudVisible()) m_volumeSliderOpen = false;
         m_triggerHeld = m_triggerHeldThisFrame;
@@ -2534,8 +2862,24 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
                 }
             }
 
+            bool hitInterp = false;
+            if (WantsVideoEquirectLayer() && !m_videoFromCompositor && !hitTransport && !hitSlow && !hitVolume && hx >= 0.305f && hx <= 0.395f &&
+                hy >= tB && hy <= (tT + 0.02f)) {
+                hitInterp = true;
+                anyHit = true;
+                m_hudHoverInterp = true;
+                if (pressed) {
+                    m_frameInterp = !m_frameInterp;
+                    ResetInterpHistory();
+                    m_equirectBlitTs = -1;
+                    Log::Write(Log::Level::Info, Fmt("frame interpolation %s", m_frameInterp ? "on" : "off"));
+                    ShowPlaybackHud();
+                    pressed = false;
+                }
+            }
+
             // Progress bar (avoid overlapping transport buttons and the volume slider)
-            if (!hitTransport && !hitSlow && !hitVolume && hx >= kHudProgressL && hx <= kHudProgressR && hy >= (pB - 0.04f) &&
+            if (!hitTransport && !hitSlow && !hitVolume && !hitInterp && hx >= kHudProgressL && hx <= kHudProgressR && hy >= (pB - 0.04f) &&
                 hy <= (pT + 0.04f)) {
                 anyHit = true;
                 const float t = (hx - kHudProgressL) / (kHudProgressR - kHudProgressL);
@@ -2627,6 +2971,8 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
             m_swapEyes = !m_swapEyes;
             m_swapEyesLoaded = true;
             SaveSwapEyesViaJni(m_swapEyes);
+            ResetInterpHistory();
+            m_equirectBlitTs = -1;
             Log::Write(Log::Level::Info, Fmt("swap eyes %s", m_swapEyes ? "on" : "off"));
         }
         if (input.aPressed) {
@@ -2868,6 +3214,30 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
     GLint m_eqCentralHLoc{-1};
     GLint m_eqUpperVLoc{-1};
     GLint m_eqLowerVLoc{-1};
+    GLint m_eqUnwrapLoc{-1};
+    GLint m_eqUvScaleLoc{-1};
+    GLint m_eqUvOffsetLoc{-1};
+    static constexpr int kMvDim = 32;
+    bool m_frameInterp{true};
+    bool m_videoFromCompositor{false};
+    bool m_hudHoverInterp{false};
+    GLuint m_mvProgram{0};
+    GLuint m_warpProgram{0};
+    GLint m_mvPrevLoc{-1};
+    GLint m_mvCurrLoc{-1};
+    GLint m_warpPrevLoc{-1};
+    GLint m_warpCurrLoc{-1};
+    GLint m_warpMvLoc{-1};
+    GLint m_warpTLoc{-1};
+    GLuint m_histTex[2][2]{};
+    GLuint m_mvTex[2]{};
+    int m_histW{0};
+    int m_histH{0};
+    int m_histSlot[2]{0, 0};
+    int m_histCount[2]{0, 0};
+    int64_t m_histTs[2][2]{};
+    int m_histGrade{-1};
+    float m_lastSubmittedT{-1.f};
 
     // Quest: Rec.709 OETF into sRGB swapchain. Pico: linear into RGBA8 (+ color space).
 #if defined(VR_PLATFORM_QUEST)
@@ -2899,6 +3269,10 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
     jmethodID m_stUpdate{nullptr};
     jmethodID m_stGetMatrix{nullptr};
     jmethodID m_stGetTs{nullptr};
+    int64_t m_videoTsNs[2]{0, 0};
+    int64_t m_equirectBlitTs{-1};
+    int m_gradeSerial{0};
+    int m_equirectBlitGrade{-1};
     jfloatArray m_texMatrixArr{nullptr};
     float m_texMatrix[2][16]{};
     bool m_videoReady{false};

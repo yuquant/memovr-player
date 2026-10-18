@@ -43,6 +43,9 @@ public:
 
     int64_t getDurationUs() const { return mDurationUs.load(); }
     int64_t getPositionUs() const { return mPositionUs.load(); }
+    /** Container or measured frame rate. 0 until known. */
+    float getFrameRate() const { return mFrameRate.load(); }
+    uint32_t getWorkerTid() const { return mWorkerTid.load(); }
     /** Queued seek, or -1 when the worker has already taken it. */
     int64_t getSeekTargetUs() const { return mSeekTargetUs.load(); }
     float getVolume() const { return mVolume.load(); }
@@ -54,6 +57,8 @@ public:
     void toggleSlowMotion();
 
     void setVolume(float v);
+    /** Compositor shows each buffer at its PTS. Do not drop or delay frames in the app. */
+    void setCompositorPaced(bool on) { mCompositorPaced.store(on); }
     void seekToUs(int64_t us);
     void seekRelativeUs(int64_t deltaUs);
     /** Pin the media clock to the current frame (used while SMB rebuffer holds a read). */
@@ -82,6 +87,9 @@ private:
     std::atomic<bool> mPaused;
     std::atomic<float> mRate;  // 1.0 normal, 0.2 slow-mo
     std::atomic<float> mVolume;
+    std::atomic<float> mFrameRate{0.f};
+    std::atomic<uint32_t> mWorkerTid{0};
+    std::atomic<bool> mCompositorPaced{false};
     std::atomic<oboe::AudioStream*> mActiveAudioStream{nullptr};
     VideoSurfaceSync* mSync;
     int32_t mHevcTrack[2];

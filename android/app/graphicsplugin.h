@@ -49,6 +49,13 @@ struct IGraphicsPlugin {
     virtual void RenderHudOnly(const XrCompositionLayerProjectionView& layerView, const XrSwapchainImageBaseHeader* swapchainImage,
                                int64_t swapchainFormat, int eye) {}
     virtual bool WantsVideoEquirectLayer() const { return false; }
+    virtual bool IsSwapEyes() { return false; }
+    /** Decoder writes an Android surface the compositor samples. No GL video blit. */
+    virtual void SetVideoPresentedByCompositor(bool on) { (void)on; }
+    virtual bool IsVideoPresentedByCompositor() const { return false; }
+    /** False when the latched video frame and color grade match the last equirect blit. */
+    virtual bool VideoEquirectNeedsRedraw() const { return true; }
+    virtual void MarkVideoEquirectRedrawn() {}
 
     virtual void SetVideoWidthHeight(int32_t videoWidth, int32_t videoHeight) {};
 

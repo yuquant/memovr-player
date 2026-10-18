@@ -16,6 +16,12 @@
 #include "player.h"
 #include "osv_stab.h"
 #include <sys/time.h>
+#ifdef XR_USE_PLATFORM_ANDROID
+#include <unistd.h>
+#include <jni.h>
+#include <android/native_window.h>
+#include <android/native_window_jni.h>
+#endif
 
 namespace {
 
@@ -108,6 +114,7 @@ struct OpenXrProgram : IOpenXrProgram {
         // Free large video layers before eye swapchains / session so Quest reclaims
         // GPU memory before the next VrActivity starts.
         DestroyVideoEquirectSwapchains();
+        DestroyAndroidVideoSurface();
 
         if (m_input.actionSet != XR_NULL_HANDLE) {
             for (auto hand : {Side::LEFT, Side::RIGHT}) {
@@ -210,15 +217,37 @@ struct OpenXrProgram : IOpenXrProgram {
             } else if (strcmp(ext.extensionName, XR_FB_COMPOSITION_LAYER_SETTINGS_EXTENSION_NAME) == 0) {
                 extensions.push_back(XR_FB_COMPOSITION_LAYER_SETTINGS_EXTENSION_NAME);
                 m_hasLayerSettingsExt = true;
+            } else if (strcmp(ext.extensionName, XR_FB_COMPOSITION_LAYER_IMAGE_LAYOUT_EXTENSION_NAME) == 0) {
+                extensions.push_back(XR_FB_COMPOSITION_LAYER_IMAGE_LAYOUT_EXTENSION_NAME);
+                m_hasImageLayoutExt = true;
             } else if (strcmp(ext.extensionName, XR_KHR_COMPOSITION_LAYER_EQUIRECT2_EXTENSION_NAME) == 0) {
                 extensions.push_back(XR_KHR_COMPOSITION_LAYER_EQUIRECT2_EXTENSION_NAME);
                 m_hasEquirect2Ext = true;
+            } else if (strcmp(ext.extensionName, XR_EXT_PERFORMANCE_SETTINGS_EXTENSION_NAME) == 0) {
+                extensions.push_back(XR_EXT_PERFORMANCE_SETTINGS_EXTENSION_NAME);
+                m_hasPerfSettingsExt = true;
+            } else if (strcmp(ext.extensionName, XR_FB_DISPLAY_REFRESH_RATE_EXTENSION_NAME) == 0) {
+                extensions.push_back(XR_FB_DISPLAY_REFRESH_RATE_EXTENSION_NAME);
+                m_hasDisplayRefreshExt = true;
+#ifdef XR_USE_PLATFORM_ANDROID
+            } else if (strcmp(ext.extensionName, XR_KHR_ANDROID_THREAD_SETTINGS_EXTENSION_NAME) == 0) {
+                extensions.push_back(XR_KHR_ANDROID_THREAD_SETTINGS_EXTENSION_NAME);
+                m_hasAndroidThreadExt = true;
+            } else if (strcmp(ext.extensionName, XR_KHR_ANDROID_SURFACE_SWAPCHAIN_EXTENSION_NAME) == 0) {
+                extensions.push_back(XR_KHR_ANDROID_SURFACE_SWAPCHAIN_EXTENSION_NAME);
+                m_hasAndroidSurfaceExt = true;
+            } else if (strcmp(ext.extensionName, XR_FB_ANDROID_SURFACE_SWAPCHAIN_CREATE_EXTENSION_NAME) == 0) {
+                extensions.push_back(XR_FB_ANDROID_SURFACE_SWAPCHAIN_CREATE_EXTENSION_NAME);
+                m_hasAndroidSurfaceCreateExt = true;
+#endif
             }
         }
 
         Log::Write(Log::Level::Info,
-                   Fmt("OpenXR extras: colorSpace=%d layerSettings=%d equirect2=%d", m_hasColorSpaceExt ? 1 : 0,
-                       m_hasLayerSettingsExt ? 1 : 0, m_hasEquirect2Ext ? 1 : 0));
+                   Fmt("OpenXR extras: colorSpace=%d layerSettings=%d equirect2=%d perf=%d refresh=%d thread=%d surface=%d",
+                       m_hasColorSpaceExt ? 1 : 0, m_hasLayerSettingsExt ? 1 : 0, m_hasEquirect2Ext ? 1 : 0,
+                       m_hasPerfSettingsExt ? 1 : 0, m_hasDisplayRefreshExt ? 1 : 0, m_hasAndroidThreadExt ? 1 : 0,
+                       m_hasAndroidSurfaceExt ? 1 : 0));
 
         XrInstanceCreateInfo createInfo{XR_TYPE_INSTANCE_CREATE_INFO};
         createInfo.next = m_platformPlugin->GetInstanceCreateExtension();
@@ -655,11 +684,129 @@ struct OpenXrProgram : IOpenXrProgram {
             }
         }
 
+        ResolvePerfExtensionFns();
+
         LogReferenceSpaces();
         InitializeActions();
 
         XrReferenceSpaceCreateInfo referenceSpaceCreateInfo = GetXrReferenceSpaceCreateInfo(m_options.AppSpace);
         CHECK_XRCMD(xrCreateReferenceSpace(m_session, &referenceSpaceCreateInfo, &m_appSpace));
+    }
+
+    void ResolvePerfExtensionFns() {
+        if (m_hasPerfSettingsExt) {
+            xrGetInstanceProcAddr(m_instance, "xrPerfSettingsSetPerformanceLevelEXT",
+                                  reinterpret_cast<PFN_xrVoidFunction*>(&m_pfnPerfSettings));
+        }
+        if (m_hasDisplayRefreshExt) {
+            xrGetInstanceProcAddr(m_instance, "xrEnumerateDisplayRefreshRatesFB",
+                                  reinterpret_cast<PFN_xrVoidFunction*>(&m_pfnEnumRefreshRates));
+            xrGetInstanceProcAddr(m_instance, "xrRequestDisplayRefreshRateFB",
+                                  reinterpret_cast<PFN_xrVoidFunction*>(&m_pfnRequestRefreshRate));
+        }
+#ifdef XR_USE_PLATFORM_ANDROID
+        if (m_hasAndroidThreadExt) {
+            xrGetInstanceProcAddr(m_instance, "xrSetAndroidApplicationThreadKHR",
+                                  reinterpret_cast<PFN_xrVoidFunction*>(&m_pfnSetAndroidThread));
+        }
+        if (m_hasAndroidSurfaceExt) {
+            xrGetInstanceProcAddr(m_instance, "xrCreateSwapchainAndroidSurfaceKHR",
+                                  reinterpret_cast<PFN_xrVoidFunction*>(&m_pfnCreateAndroidSurface));
+        }
+#endif
+    }
+
+    // Integer multiple of the video rate removes 3:2 judder (60fps on 90Hz).
+    // 50fps has no integer match on Quest, so the highest rate is used instead.
+    float ChooseRefreshHz(const std::vector<float>& rates, float contentFps) const {
+        float maxR = rates[0];
+        for (float r : rates) {
+            if (r > maxR) maxR = r;
+        }
+        if (contentFps < 10.f) {
+            for (float r : rates) {
+                if (r >= 89.f && r <= 91.f) return r;
+            }
+            return maxR;
+        }
+        float best = 0.f;
+        for (float r : rates) {
+            if (r < 60.f) continue;
+            const float ratio = r / contentFps;
+            const float nearest = std::round(ratio);
+            if (nearest < 1.f || nearest > 6.f) continue;
+            const float err = std::fabs(ratio - nearest) / nearest;
+            if (err <= 0.012f && r > best) best = r;
+        }
+        return best > 0.f ? best : maxR;
+    }
+
+    void RequestDisplayRefresh(float contentFps) {
+        if (!m_pfnEnumRefreshRates || !m_pfnRequestRefreshRate || m_session == XR_NULL_HANDLE) return;
+        uint32_t count = 0;
+        XrResult er = m_pfnEnumRefreshRates(m_session, 0, &count, nullptr);
+        if (XR_FAILED(er) || count == 0) return;
+        std::vector<float> rates(count);
+        er = m_pfnEnumRefreshRates(m_session, count, &count, rates.data());
+        if (XR_FAILED(er) || count == 0) return;
+        rates.resize(count);
+        const float want = ChooseRefreshHz(rates, contentFps);
+        if (m_appliedRefreshHz > 0.f && std::fabs(want - m_appliedRefreshHz) < 0.2f) return;
+        const XrResult rr = m_pfnRequestRefreshRate(m_session, want);
+        if (XR_SUCCEEDED(rr)) m_appliedRefreshHz = want;
+        Log::Write(Log::Level::Info,
+                   Fmt("request refresh %.1f Hz for content %.2f fps result=%d", want, contentFps, rr));
+    }
+
+    void SyncPlaybackScheduling() {
+#ifdef XR_USE_PLATFORM_ANDROID
+        if (m_pfnSetAndroidThread && m_session != XR_NULL_HANDLE) {
+            const uint32_t renderTid = (uint32_t)gettid();
+            if (renderTid != 0 && renderTid != m_registeredRenderTid) {
+                m_pfnSetAndroidThread(m_session, XR_ANDROID_THREAD_TYPE_RENDERER_MAIN_KHR, renderTid);
+                m_registeredRenderTid = renderTid;
+            }
+            if (m_player) {
+                const uint32_t dec = m_player->getWorkerTid();
+                if (dec != 0 && dec != m_registeredDecoderTid) {
+                    const XrResult wr =
+                        m_pfnSetAndroidThread(m_session, XR_ANDROID_THREAD_TYPE_RENDERER_WORKER_KHR, dec);
+                    Log::Write(Log::Level::Info, Fmt("decoder thread tid=%u result=%d", dec, wr));
+                    m_registeredDecoderTid = dec;
+                }
+            }
+        }
+#endif
+        if (!m_player) return;
+        const float fps = m_player->getFrameRate();
+        if (fps >= 10.f && std::fabs(fps - m_refreshMatchedFps) > 0.8f) {
+            m_refreshMatchedFps = fps;
+            RequestDisplayRefresh(fps);
+        }
+    }
+
+    // Borrowed from commercial players (e.g. 4XVR): raise clocks / refresh / thread class
+    // once the session is running. Cheap calls, measurable hitch reduction on Quest.
+    void ApplyRuntimePerfHints() {
+        if (m_session == XR_NULL_HANDLE) return;
+
+        if (m_pfnPerfSettings) {
+            XrResult cpu = m_pfnPerfSettings(m_session, XR_PERF_SETTINGS_DOMAIN_CPU_EXT,
+                                             XR_PERF_SETTINGS_LEVEL_SUSTAINED_HIGH_EXT);
+            XrResult gpu = m_pfnPerfSettings(m_session, XR_PERF_SETTINGS_DOMAIN_GPU_EXT,
+                                             XR_PERF_SETTINGS_LEVEL_SUSTAINED_HIGH_EXT);
+            Log::Write(Log::Level::Info, Fmt("perf settings CPU=%d GPU=%d (sustained high)", cpu, gpu));
+        }
+
+        RequestDisplayRefresh(m_refreshMatchedFps);
+
+#ifdef XR_USE_PLATFORM_ANDROID
+        if (m_pfnSetAndroidThread) {
+            const uint32_t tid = static_cast<uint32_t>(gettid());
+            XrResult a = m_pfnSetAndroidThread(m_session, XR_ANDROID_THREAD_TYPE_APPLICATION_MAIN_KHR, tid);
+            Log::Write(Log::Level::Info, Fmt("android thread tid=%u appMain=%d", tid, a));
+        }
+#endif
     }
 
     void CreateSwapchains() override {
@@ -723,6 +870,14 @@ struct OpenXrProgram : IOpenXrProgram {
                 Log::Write(Log::Level::Verbose, Fmt("Swapchain Formats: %s", swapchainFormatsString.c_str()));
             }
 
+            // SBS ERP uses Equirect2 for the video — eye buffers only carry HUD/rays.
+            // Other sphere modes still draw video into the projection path.
+            const bool sbsEquirectHud = m_options.VideoMode == "SBS-ERP-VR180";
+            const bool immersiveSphere = m_options.VideoMode == "SBS-ERP-VR180" ||
+                                         m_options.VideoMode == "190-FISHEYE" ||
+                                         m_options.VideoMode == "200-FISHEYE-TB" ||
+                                         m_options.VideoMode == "360";
+
             // Create a swapchain for each view.
             for (uint32_t i = 0; i < viewCount; i++) {
                 const XrViewConfigurationView& vp = m_configViews[i];
@@ -731,18 +886,25 @@ struct OpenXrProgram : IOpenXrProgram {
                 uint32_t height = vp.recommendedImageRectHeight;
                 if (vp.maxImageRectWidth > 0) {
 #if defined(VR_PLATFORM_QUEST)
-                    // Projection path carries the video again — aim near panel native.
-                    uint32_t target = std::max(width * 7u / 4u, 2208u);
+                    uint32_t target = sbsEquirectHud ? width
+                                      : (immersiveSphere ? std::max(width * 5u / 4u, width)
+                                                         : std::max(width * 7u / 4u, 2208u));
 #else
-                    uint32_t target = std::max(width * 3u / 2u, 2160u);
+                    uint32_t target = sbsEquirectHud ? width
+                                      : (immersiveSphere ? std::max(width * 5u / 4u, width)
+                                                         : std::max(width * 3u / 2u, 2160u));
 #endif
                     width = std::min(vp.maxImageRectWidth, target);
                 }
                 if (vp.maxImageRectHeight > 0) {
 #if defined(VR_PLATFORM_QUEST)
-                    uint32_t target = std::max(height * 7u / 4u, 2208u);
+                    uint32_t target = sbsEquirectHud ? height
+                                      : (immersiveSphere ? std::max(height * 5u / 4u, height)
+                                                         : std::max(height * 7u / 4u, 2208u));
 #else
-                    uint32_t target = std::max(height * 3u / 2u, 2160u);
+                    uint32_t target = sbsEquirectHud ? height
+                                      : (immersiveSphere ? std::max(height * 5u / 4u, height)
+                                                         : std::max(height * 3u / 2u, 2160u));
 #endif
                     height = std::min(vp.maxImageRectHeight, target);
                 }
@@ -855,16 +1017,22 @@ struct OpenXrProgram : IOpenXrProgram {
                 sessionBeginInfo.primaryViewConfigurationType = m_options.Parsed.ViewConfigType;
                 CHECK_XRCMD(xrBeginSession(m_session, &sessionBeginInfo));
                 m_sessionRunning = true;
+                ApplyRuntimePerfHints();
                 break;
             }
             case XR_SESSION_STATE_STOPPING: {
                 CHECK(m_session != XR_NULL_HANDLE);
                 m_sessionRunning = false;
+                // The surface swapchain must be idle before xrEndSession.
+                if (m_player) m_player->stop();
+                DestroyAndroidVideoSurface();
                 CHECK_XRCMD(xrEndSession(m_session))
                 break;
             }
             case XR_SESSION_STATE_FOCUSED: {
                 m_hadFocusedSession = true;
+                // Re-assert after focus — runtime may reset clocks on pause/resume.
+                ApplyRuntimePerfHints();
                 break;
             }
             case XR_SESSION_STATE_EXITING: {
@@ -1105,6 +1273,88 @@ struct OpenXrProgram : IOpenXrProgram {
         m_videoEquirectSwapchains.clear();
         m_videoEquirectImages.clear();
         m_useVideoEquirect = false;
+        m_equirectLayerReady = false;
+    }
+
+    void DestroyAndroidVideoSurface() {
+#ifdef XR_USE_PLATFORM_ANDROID
+        if (m_androidWindow) {
+            ANativeWindow_release(m_androidWindow);
+            m_androidWindow = nullptr;
+        }
+        if (m_androidSurface) {
+            if (JNIEnv* env = GetJniEnv()) {
+                env->DeleteGlobalRef(m_androidSurface);
+            }
+            m_androidSurface = nullptr;
+        }
+        if (m_androidSwapchain != XR_NULL_HANDLE) {
+            xrDestroySwapchain(m_androidSwapchain);
+            m_androidSwapchain = XR_NULL_HANDLE;
+        }
+#endif
+        m_useAndroidVideoSurface = false;
+        if (m_graphicsPlugin) m_graphicsPlugin->SetVideoPresentedByCompositor(false);
+    }
+
+    // Quest system player path: MediaCodec writes the Android surface, and the
+    // runtime samples it as Equirect2. No GL blit on the render thread.
+    bool CreateAndroidVideoSurface(int videoWidth, int videoHeight) {
+#ifdef XR_USE_PLATFORM_ANDROID
+        DestroyAndroidVideoSurface();
+        if (!m_hasAndroidSurfaceExt || !m_pfnCreateAndroidSurface || !m_hasEquirect2Ext) return false;
+        if (m_session == XR_NULL_HANDLE || videoWidth < 2 || videoHeight < 2) return false;
+        if (m_options.VideoMode != "SBS-ERP-VR180") return false;
+
+        XrAndroidSurfaceSwapchainCreateInfoFB surfaceFlags{XR_TYPE_ANDROID_SURFACE_SWAPCHAIN_CREATE_INFO_FB};
+        surfaceFlags.createFlags = XR_ANDROID_SURFACE_SWAPCHAIN_USE_TIMESTAMPS_BIT_FB;
+
+        XrSwapchainCreateInfo info{XR_TYPE_SWAPCHAIN_CREATE_INFO};
+        if (m_hasAndroidSurfaceCreateExt) info.next = &surfaceFlags;
+        info.usageFlags = XR_SWAPCHAIN_USAGE_SAMPLED_BIT | XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT;
+        info.format = 0;
+        info.sampleCount = 0;
+        info.width = (uint32_t)videoWidth;
+        info.height = (uint32_t)videoHeight;
+        info.faceCount = 0;
+        info.arraySize = 0;
+        info.mipCount = 0;
+
+        jobject surface = nullptr;
+        XrSwapchain swapchain = XR_NULL_HANDLE;
+        const XrResult result = m_pfnCreateAndroidSurface(m_session, &info, &swapchain, &surface);
+        if (XR_FAILED(result) || surface == nullptr || swapchain == XR_NULL_HANDLE) {
+            Log::Write(Log::Level::Warning, Fmt("android surface swapchain failed %d", result));
+            if (swapchain != XR_NULL_HANDLE) xrDestroySwapchain(swapchain);
+            return false;
+        }
+        JNIEnv* env = GetJniEnv();
+        if (!env) {
+            xrDestroySwapchain(swapchain);
+            return false;
+        }
+        m_androidSurface = env->NewGlobalRef(surface);
+        if (env->GetObjectRefType(surface) == JNILocalRefType) env->DeleteLocalRef(surface);
+        m_androidWindow = ANativeWindow_fromSurface(env, m_androidSurface);
+        if (!m_androidWindow || !m_androidSurface) {
+            Log::Write(Log::Level::Warning, "android surface window failed");
+            if (swapchain != XR_NULL_HANDLE) xrDestroySwapchain(swapchain);
+            m_androidSwapchain = XR_NULL_HANDLE;
+            DestroyAndroidVideoSurface();
+            return false;
+        }
+        m_androidSwapchain = swapchain;
+        m_useAndroidVideoSurface = true;
+        m_graphicsPlugin->SetVideoPresentedByCompositor(true);
+        Log::Write(Log::Level::Info,
+                   Fmt("android surface swapchain %dx%d timestamps=%d — compositor samples the decoder",
+                       videoWidth, videoHeight, m_hasAndroidSurfaceCreateExt ? 1 : 0));
+        return true;
+#else
+        (void)videoWidth;
+        (void)videoHeight;
+        return false;
+#endif
     }
 
     bool CreateVideoEquirectSwapchains(int videoWidth, int videoHeight) {
@@ -1116,8 +1366,8 @@ struct OpenXrProgram : IOpenXrProgram {
             return false;
         }
 
-        // 2880 ≈ 15 ppd @ 190° — sharp enough with MQSR; 3072×2 caused Launcher ANR
-        // from GPU memory thrashing on exit. Fall back if create fails.
+        // Keep equirect layers modest: 3072×2 previously ANR'd the launcher on exit.
+        // SBS ERP only needs one eye-half blit; 1920 is enough with layer sharpening.
         auto clampDim = [&](uint32_t v, uint32_t cap) {
             v = std::max(v, 1u);
             v = std::min(v, cap);
@@ -1126,9 +1376,12 @@ struct OpenXrProgram : IOpenXrProgram {
             return v;
         };
 
-        const uint32_t srcW = (uint32_t)std::max(videoWidth, 1);
+        const bool sbsErp = m_options.VideoMode == "SBS-ERP-VR180";
+        // Per-eye equirect image: SBS uses left/right half of the coded frame.
+        const uint32_t srcW = sbsErp ? (uint32_t)std::max(videoWidth / 2, 1) : (uint32_t)std::max(videoWidth, 1);
         const uint32_t srcH = (uint32_t)std::max(videoHeight, 1);
-        const uint32_t tryCaps[] = {2880u, 2560u, 2048u};
+        // Only SBS enables this path today; keep caps modest to avoid exit ANRs.
+        const uint32_t tryCaps[] = {1920u, 1536u, 1280u};
 
         auto tryCreatePair = [&](uint32_t w, uint32_t h) -> bool {
             DestroyVideoEquirectSwapchains();
@@ -1195,6 +1448,7 @@ struct OpenXrProgram : IOpenXrProgram {
 
     void RenderFrame() override {
         CHECK(m_session != XR_NULL_HANDLE);
+        SyncPlaybackScheduling();
 
         XrFrameWaitInfo frameWaitInfo{XR_TYPE_FRAME_WAIT_INFO};
         XrFrameState frameState{XR_TYPE_FRAME_STATE};
@@ -1258,7 +1512,9 @@ struct OpenXrProgram : IOpenXrProgram {
         }
         CHECK(viewCountOutput == viewCapacityInput);
         CHECK(viewCountOutput == m_swapchains.size());
-        CHECK(m_videoEquirectSwapchains.size() == Side::COUNT);
+        if (!m_useAndroidVideoSurface) {
+            CHECK(m_videoEquirectSwapchains.size() == Side::COUNT);
+        }
 
         // HUD aim / interaction (same as projection path).
         {
@@ -1287,11 +1543,15 @@ struct OpenXrProgram : IOpenXrProgram {
 
         m_graphicsPlugin->UpdateVideoTextures();
 
+        // SBS ERP VR180 = front hemisphere; fisheye path (if re-enabled) used ~190°.
+        constexpr float kPi = 3.14159265f;
+        constexpr float kHalfPi = 1.5707963f;
         constexpr float kHalfFovDeg = 95.f;
         constexpr float kDeg2Rad = 0.01745329251f;
-        const float centralH = (kHalfFovDeg * 2.f) * kDeg2Rad;
-        const float upperV = kHalfFovDeg * kDeg2Rad;
-        const float lowerV = -kHalfFovDeg * kDeg2Rad;
+        const bool sbsErp = m_options.VideoMode == "SBS-ERP-VR180";
+        const float centralH = sbsErp ? kPi : (kHalfFovDeg * 2.f) * kDeg2Rad;
+        const float upperV = sbsErp ? kHalfPi : kHalfFovDeg * kDeg2Rad;
+        const float lowerV = sbsErp ? -kHalfPi : -kHalfFovDeg * kDeg2Rad;
 
         // Follow head position so the sphere stays around the viewer; orientation stays world-locked.
         XrPosef spherePose = Math::Pose::Identity();
@@ -1302,21 +1562,70 @@ struct OpenXrProgram : IOpenXrProgram {
             spherePose.position.z = (m_views[0].pose.position.z + m_views[1].pose.position.z) * 0.5f;
         }
 
+        // Decoder output is already the equirect image. Crop each SBS half in the layer.
+        if (m_useAndroidVideoSurface && m_androidSwapchain != XR_NULL_HANDLE) {
+            const bool swapEyes = m_graphicsPlugin->IsSwapEyes();
+            const int32_t fullW = std::max(m_videoWidth, 2);
+            const int32_t fullH = std::max(m_videoHeight, 1);
+            const int32_t leftW = fullW / 2;
+            for (int eye = 0; eye < Side::COUNT; eye++) {
+                const bool leftHalf = swapEyes ? (eye != 0) : (eye == 0);
+                const int32_t eyeW = leftHalf ? leftW : (fullW - leftW);
+                equirectLayers[eye] = {XR_TYPE_COMPOSITION_LAYER_EQUIRECT2_KHR};
+                equirectLayers[eye].layerFlags = 0;
+                equirectLayers[eye].space = m_appSpace;
+                equirectLayers[eye].eyeVisibility = (eye == Side::LEFT) ? XR_EYE_VISIBILITY_LEFT : XR_EYE_VISIBILITY_RIGHT;
+                equirectLayers[eye].subImage.swapchain = m_androidSwapchain;
+                equirectLayers[eye].subImage.imageRect.offset = {leftHalf ? 0 : leftW, 0};
+                equirectLayers[eye].subImage.imageRect.extent = {eyeW, fullH};
+                equirectLayers[eye].pose = spherePose;
+                equirectLayers[eye].radius = 0.f;
+                equirectLayers[eye].centralHorizontalAngle = centralH;
+                equirectLayers[eye].upperVerticalAngle = upperV;
+                equirectLayers[eye].lowerVerticalAngle = lowerV;
+                void* layerNext = nullptr;
+                if (m_hasLayerSettingsExt) {
+                    equirectSettings[eye] = {XR_TYPE_COMPOSITION_LAYER_SETTINGS_FB};
+                    equirectSettings[eye].layerFlags = XR_COMPOSITION_LAYER_SETTINGS_QUALITY_SUPER_SAMPLING_BIT_FB |
+                                                       XR_COMPOSITION_LAYER_SETTINGS_QUALITY_SHARPENING_BIT_FB;
+                    equirectSettings[eye].next = nullptr;
+                    layerNext = &equirectSettings[eye];
+                }
+                if (m_hasImageLayoutExt) {
+                    m_equirectFlip[eye] = {XR_TYPE_COMPOSITION_LAYER_IMAGE_LAYOUT_FB};
+                    m_equirectFlip[eye].flags = XR_COMPOSITION_LAYER_IMAGE_LAYOUT_VERTICAL_FLIP_BIT_FB;
+                    m_equirectFlip[eye].next = layerNext;
+                    equirectLayers[eye].next = &m_equirectFlip[eye];
+                } else if (layerNext) {
+                    equirectLayers[eye].next = layerNext;
+                }
+            }
+        } else {
+        // Repeat frames (60fps on 120Hz) keep the last released image. Re-blitting
+        // every refresh makes the render thread miss the compositor deadline.
+        const bool redrawEquirect = !m_equirectLayerReady || m_graphicsPlugin->VideoEquirectNeedsRedraw();
+        if (redrawEquirect) {
+            for (int eye = 0; eye < Side::COUNT; eye++) {
+                const Swapchain& vsc = m_videoEquirectSwapchains[eye];
+                XrSwapchainImageAcquireInfo acquireInfo{XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO};
+                uint32_t imageIndex = 0;
+                CHECK_XRCMD(xrAcquireSwapchainImage(vsc.handle, &acquireInfo, &imageIndex));
+                XrSwapchainImageWaitInfo waitInfo{XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO};
+                waitInfo.timeout = XR_INFINITE_DURATION;
+                CHECK_XRCMD(xrWaitSwapchainImage(vsc.handle, &waitInfo));
+
+                const XrSwapchainImageBaseHeader* image = m_videoEquirectImages[vsc.handle][imageIndex];
+                m_graphicsPlugin->RenderVideoEquirectEye(eye, image, m_colorSwapchainFormat, vsc.width, vsc.height);
+
+                XrSwapchainImageReleaseInfo releaseInfo{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
+                CHECK_XRCMD(xrReleaseSwapchainImage(vsc.handle, &releaseInfo));
+            }
+            m_graphicsPlugin->MarkVideoEquirectRedrawn();
+            m_equirectLayerReady = true;
+        }
+
         for (int eye = 0; eye < Side::COUNT; eye++) {
             const Swapchain& vsc = m_videoEquirectSwapchains[eye];
-            XrSwapchainImageAcquireInfo acquireInfo{XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO};
-            uint32_t imageIndex = 0;
-            CHECK_XRCMD(xrAcquireSwapchainImage(vsc.handle, &acquireInfo, &imageIndex));
-            XrSwapchainImageWaitInfo waitInfo{XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO};
-            waitInfo.timeout = XR_INFINITE_DURATION;
-            CHECK_XRCMD(xrWaitSwapchainImage(vsc.handle, &waitInfo));
-
-            const XrSwapchainImageBaseHeader* image = m_videoEquirectImages[vsc.handle][imageIndex];
-            m_graphicsPlugin->RenderVideoEquirectEye(eye, image, m_colorSwapchainFormat, vsc.width, vsc.height);
-
-            XrSwapchainImageReleaseInfo releaseInfo{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
-            CHECK_XRCMD(xrReleaseSwapchainImage(vsc.handle, &releaseInfo));
-
             equirectLayers[eye] = {XR_TYPE_COMPOSITION_LAYER_EQUIRECT2_KHR};
             equirectLayers[eye].layerFlags = 0;
             equirectLayers[eye].space = m_appSpace;
@@ -1336,6 +1645,7 @@ struct OpenXrProgram : IOpenXrProgram {
                                                    XR_COMPOSITION_LAYER_SETTINGS_QUALITY_SHARPENING_BIT_FB;
                 equirectLayers[eye].next = &equirectSettings[eye];
             }
+        }
         }
 
         // Transparent projection layer for HUD / rays on top.
@@ -1633,17 +1943,26 @@ struct OpenXrProgram : IOpenXrProgram {
             }
         }
         m_graphicsPlugin->SetVideoWidthHeight(m_videoWidth, m_videoHeight);
-        if (!m_graphicsPlugin->CreateVideoSurfaces(m_videoWidth, m_videoHeight)) {
-            Log::Write(Log::Level::Error, "CreateVideoSurfaces failed");
-            return false;
-        }
-        if (CreateVideoEquirectSwapchains(m_videoWidth, m_videoHeight)) {
-            Log::Write(Log::Level::Info, "using Equirect2 compositor layers for 190-FISHEYE");
+        ANativeWindow* leftWin = nullptr;
+        ANativeWindow* rightWin = nullptr;
+        if (CreateAndroidVideoSurface(m_videoWidth, m_videoHeight)) {
+            m_useVideoEquirect = true;
+            leftWin = m_androidWindow;
+            m_player->setCompositorPaced(true);
         } else {
-            Log::Write(Log::Level::Info, "Equirect2 video layers unavailable — projection path");
+            m_player->setCompositorPaced(false);
+            if (!m_graphicsPlugin->CreateVideoSurfaces(m_videoWidth, m_videoHeight)) {
+                Log::Write(Log::Level::Error, "CreateVideoSurfaces failed");
+                return false;
+            }
+            if (CreateVideoEquirectSwapchains(m_videoWidth, m_videoHeight)) {
+                Log::Write(Log::Level::Info, Fmt("using Equirect2 compositor layers for %s", m_options.VideoMode.c_str()));
+            } else {
+                Log::Write(Log::Level::Info, "Equirect2 video layers unavailable — projection path");
+            }
+            leftWin = m_graphicsPlugin->GetVideoWindow(0);
+            rightWin = m_graphicsPlugin->GetVideoWindow(1);
         }
-        ANativeWindow* leftWin = m_graphicsPlugin->GetVideoWindow(0);
-        ANativeWindow* rightWin = m_graphicsPlugin->GetVideoWindow(1);
         m_graphicsPlugin->SetPlayer(m_player);
         m_prefsSaved = false;
         ApplyResumePrefs();  // color before first frame; seek queued for worker
@@ -1683,6 +2002,7 @@ struct OpenXrProgram : IOpenXrProgram {
             m_player->stop();
         }
         DestroyVideoEquirectSwapchains();
+        DestroyAndroidVideoSurface();
         m_graphicsPlugin->ReleaseVideoSurfaces();
         m_requestExit = true;
         if (m_session != XR_NULL_HANDLE && m_sessionRunning) {
@@ -1723,8 +2043,33 @@ struct OpenXrProgram : IOpenXrProgram {
     int32_t m_videoHeight{0};
     bool m_hasColorSpaceExt{false};
     bool m_hasLayerSettingsExt{false};
+    bool m_hasImageLayoutExt{false};
+    XrCompositionLayerImageLayoutFB m_equirectFlip[2]{};
     bool m_hasEquirect2Ext{false};
+    bool m_hasPerfSettingsExt{false};
+    bool m_hasDisplayRefreshExt{false};
+    bool m_hasAndroidThreadExt{false};
     bool m_useVideoEquirect{false};
+    bool m_useAndroidVideoSurface{false};
+    bool m_hasAndroidSurfaceExt{false};
+    bool m_hasAndroidSurfaceCreateExt{false};
+#ifdef XR_USE_PLATFORM_ANDROID
+    PFN_xrCreateSwapchainAndroidSurfaceKHR m_pfnCreateAndroidSurface{nullptr};
+    XrSwapchain m_androidSwapchain{XR_NULL_HANDLE};
+    jobject m_androidSurface{nullptr};
+    ANativeWindow* m_androidWindow{nullptr};
+#endif
+    bool m_equirectLayerReady{false};
+    float m_appliedRefreshHz{0.f};
+    float m_refreshMatchedFps{0.f};
+    uint32_t m_registeredRenderTid{0};
+    uint32_t m_registeredDecoderTid{0};
+    PFN_xrPerfSettingsSetPerformanceLevelEXT m_pfnPerfSettings{nullptr};
+    PFN_xrEnumerateDisplayRefreshRatesFB m_pfnEnumRefreshRates{nullptr};
+    PFN_xrRequestDisplayRefreshRateFB m_pfnRequestRefreshRate{nullptr};
+#ifdef XR_USE_PLATFORM_ANDROID
+    PFN_xrSetAndroidApplicationThreadKHR m_pfnSetAndroidThread{nullptr};
+#endif
     uint32_t m_maxSwapchainWidth{0};
     uint32_t m_maxSwapchainHeight{0};
     std::vector<Swapchain> m_videoEquirectSwapchains;
