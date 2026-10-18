@@ -25,13 +25,16 @@ namespace {
 constexpr float DarkSlateGray[] = {0.01f, 0.01f, 0.01f, 1.0f};
 
 // Head-locked HUD in NDC-ish space after perspective divide (x,y ≈ tan(angle)/tan(fov)).
-// Placed in the lower-middle of the view (not near the chin/FOV edge).
+// Transport sits in the lower view. kHudTransportDy shifts the bar, times, and buttons together.
 constexpr float kHudProgressL = -0.55f;
 constexpr float kHudProgressR = 0.55f;
 constexpr float kHudProgressB = -0.38f;
 constexpr float kHudProgressT = -0.36f;
+constexpr float kHudTransportDy = -0.18f;
 constexpr int64_t kSeekStepUs = 10 * 1000000LL;
 constexpr float kHudShowSeconds = 4.0f;
+// Stick scrub hint stays up briefly after the thumbstick returns to center.
+constexpr float kScrubHintSeconds = 1.15f;
 
 XrVector3f QuatRotate(const XrQuaternionf& q, const XrVector3f& v) {
     const XrVector3f u{q.x, q.y, q.z};
@@ -1374,6 +1377,7 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
         }
 
         DrawPlaybackHud(layerView, vp);
+        DrawScrubHint(layerView, vp);
         DrawBufferSpeedOverlay(layerView, vp);
         DrawRays(layerView, vp);
 
@@ -1498,6 +1502,7 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
         XrMatrix4x4f_Multiply(&vp, &proj, &view);
 
         DrawPlaybackHud(layerView, vp);
+        DrawScrubHint(layerView, vp);
         DrawBufferSpeedOverlay(layerView, vp);
         DrawRays(layerView, vp);
 
@@ -1572,8 +1577,15 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
         return std::chrono::steady_clock::now() < m_hudVisibleUntil;
     }
 
+    // Thumbstick scrub: tiny head-locked bar, not the transport HUD.
+    bool IsScrubHintVisible() const {
+        if (m_photoMode || !m_player) return false;
+        if (m_seekingHand >= 0) return true;
+        return std::chrono::steady_clock::now() < m_scrubHintUntil;
+    }
+
     void DrawRays(const XrCompositionLayerProjectionView& layerView, const XrMatrix4x4f& vp) {
-        if (!IsPlaybackHudVisible()) return;
+        if (!IsPlaybackHudVisible() || IsScrubHintVisible()) return;
         
         for (int i = 0; i < 2; i++) {
             if (!m_lastAimValid[i]) continue;
@@ -1636,6 +1648,8 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
 
         // Photo mode has no player / transport HUD — only the toast above.
         if (!m_player || m_photoMode) return;
+        // Stick scrub uses the small hint instead of this bar and the transport buttons.
+        if (IsScrubHintVisible()) return;
 
         const int64_t dur = m_player->getDurationUs();
         
@@ -1647,8 +1661,8 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
             progress = std::max(0.f, std::min(1.f, (float)((double)pos / (double)dur)));
         }
 
-        const float pB = -0.37f;
-        const float pT = -0.35f;
+        const float pB = -0.37f + kHudTransportDy;
+        const float pT = -0.35f + kHudTransportDy;
 
         // Progress track + fill
         DrawUIElement(layerView, hudMvp, kHudProgressL, kHudProgressR, pB, pT, 0.08f, 0.08f, 0.1f, 0.7f, 0);
@@ -1669,8 +1683,8 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
         }
 
         // Text Time and Play/Pause button
-        const float tB = -0.42f;
-        const float tT = -0.39f;
+        const float tB = -0.42f + kHudTransportDy;
+        const float tT = -0.39f + kHudTransportDy;
         
         int secPos = (int)(pos / 1000000);
         int secDur = (int)(dur / 1000000);
@@ -1688,7 +1702,7 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
         // Prev | Play/Pause | Next  (slow-mo further right)
         const float prevL = -0.115f, prevR = -0.065f;
         const float nextL = 0.065f, nextR = 0.115f;
-        const float btnB = -0.43f, btnT = -0.38f;
+        const float btnB = -0.43f + kHudTransportDy, btnT = -0.38f + kHudTransportDy;
 
         {
             const float a = m_hasPrevVideo ? 1.0f : 0.28f;
@@ -1704,7 +1718,7 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
         DrawUIElement(layerView, hudMvp, -0.025f, 0.025f, btnB, btnT, wR, wG, wB, 1.0f, btnMode);
 
         if (m_hudHoverPlayPause) {
-            DrawUIElement(layerView, hudMvp, -0.04f, 0.04f, -0.44f, -0.37f, wR, wG, wB, 0.2f, 0);
+            DrawUIElement(layerView, hudMvp, -0.04f, 0.04f, -0.44f + kHudTransportDy, -0.37f + kHudTransportDy, wR, wG, wB, 0.2f, 0);
         }
 
         {
@@ -1719,14 +1733,76 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
         // Slow-mo toggle (0.2x): white; on = full opacity + light backdrop
         const bool slowOn = m_player->isSlowMotion();
         if (slowOn) {
-            DrawUIElement(layerView, hudMvp, 0.145f, 0.215f, -0.422f, -0.388f, wR, wG, wB, 0.25f, 0);
-            DrawUIElement(layerView, hudMvp, 0.15f, 0.21f, -0.42f, -0.39f, wR, wG, wB, 1.0f, 5);
+            DrawUIElement(layerView, hudMvp, 0.145f, 0.215f, -0.422f + kHudTransportDy, -0.388f + kHudTransportDy, wR, wG, wB, 0.25f, 0);
+            DrawUIElement(layerView, hudMvp, 0.15f, 0.21f, -0.42f + kHudTransportDy, -0.39f + kHudTransportDy, wR, wG, wB, 1.0f, 5);
         } else {
-            DrawUIElement(layerView, hudMvp, 0.15f, 0.21f, -0.42f, -0.39f, wR, wG, wB, 0.55f, 5);
+            DrawUIElement(layerView, hudMvp, 0.15f, 0.21f, -0.42f + kHudTransportDy, -0.39f + kHudTransportDy, wR, wG, wB, 0.55f, 5);
         }
         if (m_hudHoverSlow) {
-            DrawUIElement(layerView, hudMvp, 0.14f, 0.22f, -0.425f, -0.385f, wR, wG, wB, 0.2f, 0);
+            DrawUIElement(layerView, hudMvp, 0.14f, 0.22f, -0.425f + kHudTransportDy, -0.385f + kHudTransportDy, wR, wG, wB, 0.2f, 0);
         }
+    }
+
+    void DrawScrubHint(const XrCompositionLayerProjectionView& layerView, const XrMatrix4x4f& vp) {
+        if (!IsScrubHintVisible()) return;
+
+        const int64_t dur = m_player->getDurationUs();
+        const int64_t pos = m_pendingSeekTargetUs >= 0 ? m_pendingSeekTargetUs : m_scrubHintPosUs;
+        float progress = 0.f;
+        if (dur > 0 && pos >= 0) {
+            progress = std::max(0.f, std::min(1.f, (float)((double)pos / (double)dur)));
+        }
+
+        float hintAlpha = 1.f;
+        if (m_seekingHand < 0) {
+            const float left = std::chrono::duration<float>(m_scrubHintUntil - std::chrono::steady_clock::now()).count();
+            if (left < 0.4f) hintAlpha = std::max(0.f, left / 0.4f);
+        }
+        if (hintAlpha <= 0.01f) return;
+
+        // Head-locked, low in the view (~30° below center). Scale keeps the strip small.
+        XrVector3f fwd = QuatRotate(m_lastViewPose.orientation, XrVector3f{0.f, 0.f, -1.f});
+        XrVector3f down = QuatRotate(m_lastViewPose.orientation, XrVector3f{0.f, -1.f, 0.f});
+        XrVector3f eye = m_lastViewPose.position;
+        XrVector3f hudPos = {
+            eye.x + fwd.x * 1.40f + down.x * 0.80f,
+            eye.y + fwd.y * 1.40f + down.y * 0.80f,
+            eye.z + fwd.z * 1.40f + down.z * 0.80f};
+        XrVector3f scale = {0.34f, 0.34f, 1.0f};
+        XrMatrix4x4f model;
+        XrMatrix4x4f_CreateTranslationRotationScale(&model, &hudPos, &m_lastViewPose.orientation, &scale);
+        XrMatrix4x4f mvp;
+        XrMatrix4x4f_Multiply(&mvp, &vp, &model);
+
+        const int secPos = (int)((pos > 0 ? pos : 0) / 1000000);
+        const int secDur = (int)((dur > 0 ? dur : 0) / 1000000);
+        const int timeFmt = (secDur >= 3600) ? 1 : 0;
+        const int chars = (timeFmt == 1) ? 8 : 5;
+        // Match the 7-segment grid (3 units per glyph, 1 unit gap, 5 units tall).
+        const float textH = 0.078f;
+        const float textW = textH * (float)(chars * 3 + (chars - 1)) / 5.f;
+        const float barW = 0.40f;
+        const float barH = 0.028f;
+        const float gap = 0.028f;
+        const float total = textW + gap + barW + gap + textW;
+        const float left = -total * 0.5f;
+        const float textB = -textH * 0.5f;
+        const float textT = textH * 0.5f;
+        const float barL = left + textW + gap;
+        const float barR = barL + barW;
+        const float right = barR + gap;
+
+        DrawUIElement(layerView, mvp, left - 0.03f, right + textW + 0.03f, textB - 0.012f, textT + 0.012f,
+                      0.f, 0.f, 0.f, 0.22f * hintAlpha, 0);
+        DrawUIElement(layerView, mvp, left, left + textW, textB, textT, 1.f, 1.f, 1.f, 0.72f * hintAlpha, 3, secPos,
+                      timeFmt);
+        DrawUIElement(layerView, mvp, barL, barR, -barH * 0.5f, barH * 0.5f, 1.f, 1.f, 1.f, 0.22f * hintAlpha, 0);
+        const float fillR = barL + barW * progress;
+        if (fillR > barL + 0.004f) {
+            DrawUIElement(layerView, mvp, barL, fillR, -barH * 0.5f, barH * 0.5f, 1.f, 1.f, 1.f, 0.78f * hintAlpha, 0);
+        }
+        DrawUIElement(layerView, mvp, right, right + textW, textB, textT, 1.f, 1.f, 1.f, 0.72f * hintAlpha, 3, secDur,
+                      timeFmt);
     }
 
     bool ToggleFavoriteViaJni(bool& outFavorite) {
@@ -2033,14 +2109,15 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
         float mbps = 0.f;
         if (!QueryBuffering(mbps)) return;
 
-        // Head-locked panel slightly below view center
+        // Head-locked, low in the view. Drop further when the scrub hint or main bar is already there.
         XrVector3f fwd = QuatRotate(m_lastViewPose.orientation, XrVector3f{0.f, 0.f, -1.f});
         XrVector3f down = QuatRotate(m_lastViewPose.orientation, XrVector3f{0.f, -1.f, 0.f});
         XrVector3f pos = m_lastViewPose.position;
+        const float downM = (IsScrubHintVisible() || (IsPlaybackHudVisible() && !m_photoMode)) ? 1.02f : 0.80f;
         XrVector3f hudPos = {
-            pos.x + fwd.x * 1.6f + down.x * 0.22f,
-            pos.y + fwd.y * 1.6f + down.y * 0.22f,
-            pos.z + fwd.z * 1.6f + down.z * 0.22f};
+            pos.x + fwd.x * 1.40f + down.x * downM,
+            pos.y + fwd.y * 1.40f + down.y * downM,
+            pos.z + fwd.z * 1.40f + down.z * downM};
         XrVector3f scale = {0.3f, 0.3f, 1.0f};
         XrMatrix4x4f model;
         XrMatrix4x4f_CreateTranslationRotationScale(&model, &hudPos, &m_lastViewPose.orientation, &scale);
@@ -2284,10 +2361,10 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
             float hx = 0.f, hy = 0.f;
             if (!ProjectAimToWorldHud(aimPose[i], hx, hy)) continue;
 
-            const float pB = -0.37f;
-            const float pT = -0.35f;
-            const float tB = -0.45f;
-            const float tT = -0.39f;
+            const float pB = -0.37f + kHudTransportDy;
+            const float pT = -0.35f + kHudTransportDy;
+            const float tB = -0.45f + kHudTransportDy;
+            const float tT = -0.39f + kHudTransportDy;
 
             bool hitTransport = false;
 
@@ -2483,9 +2560,9 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
             if (m_seekingHand == -1) {
                 m_seekingHand = hand;
                 m_pendingSeekTargetUs = m_player->getPositionUs();
+                m_scrubHintPosUs = m_pendingSeekTargetUs;
                 m_lastSeekTickTime = now;
                 m_lastLiveSeekTime = now;
-                ShowPlaybackHud(100.f); // 持续显示 HUD
             } else {
                 float dt = std::chrono::duration<float>(now - m_lastSeekTickTime).count();
                 // 限制 dt，防止偶发的卡顿导致单次累加过大
@@ -2505,7 +2582,8 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
                 if (m_player->getDurationUs() > 0 && m_pendingSeekTargetUs > m_player->getDurationUs()) {
                     m_pendingSeekTargetUs = m_player->getDurationUs();
                 }
-                
+                m_scrubHintPosUs = m_pendingSeekTargetUs;
+
                 m_lastSeekTickTime = now;
                 // Live preview while scrubbing (especially when paused).
                 float sinceLive = std::chrono::duration<float>(now - m_lastLiveSeekTime).count();
@@ -2513,16 +2591,16 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
                     m_player->seekToUs(m_pendingSeekTargetUs);
                     m_lastLiveSeekTime = now;
                 }
-                ShowPlaybackHud(100.f);
             }
         } else if (!m_photoMode && m_seekingHand == hand && fabsf(input.x) < 0.2f) {
-            // 停止连续快进/快退，执行实际的跳转
+            // 停止连续快进/快退，执行实际的跳转。只留小进度条，不弹出主 HUD。
             if (m_pendingSeekTargetUs >= 0) {
+                m_scrubHintPosUs = m_pendingSeekTargetUs;
                 m_player->seekToUs(m_pendingSeekTargetUs);
                 m_pendingSeekTargetUs = -1;
             }
             m_seekingHand = -1;
-            ShowPlaybackHud(kHudShowSeconds, true); // 恢复正常的 HUD 消失倒计时（强制覆盖 100s）
+            m_scrubHintUntil = now + std::chrono::milliseconds((int)(kScrubHintSeconds * 1000.f));
         }
 
         // 图像调整逻辑：只有当前未在进行快进/快退时才允许调整图像，且彻底屏蔽了 X 轴引起的图像调整
@@ -2575,6 +2653,8 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
     controllerInputAction m_lastInput[2];
 
     int64_t m_pendingSeekTargetUs{-1};
+    int64_t m_scrubHintPosUs{-1};
+    std::chrono::steady_clock::time_point m_scrubHintUntil{};
     std::chrono::steady_clock::time_point m_lastSeekTickTime{};
     std::chrono::steady_clock::time_point m_lastLiveSeekTime{};
     int64_t m_lastProgressSeekUs{-1};
