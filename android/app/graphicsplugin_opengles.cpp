@@ -79,7 +79,7 @@ static const char* s_uiFragmentShader = R"_(
     uniform vec4 uRect; // L, R, B, T
     uniform float uRadius; // radius
     uniform float uAspect; // screen aspect
-    uniform int uMode; // 0=Rect, 1=Play, 2=Pause, 3=Time, 4=Speed MB/s, 5=0.2x label, 6=Heart, 7=SkipPrev, 8=SkipNext
+    uniform int uMode; // 0=Rect, 1=Play, 2=Pause, 3=Time, 4=Speed MB/s, 5=0.2x label, 6=Heart, 7=SkipPrev, 8=SkipNext, 9=Speaker
     // Heart (mode 6): uTimeFmt 1=filled, 0=outline
     uniform int uTimeSec; 
     uniform int uTimeFmt; // 0=MM:SS, 1=HH:MM:SS, 2=speed (uTimeSec = MB/s * 10)
@@ -355,6 +355,30 @@ static const char* s_uiFragmentShader = R"_(
                 inTri = (lx >= -triHw * 0.85) && (lx <= triHw) && (abs(p.y) <= max_y);
             }
             if (!inBar && !inTri) discard;
+            outColor = uColor;
+        } else if (uMode == 9) {
+            // Speaker. uTimeSec = volume 0..100. Zero draws a slash.
+            float hw = halfSize.x;
+            float hh = halfSize.y;
+            bool on = false;
+            if (p.x > -hw * 0.95 && p.x < -hw * 0.35 && abs(p.y) < hh * 0.34) on = true;
+            if (p.x >= -hw * 0.35 && p.x <= hw * 0.15) {
+                float t = clamp((p.x + hw * 0.35) / (hw * 0.50), 0.0, 1.0);
+                if (abs(p.y) < mix(hh * 0.34, hh * 0.82, t)) on = true;
+            }
+            if (uTimeSec > 4 && p.x > hw * 0.18) {
+                float d1 = abs(length(p - vec2(-hw * 0.05, 0.0)) - hh * 0.72);
+                if (d1 < hh * 0.11) on = true;
+            }
+            if (uTimeSec > 45 && p.x > hw * 0.42) {
+                float d2 = abs(length(p - vec2(-hw * 0.15, 0.0)) - hh * 1.15);
+                if (d2 < hh * 0.10) on = true;
+            }
+            if (uTimeSec <= 2) {
+                float d = dSeg(p, vec2(-hw * 0.85, -hh * 0.75), vec2(hw * 0.85, hh * 0.75));
+                if (d < hh * 0.12) on = true;
+            }
+            if (!on) discard;
             outColor = uColor;
         }
     }
@@ -1551,6 +1575,7 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
 
     void HidePlaybackHud() {
         m_hudVisibleUntil = std::chrono::steady_clock::time_point{};
+        m_volumeSliderOpen = false;
     }
 
     void ShowPlaybackHud(float seconds = kHudShowSeconds, bool forceOverride = false) {
@@ -1745,6 +1770,31 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
         }
         if (m_hudHoverSlow) {
             DrawUIElement(layerView, hudMvp, 0.14f, 0.22f, -0.425f + kHudTransportDy, -0.385f + kHudTransportDy, wR, wG, wB, 0.2f, 0);
+        }
+
+        // Volume button sits just to the right of slow-mo. Click opens a short vertical slider.
+        const float volBtnL = 0.235f, volBtnR = 0.295f;
+        const float vol = std::max(0.f, std::min(1.f, m_player->getVolume()));
+        const int volPct = (int)std::lround(vol * 100.f);
+        if (m_volumeSliderOpen || m_hudHoverVolume) {
+            DrawUIElement(layerView, hudMvp, volBtnL - 0.006f, volBtnR + 0.006f, btnB - 0.006f, btnT + 0.006f, wR, wG, wB,
+                          0.22f, 0);
+        }
+        DrawUIElement(layerView, hudMvp, volBtnL, volBtnR, btnB, btnT, wR, wG, wB, vol > 0.02f ? 0.95f : 0.5f, 9, volPct, 0);
+        if (m_volumeSliderOpen) {
+            const float sL = 0.252f, sR = 0.278f;
+            const float sB = btnT + 0.012f;
+            const float sT = sB + 0.13f;
+            DrawUIElement(layerView, hudMvp, sL - 0.006f, sR + 0.006f, sB - 0.004f, sT + 0.004f, 0.02f, 0.02f, 0.03f, 0.45f, 0);
+            DrawUIElement(layerView, hudMvp, sL, sR, sB, sT, 0.15f, 0.15f, 0.18f, 0.85f, 0);
+            const float fillT = sB + (sT - sB) * vol;
+            if (fillT > sB + 0.002f) {
+                DrawUIElement(layerView, hudMvp, sL, sR, sB, fillT, 0.85f, 0.85f, 0.9f, 0.95f, 0);
+            }
+            if (m_volumeSliderHot) {
+                const float cy = sB + (sT - sB) * m_hudHoverVolumeT;
+                DrawUIElement(layerView, hudMvp, sL - 0.006f, sR + 0.006f, cy - 0.006f, cy + 0.006f, 1.f, 0.55f, 0.2f, 1.f, 0);
+            }
         }
     }
 
@@ -2068,6 +2118,29 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
         m_swapEyesLoaded = true;
     }
 
+    void SaveVolumeViaJni(float volume) {
+        if (volume < 0.f) volume = 0.f;
+        if (volume > 1.f) volume = 1.f;
+        if (m_volumeSaveValid && fabsf(volume - m_volumeSaved) < 0.004f) return;
+        if (!m_options || !m_options->Activity) return;
+        JNIEnv* env = GetJniEnv();
+        if (!env) return;
+        if (!m_setVolumeMid) {
+            jclass cls = env->GetObjectClass(m_options->Activity);
+            if (!cls) return;
+            m_setVolumeMid = env->GetMethodID(cls, "setPlaybackVolume", "(F)V");
+            env->DeleteLocalRef(cls);
+            if (!m_setVolumeMid) return;
+        }
+        env->CallVoidMethod(m_options->Activity, m_setVolumeMid, volume);
+        if (env->ExceptionCheck()) {
+            env->ExceptionClear();
+            return;
+        }
+        m_volumeSaved = volume;
+        m_volumeSaveValid = true;
+    }
+
     void SaveSwapEyesViaJni(bool swap) {
         if (!m_options || !m_options->Activity) return;
         JNIEnv* env = GetJniEnv();
@@ -2336,6 +2409,8 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
         m_hudHoverNext = false;
         m_hudHoverSlow = false;
         m_hudHoverVolume = false;
+        m_volumeSliderHot = false;
+        if (!IsPlaybackHudVisible()) m_volumeSliderOpen = false;
         m_triggerHeld = m_triggerHeldThisFrame;
         m_triggerHeldThisFrame = false;
 
@@ -2426,8 +2501,42 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
                 }
             }
 
-            // Progress bar (avoid overlapping transport buttons)
-            if (!hitTransport && !hitSlow && hx >= kHudProgressL && hx <= kHudProgressR && hy >= (pB - 0.04f) && hy <= (pT + 0.04f)) {
+            // Volume button, to the right of slow-mo. Opens a short vertical slider.
+            bool hitVolume = false;
+            const float volBtnL = 0.235f, volBtnR = 0.295f;
+            const float sL = 0.252f, sR = 0.278f;
+            const float sB = (-0.38f + kHudTransportDy) + 0.012f;
+            const float sT = sB + 0.13f;
+            if (m_volumeSliderOpen && hx >= (sL - 0.02f) && hx <= (sR + 0.02f) && hy >= (sB - 0.01f) && hy <= (sT + 0.02f)) {
+                hitVolume = true;
+                anyHit = true;
+                const float t = (hy - sB) / (sT - sB);
+                m_volumeSliderHot = true;
+                m_hudHoverVolumeT = std::max(0.f, std::min(1.f, t));
+                if (pressed || m_triggerHeld) {
+                    const float v = m_hudHoverVolumeT;
+                    m_player->setVolume(v);
+                    if (v > 0.02f) m_savedVolume = v;
+                    SaveVolumeViaJni(v);
+                    ShowPlaybackHud();
+                    if (pressed) pressed = false;
+                }
+            }
+            if (!hitTransport && !hitSlow && !hitVolume && hx >= volBtnL - 0.01f && hx <= volBtnR + 0.01f && hy >= tB &&
+                hy <= (tT + 0.02f)) {
+                hitVolume = true;
+                anyHit = true;
+                m_hudHoverVolume = true;
+                if (pressed) {
+                    m_volumeSliderOpen = !m_volumeSliderOpen;
+                    ShowPlaybackHud();
+                    pressed = false;
+                }
+            }
+
+            // Progress bar (avoid overlapping transport buttons and the volume slider)
+            if (!hitTransport && !hitSlow && !hitVolume && hx >= kHudProgressL && hx <= kHudProgressR && hy >= (pB - 0.04f) &&
+                hy <= (pT + 0.04f)) {
                 anyHit = true;
                 const float t = (hx - kHudProgressL) / (kHudProgressR - kHudProgressL);
                 m_hudHoverProgress = true;
@@ -2668,6 +2777,13 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
     bool m_adjacentAvailCached{false};
     bool m_wantsExitPlayback{false};
     float m_hudHoverT{0.f};
+    float m_hudHoverVolumeT{0.f};
+    float m_savedVolume{1.f};
+    bool m_volumeSliderOpen{false};
+    bool m_volumeSliderHot{false};
+    float m_volumeSaved{-1.f};
+    bool m_volumeSaveValid{false};
+    jmethodID m_setVolumeMid{nullptr};
     std::chrono::steady_clock::time_point m_hudVisibleUntil{};
     controllerInputAction m_lastInput[2];
 

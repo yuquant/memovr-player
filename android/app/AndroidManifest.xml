@@ -1,8 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="com.vrcam.osvplayer"
-    android:versionCode="1183"
-    android:versionName="1.18.3"
+    android:versionCode="1190"
+    android:versionName="1.19.0"
     android:installLocation="auto">
 
     <uses-feature android:glEsVersion="0x00030002" android:required="true" />

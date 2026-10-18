@@ -1502,6 +1502,17 @@ struct OpenXrProgram : IOpenXrProgram {
             }
         }
 
+        jmethodID getVol = env->GetMethodID(cls, "getPlaybackVolume", "()F");
+        if (getVol) {
+            jfloat vol = env->CallFloatMethod(act, getVol);
+            if (env->ExceptionCheck()) {
+                env->ExceptionClear();
+            } else {
+                m_player->setVolume(vol);
+                Log::Write(Log::Level::Info, Fmt("resume volume %.2f", vol));
+            }
+        }
+
         jmethodID getPos = env->GetMethodID(cls, "getResumePositionUs", "()J");
         if (getPos) {
             jlong pos = env->CallLongMethod(act, getPos);

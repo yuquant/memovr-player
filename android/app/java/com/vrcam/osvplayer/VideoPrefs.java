@@ -203,6 +203,19 @@ public final class VideoPrefs {
         return t;
     }
 
+    /** App-wide playback volume, 0..1. Shared across videos. */
+    public static float loadVolume(Context ctx) {
+        if (ctx == null) return 1.f;
+        return sp(ctx).getFloat("volume", 1.f);
+    }
+
+    public static void saveVolume(Context ctx, float volume) {
+        if (ctx == null) return;
+        if (volume < 0.f) volume = 0.f;
+        if (volume > 1.f) volume = 1.f;
+        sp(ctx).edit().putFloat("volume", volume).apply();
+    }
+
     public static void save(Context ctx, String key, State state) {
         if (ctx == null || key == null || key.isEmpty() || state == null) return;
         try {

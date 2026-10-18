@@ -335,6 +335,14 @@ public class VrActivity extends NativeActivity {
      * Color knobs: [mode, exposure, contrast, gamma, saturation, limited(0/1)].
      * null if this video has never saved color.
      */
+    public float getPlaybackVolume() {
+        return VideoPrefs.loadVolume(this);
+    }
+
+    public void setPlaybackVolume(float volume) {
+        VideoPrefs.saveVolume(this, volume);
+    }
+
     public float[] getColorPrefs() {
         VideoPrefs.State s = VideoPrefs.load(this, videoKey);
         if (s == null || !s.hasColor) return null;
