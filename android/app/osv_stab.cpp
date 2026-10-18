@@ -1743,7 +1743,25 @@ void OsvStabStop() {
     if (!st) return;
     st->stop.store(true);
     callClose(st->vm, st->activity);
-    if (st->thread.joinable()) st->thread.join();
+    if (!st->thread.joinable()) return;
+    // The side reader can stay inside an SMB read after the socket close is
+    // requested. Joining it here blocks the native looper, so the launcher
+    // never resumes and Quest shows a black interstitial until ANR.
+    auto joined = std::make_shared<std::atomic<bool>>(false);
+    std::thread joiner([st, joined]() {
+        if (st->thread.joinable()) st->thread.join();
+        joined->store(true, std::memory_order_release);
+    });
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(400);
+    while (!joined->load(std::memory_order_acquire) && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    if (joined->load(std::memory_order_acquire)) {
+        joiner.join();
+    } else {
+        Log::Write(Log::Level::Warning, "osv stab stop: reader still blocked, continuing exit");
+        joiner.detach();
+    }
 }
 
 void OsvStabNoteTiming(int64_t positionUs, int64_t durationUs) {

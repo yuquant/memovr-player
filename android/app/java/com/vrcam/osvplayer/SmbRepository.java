@@ -607,13 +607,18 @@ public final class SmbRepository {
         }
 
         void close() {
-            // Socket first: unblock any thread stuck in file.read() without taking
-            // lock (taking lock here deadlocks with that reader and wedges reopen).
-            try { connection.close(); } catch (Exception ignored) {}
-            try { file.close(); } catch (Exception ignored) {}
-            try { share.close(); } catch (Exception ignored) {}
-            try { session.close(); } catch (Exception ignored) {}
-            try { client.close(); } catch (Exception ignored) {}
+            // Socket first, on another thread. connection.close() from the thread
+            // that must return to the launcher can wait forever on the reader
+            // stuck inside file.read(), which is the black-screen exit hang.
+            Thread t = new Thread(() -> {
+                try { connection.close(); } catch (Exception ignored) {}
+                try { file.close(); } catch (Exception ignored) {}
+                try { share.close(); } catch (Exception ignored) {}
+                try { session.close(); } catch (Exception ignored) {}
+                try { client.close(); } catch (Exception ignored) {}
+            }, "smb-pipe-close");
+            t.setDaemon(true);
+            t.start();
         }
     }
 
