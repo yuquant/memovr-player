@@ -15,6 +15,8 @@
 #include <time.h>
 #include <string>
 #include <mutex>
+#include <condition_variable>
+#include <deque>
 #include <vector>
 
 static std::mutex gStillMu;
@@ -426,6 +428,7 @@ void CPlayer::runStereo(ANativeWindow* leftWin, ANativeWindow* rightWin) {
             Log::Write(Log::Level::Error, Fmt("audio decoder create failed mime=%s", amime ? amime : "?"));
             AMediaFormat_delete(af);
         } else {
+            AMediaFormat_setInt32(af, AMEDIAFORMAT_KEY_PRIORITY, 0);
             media_status_t acfg = AMediaCodec_configure(audioCodec, af, nullptr, nullptr, 0);
             AMediaFormat_delete(af);
             if (acfg != AMEDIA_OK) {
@@ -641,22 +644,13 @@ void CPlayer::runStereo(ANativeWindow* leftWin, ANativeWindow* rightWin) {
     auto decidePresent = [&](int64_t pts, bool force) -> PresentAct {
         if (force) return PresentAct::Show;
         const int64_t late = mediaNowUs() - pts;
-        if (late < -4000) {
-            int64_t waitUs = -late - 3000;
-            if (waitUs > 10000) waitUs = 10000;
-            if (waitUs > 200) std::this_thread::sleep_for(std::chrono::microseconds(waitUs));
-            return PresentAct::Wait;
-        }
+        // Do not sleep here. A 10ms wait on this thread stops the decoder being fed
+        // and is what makes submission fall behind the soundtrack.
+        if (late < -4000) return PresentAct::Wait;
         if (lastShowWallUs > 0) {
             int64_t gap = frameGapUs() * 4 / 5;
             if (gap < 8000) gap = 8000;
-            const int64_t since = NowUs() - lastShowWallUs;
-            if (since < gap) {
-                int64_t waitUs = gap - since;
-                if (waitUs > 10000) waitUs = 10000;
-                if (waitUs > 200) std::this_thread::sleep_for(std::chrono::microseconds(waitUs));
-                return PresentAct::Wait;
-            }
+            if (NowUs() - lastShowWallUs < gap) return PresentAct::Wait;
         }
         if (late > 250000) mClockT0Us = clockT0ForPts(pts);
         return PresentAct::Show;
@@ -785,9 +779,40 @@ void CPlayer::runStereo(ANativeWindow* leftWin, ANativeWindow* rightWin) {
     // Not static: a previous clip must not leave this thread believing it is still held.
     int64_t lastPollUs = 0;
     bool bufferHold = false;
+
+    struct AudioChunk {
+        std::vector<int16_t> pcm;
+        int32_t frames = 0;
+        int32_t channels = 2;
+        int gen = 0;
+    };
+    std::mutex audioMu;
+    std::condition_variable audioCv;
+    std::deque<AudioChunk> audioQ;
+    int64_t audioQueuedFrames = 0;
+    std::atomic<int> audioGen{0};
+    ssize_t pendingAudioIdx = -1;
+    AMediaCodecBufferInfo pendingAudioInfo{};
+    const int32_t audioQueueCap = std::max(audioRate / 5, 8000);
+    auto clearAudioQueue = [&]() {
+        audioGen.fetch_add(1);
+        {
+            std::lock_guard<std::mutex> lock(audioMu);
+            audioQ.clear();
+            audioQueuedFrames = 0;
+        }
+        audioCv.notify_all();
+    };
+    std::thread audioThread;
+
     auto applySeek = [&](int64_t targetUs) {
         dropPending(0);
         dropPending(1);
+        if (pendingAudioIdx >= 0 && audioCodec) {
+            AMediaCodec_releaseOutputBuffer(audioCodec, (size_t)pendingAudioIdx, false);
+            pendingAudioIdx = -1;
+        }
+        clearAudioQueue();
         if (codecs[0]) AMediaCodec_flush(codecs[0]);
         if (codecs[1]) AMediaCodec_flush(codecs[1]);
         if (audioCodec) AMediaCodec_flush(audioCodec);
@@ -836,6 +861,47 @@ void CPlayer::runStereo(ANativeWindow* leftWin, ANativeWindow* rightWin) {
 
     applySeek(0);
     // Don't redefine fedSample here, it is set inside applySeek
+
+    if (audioStream && audioCodec) {
+        audioThread = std::thread([&]() {
+            setpriority(PRIO_PROCESS, 0, -16);
+            while (!mStop.load()) {
+                if (mPaused.load() || mRate.load() < 0.99f) {
+                    std::unique_lock<std::mutex> lock(audioMu);
+                    audioCv.wait_for(lock, std::chrono::milliseconds(20), [&]() { return mStop.load(); });
+                    continue;
+                }
+                AudioChunk chunk;
+                {
+                    std::unique_lock<std::mutex> lock(audioMu);
+                    audioCv.wait_for(lock, std::chrono::milliseconds(10),
+                                     [&]() { return mStop.load() || !audioQ.empty(); });
+                    if (mStop.load() || audioQ.empty()) continue;
+                    chunk = std::move(audioQ.front());
+                    audioQ.pop_front();
+                    audioQueuedFrames -= chunk.frames;
+                    if (audioQueuedFrames < 0) audioQueuedFrames = 0;
+                }
+                if (chunk.gen != audioGen.load() || chunk.frames <= 0 || chunk.channels <= 0) continue;
+                const float vol = mVolume.load();
+                if (vol < 0.999f) {
+                    for (int16_t& s : chunk.pcm) s = (int16_t)(s * vol);
+                }
+                const int ch = chunk.channels;
+                int32_t off = 0;
+                while (off < chunk.frames && !mStop.load() && chunk.gen == audioGen.load()) {
+                    auto wr = audioStream->write(chunk.pcm.data() + (size_t)off * (size_t)ch, chunk.frames - off,
+                                                 20LL * 1000000LL);
+                    if (!wr) {
+                        if (wr.error() == oboe::Result::ErrorTimeout) continue;
+                        break;
+                    }
+                    if (wr.value() <= 0) break;
+                    off += wr.value();
+                }
+            }
+        });
+    }
 
     while (!mStop) {
         const int64_t seekTarget = mSeekTargetUs.exchange(-1);
@@ -986,10 +1052,43 @@ void CPlayer::runStereo(ANativeWindow* leftWin, ANativeWindow* rightWin) {
         // Mute audio while slow-mo (no pitch-preserving stretch).
         const bool playAudio = mRate.load() >= 0.99f;
         if (!mPaused.load() && audioCodec && audioStream) {
-            // A queued video frame must not wait behind a full audio drain.
-            const bool videoDue = pendingIdx[0] >= 0 || pendingIdx[1] >= 0;
-            const int audioBudget = videoDue ? 1 : 4;
-            for (int ai = 0; ai < audioBudget; ai++) {
+            if (!playAudio) {
+                if (pendingAudioIdx >= 0) {
+                    AMediaCodec_releaseOutputBuffer(audioCodec, (size_t)pendingAudioIdx, false);
+                    pendingAudioIdx = -1;
+                }
+                if (audioQueuedFrames > 0) clearAudioQueue();
+            }
+            auto pushAudio = [&](ssize_t aout, const AMediaCodecBufferInfo& ainfo) -> bool {
+                uint8_t* data = AMediaCodec_getOutputBuffer(audioCodec, (size_t)aout, nullptr);
+                const int ch = audioCh > 0 ? audioCh : 2;
+                const uint32_t samples = (ainfo.size > 0 && data) ? (uint32_t)(ainfo.size / (ch * 2)) : 0;
+                if (!playAudio || samples == 0 || !data) {
+                    AMediaCodec_releaseOutputBuffer(audioCodec, (size_t)aout, false);
+                    return true;
+                }
+                {
+                    std::lock_guard<std::mutex> lock(audioMu);
+                    if (audioQueuedFrames + (int64_t)samples > audioQueueCap) return false;
+                    AudioChunk chunk;
+                    chunk.frames = (int32_t)samples;
+                    chunk.channels = ch;
+                    chunk.gen = audioGen.load();
+                    const int16_t* src = reinterpret_cast<const int16_t*>(data);
+                    chunk.pcm.assign(src, src + (size_t)samples * (size_t)ch);
+                    audioQueuedFrames += chunk.frames;
+                    audioQ.push_back(std::move(chunk));
+                }
+                audioCv.notify_one();
+                AMediaCodec_releaseOutputBuffer(audioCodec, (size_t)aout, false);
+                return true;
+            };
+            for (int ai = 0; ai < 6; ai++) {
+                if (pendingAudioIdx >= 0) {
+                    if (!pushAudio(pendingAudioIdx, pendingAudioInfo)) break;
+                    pendingAudioIdx = -1;
+                    continue;
+                }
                 AMediaCodecBufferInfo ainfo{};
                 ssize_t aout = AMediaCodec_dequeueOutputBuffer(audioCodec, &ainfo, 0);
                 if (aout == AMEDIACODEC_INFO_OUTPUT_FORMAT_CHANGED) {
@@ -1006,24 +1105,11 @@ void CPlayer::runStereo(ANativeWindow* leftWin, ANativeWindow* rightWin) {
                     continue;
                 }
                 if (aout < 0) break;
-                uint8_t* data = AMediaCodec_getOutputBuffer(audioCodec, aout, nullptr);
-                const int ch = audioCh > 0 ? audioCh : 2;
-                uint32_t samples = (ainfo.size > 0) ? (uint32_t)(ainfo.size / (ch * 2)) : 0;
-                // Always play PCM — do not wait for video clock. Waiting caused
-                // permanent silence when SMB stalls keep resetting the clock.
-                if (playAudio && data && samples > 0) {
-                    const float vol = mVolume.load();
-                    if (vol < 0.999f) {
-                        int16_t* pcm = reinterpret_cast<int16_t*>(data);
-                        const size_t n = (size_t)samples * (size_t)ch;
-                        for (size_t i = 0; i < n; i++) {
-                            pcm[i] = (int16_t)(pcm[i] * vol);
-                        }
-                    }
-                    // Don't let a full audio buffer stall the video clock for 20ms.
-                    audioStream->write(data, (int32_t)samples, 1 * 1000000);
+                if (!pushAudio(aout, ainfo)) {
+                    pendingAudioIdx = aout;
+                    pendingAudioInfo = ainfo;
+                    break;
                 }
-                AMediaCodec_releaseOutputBuffer(audioCodec, aout, false);
             }
         }
 
@@ -1140,6 +1226,12 @@ void CPlayer::runStereo(ANativeWindow* leftWin, ANativeWindow* rightWin) {
 
     dropPending(0);
     dropPending(1);
+    if (pendingAudioIdx >= 0 && audioCodec) {
+        AMediaCodec_releaseOutputBuffer(audioCodec, (size_t)pendingAudioIdx, false);
+        pendingAudioIdx = -1;
+    }
+    audioCv.notify_all();
+    if (audioThread.joinable()) audioThread.join();
     for (int eye = 0; eye < 2; eye++) {
         if (!codecs[eye]) continue;
         AMediaCodec_stop(codecs[eye]);

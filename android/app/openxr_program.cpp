@@ -758,22 +758,33 @@ struct OpenXrProgram : IOpenXrProgram {
                    Fmt("request refresh %.1f Hz for content %.2f fps result=%d", want, contentFps, rr));
     }
 
+    void RegisterAndroidThread(XrAndroidThreadTypeKHR type, uint32_t tid, uint32_t& slot, const char* name) {
+#ifdef XR_USE_PLATFORM_ANDROID
+        if (!m_pfnSetAndroidThread || m_session == XR_NULL_HANDLE || tid == 0 || tid == slot) return;
+        const XrResult wr = m_pfnSetAndroidThread(m_session, type, tid);
+        if (XR_SUCCEEDED(wr)) {
+            slot = tid;
+            Log::Write(Log::Level::Info, Fmt("%s thread tid=%u result=%d", name, tid, wr));
+        } else if ((m_threadRegisterLogs++ % 120) == 0) {
+            // Failed before FOCUSED. Do not store the tid, or the decoder never gets a retry.
+            Log::Write(Log::Level::Info, Fmt("%s thread tid=%u result=%d", name, tid, wr));
+        }
+#else
+        (void)type;
+        (void)tid;
+        (void)slot;
+        (void)name;
+#endif
+    }
+
     void SyncPlaybackScheduling() {
 #ifdef XR_USE_PLATFORM_ANDROID
         if (m_pfnSetAndroidThread && m_session != XR_NULL_HANDLE) {
-            const uint32_t renderTid = (uint32_t)gettid();
-            if (renderTid != 0 && renderTid != m_registeredRenderTid) {
-                m_pfnSetAndroidThread(m_session, XR_ANDROID_THREAD_TYPE_RENDERER_MAIN_KHR, renderTid);
-                m_registeredRenderTid = renderTid;
-            }
+            RegisterAndroidThread(XR_ANDROID_THREAD_TYPE_RENDERER_MAIN_KHR, (uint32_t)gettid(),
+                                  m_registeredRenderTid, "render");
             if (m_player) {
-                const uint32_t dec = m_player->getWorkerTid();
-                if (dec != 0 && dec != m_registeredDecoderTid) {
-                    const XrResult wr =
-                        m_pfnSetAndroidThread(m_session, XR_ANDROID_THREAD_TYPE_RENDERER_WORKER_KHR, dec);
-                    Log::Write(Log::Level::Info, Fmt("decoder thread tid=%u result=%d", dec, wr));
-                    m_registeredDecoderTid = dec;
-                }
+                RegisterAndroidThread(XR_ANDROID_THREAD_TYPE_RENDERER_WORKER_KHR, m_player->getWorkerTid(),
+                                      m_registeredDecoderTid, "decoder");
             }
         }
 #endif
@@ -801,11 +812,10 @@ struct OpenXrProgram : IOpenXrProgram {
         RequestDisplayRefresh(m_refreshMatchedFps);
 
 #ifdef XR_USE_PLATFORM_ANDROID
-        if (m_pfnSetAndroidThread) {
-            const uint32_t tid = static_cast<uint32_t>(gettid());
-            XrResult a = m_pfnSetAndroidThread(m_session, XR_ANDROID_THREAD_TYPE_APPLICATION_MAIN_KHR, tid);
-            Log::Write(Log::Level::Info, Fmt("android thread tid=%u appMain=%d", tid, a));
-        }
+        // This tid is the frame loop. Marking it APPLICATION_MAIN made the decoder's
+        // RENDERER_WORKER registration fail, so the 8K decode thread stayed unboosted.
+        RegisterAndroidThread(XR_ANDROID_THREAD_TYPE_RENDERER_MAIN_KHR, (uint32_t)gettid(),
+                              m_registeredRenderTid, "render");
 #endif
     }
 
@@ -1023,6 +1033,8 @@ struct OpenXrProgram : IOpenXrProgram {
             case XR_SESSION_STATE_STOPPING: {
                 CHECK(m_session != XR_NULL_HANDLE);
                 m_sessionRunning = false;
+                m_registeredRenderTid = 0;
+                m_registeredDecoderTid = 0;
                 // The surface swapchain must be idle before xrEndSession.
                 if (m_player) m_player->stop();
                 DestroyAndroidVideoSurface();
@@ -2064,6 +2076,7 @@ struct OpenXrProgram : IOpenXrProgram {
     float m_refreshMatchedFps{0.f};
     uint32_t m_registeredRenderTid{0};
     uint32_t m_registeredDecoderTid{0};
+    int m_threadRegisterLogs{0};
     PFN_xrPerfSettingsSetPerformanceLevelEXT m_pfnPerfSettings{nullptr};
     PFN_xrEnumerateDisplayRefreshRatesFB m_pfnEnumRefreshRates{nullptr};
     PFN_xrRequestDisplayRefreshRateFB m_pfnRequestRefreshRate{nullptr};
