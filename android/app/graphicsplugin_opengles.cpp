@@ -2133,7 +2133,14 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
         }
         if (hintAlpha <= 0.01f) return;
 
-        // Head-locked, low in the view (~30° below center). Scale keeps the strip small.
+        // Head-locked, low in the view (~30° below center).
+        // OSV bakes this strip onto the opaque eye image, so 0.34 and partial alpha stay readable.
+        // SBS ERP (local file and SMB) draws it on a transparent layer: the same alpha is blended
+        // again by the compositor and the strip looks small and washed out. SMB can miss the
+        // Android-surface flag and would otherwise keep the faint strip. Use the local SBS look
+        // for every SBS ERP.
+        const bool overlay = m_videoFromCompositor ||
+                             (m_options && m_options->VideoMode == "SBS-ERP-VR180");
         XrVector3f fwd = QuatRotate(m_lastViewPose.orientation, XrVector3f{0.f, 0.f, -1.f});
         XrVector3f down = QuatRotate(m_lastViewPose.orientation, XrVector3f{0.f, -1.f, 0.f});
         XrVector3f eye = m_lastViewPose.position;
@@ -2141,7 +2148,8 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
             eye.x + fwd.x * 1.40f + down.x * 0.80f,
             eye.y + fwd.y * 1.40f + down.y * 0.80f,
             eye.z + fwd.z * 1.40f + down.z * 0.80f};
-        XrVector3f scale = {0.34f, 0.34f, 1.0f};
+        const float strip = overlay ? 0.46f : 0.34f;
+        XrVector3f scale = {strip, strip, 1.0f};
         XrMatrix4x4f model;
         XrMatrix4x4f_CreateTranslationRotationScale(&model, &hudPos, &m_lastViewPose.orientation, &scale);
         XrMatrix4x4f mvp;
@@ -2152,10 +2160,10 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
         const int timeFmt = (secDur >= 3600) ? 1 : 0;
         const int chars = (timeFmt == 1) ? 8 : 5;
         // Match the 7-segment grid (3 units per glyph, 1 unit gap, 5 units tall).
-        const float textH = 0.078f;
+        const float textH = overlay ? 0.088f : 0.078f;
         const float textW = textH * (float)(chars * 3 + (chars - 1)) / 5.f;
         const float barW = 0.40f;
-        const float barH = 0.028f;
+        const float barH = overlay ? 0.036f : 0.028f;
         const float gap = 0.028f;
         const float total = textW + gap + barW + gap + textW;
         const float left = -total * 0.5f;
@@ -2165,17 +2173,19 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
         const float barR = barL + barW;
         const float right = barR + gap;
 
+        const float plateA = (overlay ? 0.62f : 0.22f) * hintAlpha;
+        const float textA = (overlay ? 0.82f : 0.72f) * hintAlpha;
+        const float trackA = (overlay ? 0.38f : 0.22f) * hintAlpha;
+        const float fillA = (overlay ? 0.82f : 0.78f) * hintAlpha;
         DrawUIElement(layerView, mvp, left - 0.03f, right + textW + 0.03f, textB - 0.012f, textT + 0.012f,
-                      0.f, 0.f, 0.f, 0.22f * hintAlpha, 0);
-        DrawUIElement(layerView, mvp, left, left + textW, textB, textT, 1.f, 1.f, 1.f, 0.72f * hintAlpha, 3, secPos,
-                      timeFmt);
-        DrawUIElement(layerView, mvp, barL, barR, -barH * 0.5f, barH * 0.5f, 1.f, 1.f, 1.f, 0.22f * hintAlpha, 0);
+                      0.f, 0.f, 0.f, plateA, 0);
+        DrawUIElement(layerView, mvp, left, left + textW, textB, textT, 1.f, 1.f, 1.f, textA, 3, secPos, timeFmt);
+        DrawUIElement(layerView, mvp, barL, barR, -barH * 0.5f, barH * 0.5f, 1.f, 1.f, 1.f, trackA, 0);
         const float fillR = barL + barW * progress;
         if (fillR > barL + 0.004f) {
-            DrawUIElement(layerView, mvp, barL, fillR, -barH * 0.5f, barH * 0.5f, 1.f, 1.f, 1.f, 0.78f * hintAlpha, 0);
+            DrawUIElement(layerView, mvp, barL, fillR, -barH * 0.5f, barH * 0.5f, 1.f, 1.f, 1.f, fillA, 0);
         }
-        DrawUIElement(layerView, mvp, right, right + textW, textB, textT, 1.f, 1.f, 1.f, 0.72f * hintAlpha, 3, secDur,
-                      timeFmt);
+        DrawUIElement(layerView, mvp, right, right + textW, textB, textT, 1.f, 1.f, 1.f, textA, 3, secDur, timeFmt);
     }
 
     bool ToggleFavoriteViaJni(bool& outFavorite) {
@@ -2502,14 +2512,16 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
     }
 
     void DrawBufferSpeedOverlay(const XrCompositionLayerProjectionView& layerView, const XrMatrix4x4f& vp) {
+        // Stick scrub should show only the same strip as local playback.
+        if (IsScrubHintVisible()) return;
         float mbps = 0.f;
         if (!QueryBuffering(mbps)) return;
 
-        // Head-locked, low in the view. Drop further when the scrub hint or main bar is already there.
+        // Head-locked, low in the view. Drop further when the main bar is already there.
         XrVector3f fwd = QuatRotate(m_lastViewPose.orientation, XrVector3f{0.f, 0.f, -1.f});
         XrVector3f down = QuatRotate(m_lastViewPose.orientation, XrVector3f{0.f, -1.f, 0.f});
         XrVector3f pos = m_lastViewPose.position;
-        const float downM = (IsScrubHintVisible() || (IsPlaybackHudVisible() && !m_photoMode)) ? 1.02f : 0.80f;
+        const float downM = (IsPlaybackHudVisible() && !m_photoMode) ? 1.02f : 0.80f;
         XrVector3f hudPos = {
             pos.x + fwd.x * 1.40f + down.x * downM,
             pos.y + fwd.y * 1.40f + down.y * downM,
@@ -3000,7 +3012,9 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
         // 摇杆控制逻辑 (连续快进/快退 & 图像调整)
         // ==========================
         auto now = std::chrono::steady_clock::now();
-        const float kDeadzoneX = 0.5f;
+        // Seek only at the end of the stick. Half deflection must not move playback.
+        const float kSeekEngage = 0.85f;
+        const float kSeekRelease = 0.70f;
         const float kDeadzoneY = 0.25f;
 
         // 如果我们在进行快进/快退 (优先权高于其他图像调节)
@@ -3015,7 +3029,7 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
                 m_photoStickLatched = false;
                 m_photoStickHand = -1;
             }
-        } else if (m_player && fabsf(input.x) > kDeadzoneX && (m_seekingHand == -1 || m_seekingHand == hand)) {
+        } else if (m_player && fabsf(input.x) > kSeekEngage && (m_seekingHand == -1 || m_seekingHand == hand)) {
             // 拨一下跳 10 秒；按住超过阈值后才连续快进，速度比以前慢。
             if (m_seekingHand == -1) {
                 m_seekingHand = hand;
@@ -3043,7 +3057,7 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
                 if (dt > 0.5f) dt = 0.5f;
 
                 // 动态速度: 当摇杆拨到底(1.0)时，速度更快
-                float speedFactor = (fabsf(input.x) - kDeadzoneX) / (1.0f - kDeadzoneX);
+                float speedFactor = (fabsf(input.x) - kSeekEngage) / (1.0f - kSeekEngage);
                 if (speedFactor < 0.f) speedFactor = 0.f;
                 if (speedFactor > 1.f) speedFactor = 1.f;
 
@@ -3065,7 +3079,7 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
                     m_lastLiveSeekTime = now;
                 }
             }
-        } else if (!m_photoMode && m_seekingHand == hand && fabsf(input.x) < 0.2f) {
+        } else if (!m_photoMode && m_seekingHand == hand && fabsf(input.x) < kSeekRelease) {
             // 停止连续快进/快退，执行实际的跳转。只留小进度条，不弹出主 HUD。
             if (m_pendingSeekTargetUs >= 0) {
                 m_scrubHintPosUs = m_pendingSeekTargetUs;

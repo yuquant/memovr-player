@@ -880,9 +880,8 @@ struct OpenXrProgram : IOpenXrProgram {
                 Log::Write(Log::Level::Verbose, Fmt("Swapchain Formats: %s", swapchainFormatsString.c_str()));
             }
 
-            // SBS ERP uses Equirect2 for the video — eye buffers only carry HUD/rays.
-            // Other sphere modes still draw video into the projection path.
-            const bool sbsEquirectHud = m_options.VideoMode == "SBS-ERP-VR180";
+            // Sphere modes share one eye-buffer size so the scrub hint and HUD match.
+            // SBS video is an Equirect2 layer; the eye buffer still only holds HUD/rays.
             const bool immersiveSphere = m_options.VideoMode == "SBS-ERP-VR180" ||
                                          m_options.VideoMode == "190-FISHEYE" ||
                                          m_options.VideoMode == "200-FISHEYE-TB" ||
@@ -896,25 +895,21 @@ struct OpenXrProgram : IOpenXrProgram {
                 uint32_t height = vp.recommendedImageRectHeight;
                 if (vp.maxImageRectWidth > 0) {
 #if defined(VR_PLATFORM_QUEST)
-                    uint32_t target = sbsEquirectHud ? width
-                                      : (immersiveSphere ? std::max(width * 5u / 4u, width)
-                                                         : std::max(width * 7u / 4u, 2208u));
+                    uint32_t target = immersiveSphere ? std::max(width * 5u / 4u, width)
+                                                      : std::max(width * 7u / 4u, 2208u);
 #else
-                    uint32_t target = sbsEquirectHud ? width
-                                      : (immersiveSphere ? std::max(width * 5u / 4u, width)
-                                                         : std::max(width * 3u / 2u, 2160u));
+                    uint32_t target = immersiveSphere ? std::max(width * 5u / 4u, width)
+                                                      : std::max(width * 3u / 2u, 2160u);
 #endif
                     width = std::min(vp.maxImageRectWidth, target);
                 }
                 if (vp.maxImageRectHeight > 0) {
 #if defined(VR_PLATFORM_QUEST)
-                    uint32_t target = sbsEquirectHud ? height
-                                      : (immersiveSphere ? std::max(height * 5u / 4u, height)
-                                                         : std::max(height * 7u / 4u, 2208u));
+                    uint32_t target = immersiveSphere ? std::max(height * 5u / 4u, height)
+                                                      : std::max(height * 7u / 4u, 2208u);
 #else
-                    uint32_t target = sbsEquirectHud ? height
-                                      : (immersiveSphere ? std::max(height * 5u / 4u, height)
-                                                         : std::max(height * 3u / 2u, 2160u));
+                    uint32_t target = immersiveSphere ? std::max(height * 5u / 4u, height)
+                                                      : std::max(height * 3u / 2u, 2160u);
 #endif
                     height = std::min(vp.maxImageRectHeight, target);
                 }
