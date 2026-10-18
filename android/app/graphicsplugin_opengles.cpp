@@ -32,6 +32,11 @@ constexpr float kHudProgressB = -0.38f;
 constexpr float kHudProgressT = -0.36f;
 constexpr float kHudTransportDy = -0.18f;
 constexpr int64_t kSeekStepUs = 10 * 1000000LL;
+// A flick steps once. Continuous scrub starts only after the stick is held.
+constexpr float kSeekHoldBeforeRepeatSec = 0.40f;
+// Media seconds per real second while held. Between the old 30–180 and the slower 8–24.
+constexpr float kSeekContinuousMinUs = 16.f * 1000000.f;
+constexpr float kSeekContinuousMaxUs = 60.f * 1000000.f;
 constexpr float kHudShowSeconds = 4.0f;
 // Stick scrub hint stays up briefly after the thumbstick returns to center.
 constexpr float kScrubHintSeconds = 1.15f;
@@ -2556,27 +2561,40 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
                 m_photoStickHand = -1;
             }
         } else if (m_player && fabsf(input.x) > kDeadzoneX && (m_seekingHand == -1 || m_seekingHand == hand)) {
-            // 开始或继续连续快进/快退
+            // 拨一下跳 10 秒；按住超过阈值后才连续快进，速度比以前慢。
             if (m_seekingHand == -1) {
                 m_seekingHand = hand;
+                m_seekContinuous = false;
+                m_seekDeflectStart = now;
                 m_pendingSeekTargetUs = m_player->getPositionUs();
+                m_pendingSeekTargetUs += (input.x > 0.f ? 1 : -1) * kSeekStepUs;
+                if (m_pendingSeekTargetUs < 0) m_pendingSeekTargetUs = 0;
+                if (m_player->getDurationUs() > 0 && m_pendingSeekTargetUs > m_player->getDurationUs()) {
+                    m_pendingSeekTargetUs = m_player->getDurationUs();
+                }
                 m_scrubHintPosUs = m_pendingSeekTargetUs;
-                m_lastSeekTickTime = now;
+                m_player->seekToUs(m_pendingSeekTargetUs);
                 m_lastLiveSeekTime = now;
+                m_lastSeekTickTime = now;
+            } else if (!m_seekContinuous) {
+                const float held = std::chrono::duration<float>(now - m_seekDeflectStart).count();
+                if (held >= kSeekHoldBeforeRepeatSec) {
+                    m_seekContinuous = true;
+                    m_lastSeekTickTime = now;
+                }
             } else {
                 float dt = std::chrono::duration<float>(now - m_lastSeekTickTime).count();
                 // 限制 dt，防止偶发的卡顿导致单次累加过大
-                if (dt > 0.5f) dt = 0.5f; 
-                
+                if (dt > 0.5f) dt = 0.5f;
+
                 // 动态速度: 当摇杆拨到底(1.0)时，速度更快
-                float speedFactor = (fabsf(input.x) - kDeadzoneX) / (1.0f - kDeadzoneX); 
+                float speedFactor = (fabsf(input.x) - kDeadzoneX) / (1.0f - kDeadzoneX);
                 if (speedFactor < 0.f) speedFactor = 0.f;
                 if (speedFactor > 1.f) speedFactor = 1.f;
-                
-                // 基础速度 30 秒/秒，最高 180 秒/秒
-                float speedUs = 30000000.f + speedFactor * 150000000.f; 
+
+                float speedUs = kSeekContinuousMinUs + speedFactor * (kSeekContinuousMaxUs - kSeekContinuousMinUs);
                 float delta = (input.x > 0 ? 1.f : -1.f) * speedUs * dt;
-                
+
                 m_pendingSeekTargetUs += (int64_t)delta;
                 if (m_pendingSeekTargetUs < 0) m_pendingSeekTargetUs = 0;
                 if (m_player->getDurationUs() > 0 && m_pendingSeekTargetUs > m_player->getDurationUs()) {
@@ -2600,6 +2618,7 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
                 m_pendingSeekTargetUs = -1;
             }
             m_seekingHand = -1;
+            m_seekContinuous = false;
             m_scrubHintUntil = now + std::chrono::milliseconds((int)(kScrubHintSeconds * 1000.f));
         }
 
@@ -2661,6 +2680,8 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
     std::chrono::steady_clock::time_point m_lastProgressSeekTime{};
     bool m_lastProgressSeekTimeValid{false};
     int m_seekingHand{-1};
+    bool m_seekContinuous{false};
+    std::chrono::steady_clock::time_point m_seekDeflectStart{};
 
     GLuint m_swapchainFramebuffer{0};
     GLuint m_program{0};
