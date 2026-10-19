@@ -46,6 +46,9 @@ import android.widget.Toast;
 
 import java.io.File;
 import java.lang.reflect.Method;
+import java.nio.file.Files;
+import java.nio.file.attribute.BasicFileAttributes;
+import java.text.Collator;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.LinkedHashSet;
@@ -71,6 +74,20 @@ public class LauncherActivity extends Activity {
     private static final int FAV_PHOTOS = 2;
     private static final String FAV_PATH_VIDEOS = "__fav__/videos";
     private static final String FAV_PATH_PHOTOS = "__fav__/photos";
+    /** Per-directory sort. Default is creation time, newest first. */
+    private static final String SORT_DEFAULT = "ctime:desc";
+    private static final String[][] SORT_CHOICES = {
+            {"name:asc", "名称 A→Z"},
+            {"name:desc", "名称 Z→A"},
+            {"ctime:desc", "创建时间 新→旧"},
+            {"ctime:asc", "创建时间 旧→新"},
+            {"mtime:desc", "修改时间 新→旧"},
+            {"mtime:asc", "修改时间 旧→新"},
+            {"atime:desc", "访问时间 新→旧"},
+            {"atime:asc", "访问时间 旧→新"},
+            {"size:desc", "大小 大→小"},
+            {"size:asc", "大小 小→大"},
+    };
 
     /** Removable / secondary volume shown as a left-nav entry. */
     private static final class ExtVolume {
@@ -94,6 +111,7 @@ public class LauncherActivity extends Activity {
     private LinearLayout mUsbTabsHost;
     private final List<Button> mUsbButtons = new ArrayList<>();
     private Button mAddHostBtn;
+    private Button mSortBtn;
     private Button mSelectBtn;
     private Button mDeleteBtn;
     private Button mCancelSelectBtn;
@@ -129,6 +147,11 @@ public class LauncherActivity extends Activity {
     private final List<BrowserEntry> mVisibleEntries = new ArrayList<>();
     private boolean mSelecting;
     private final Set<String> mSelectedPaths = new LinkedHashSet<>();
+    private final Collator mNameCollator = Collator.getInstance(Locale.CHINA);
+
+    {
+        mNameCollator.setStrength(Collator.PRIMARY);
+    }
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -210,6 +233,12 @@ public class LauncherActivity extends Activity {
         mPathView.setMaxLines(1);
         mPathView.setEllipsize(android.text.TextUtils.TruncateAt.MIDDLE);
         pathRow.addView(mPathView, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        mSortBtn = makeButton("排序", 0xFF3C4043);
+        compactToolbarButton(mSortBtn);
+        mSortBtn.setLayoutParams(toolbarButtonLp(true));
+        mSortBtn.setOnClickListener(v -> showSortMenu(v));
+        pathRow.addView(mSortBtn);
 
         Button refresh = makeButton("刷新", 0xFF1A73E8);
         compactToolbarButton(refresh);
@@ -1060,6 +1089,7 @@ public class LauncherActivity extends Activity {
     }
 
     private void loadFavorites() {
+        refreshSortButton();
         if (mFavSection == FAV_ROOT) {
             mPathView.setText("我的收藏");
             List<BrowserEntry> folders = new ArrayList<>();
@@ -1101,10 +1131,17 @@ public class LauncherActivity extends Activity {
             int slash = Math.max(name.lastIndexOf('/'), name.lastIndexOf('\\'));
             if (slash >= 0 && slash < name.length() - 1) name = name.substring(slash + 1);
             // Keep item.size so prefsKey matches the stored favorite key.
-            long mtime = !item.smb ? new File(item.path).lastModified() : 0;
-            out.add(new BrowserEntry(kind, name, item.path, item.size, mtime, item.smb));
+            long mtime = 0;
+            long ctime = 0;
+            long atime = 0;
+            if (!item.smb) {
+                LocalMeta meta = metaOf(new File(item.path));
+                mtime = meta.mtime;
+                ctime = meta.ctime;
+                atime = meta.atime;
+            }
+            out.add(new BrowserEntry(kind, name, item.path, item.size, mtime, ctime, atime, item.smb));
         }
-        Collections.sort(out, (a, b) -> Long.compare(b.mtime, a.mtime));
         return out;
     }
 
@@ -1114,6 +1151,7 @@ public class LauncherActivity extends Activity {
     }
 
     private void loadLocal() {
+        refreshSortButton();
         if (mLocalRoot == null || !mLocalRoot.isDirectory()) {
             mLocalRoot = primaryStorage();
         }
@@ -1143,26 +1181,64 @@ public class LauncherActivity extends Activity {
         for (File child : children) {
             String name = child.getName();
             if (name.startsWith(".")) continue;
+            LocalMeta meta = metaOf(child);
             if (child.isDirectory()) {
                 if (name.equals("Android") || name.equals("cache")) continue;
                 out.add(new BrowserEntry(BrowserEntry.Kind.DIR, name, child.getAbsolutePath(),
-                        0, child.lastModified(), false));
+                        0, meta.mtime, meta.ctime, meta.atime, false));
             } else if (name.toLowerCase(Locale.US).endsWith(".osv")) {
                 out.add(new BrowserEntry(BrowserEntry.Kind.OSV, name, child.getAbsolutePath(),
-                        child.length(), child.lastModified(), false));
+                        meta.size, meta.mtime, meta.ctime, meta.atime, false));
             } else if (name.toLowerCase(Locale.US).endsWith(".mp4")) {
                 out.add(new BrowserEntry(BrowserEntry.Kind.MP4, name, child.getAbsolutePath(),
-                        child.length(), child.lastModified(), false));
+                        meta.size, meta.mtime, meta.ctime, meta.atime, false));
             } else if (isJpegName(name)) {
                 out.add(new BrowserEntry(BrowserEntry.Kind.JPG, name, child.getAbsolutePath(),
-                        child.length(), child.lastModified(), false));
+                        meta.size, meta.mtime, meta.ctime, meta.atime, false));
             }
         }
-        Collections.sort(out, (a, b) -> Long.compare(b.mtime, a.mtime));
         return out;
     }
 
+    /** Size and timestamps for a local file or folder. */
+    private static final class LocalMeta {
+        final long size;
+        final long mtime;
+        final long ctime;
+        final long atime;
+
+        LocalMeta(long size, long mtime, long ctime, long atime) {
+            this.size = size;
+            this.mtime = mtime;
+            this.ctime = ctime;
+            this.atime = atime;
+        }
+    }
+
+    /**
+     * Birth time comes from the filesystem when it stores one (SMB always does;
+     * local exFAT/ext4 may only report last-modified). Access time follows the mount.
+     */
+    private static LocalMeta metaOf(File child) {
+        long size = child.isDirectory() ? 0L : child.length();
+        long mtime = child.lastModified();
+        long ctime = mtime;
+        long atime = mtime;
+        try {
+            BasicFileAttributes a = Files.readAttributes(child.toPath(), BasicFileAttributes.class);
+            long m = a.lastModifiedTime().toMillis();
+            long c = a.creationTime().toMillis();
+            long at = a.lastAccessTime().toMillis();
+            if (m > 0) mtime = m;
+            if (c > 0) ctime = c;
+            if (at > 0) atime = at;
+        } catch (Exception ignored) {
+        }
+        return new LocalMeta(size, mtime, ctime, atime);
+    }
+
     private void loadSmb() {
+        refreshSortButton();
         if (mSmbHost == null) {
             scanSmbHosts();
             return;
@@ -1247,6 +1323,7 @@ public class LauncherActivity extends Activity {
     }
 
     private void scanSmbHosts() {
+        refreshSortButton();
         if (mScanning) {
             mStatus.setText("正在扫描局域网 SMB…");
             return;
@@ -1310,9 +1387,169 @@ public class LauncherActivity extends Activity {
         });
     }
 
+    /** File listings remember a sort. Host scan and share list keep their own order. */
+    private boolean sortAppliesHere() {
+        if (mMode == MODE_LOCAL || mMode == MODE_FAV) return true;
+        return mMode == MODE_SMB && mSmbHost != null && mSmbPath != null && !mSmbPath.isEmpty();
+    }
+
+    private SharedPreferences sortPrefs() {
+        return getSharedPreferences("dir_sort", MODE_PRIVATE);
+    }
+
+    /** Stable key for the folder currently on screen. */
+    private String sortLocationKey() {
+        if (mMode == MODE_FAV) return "fav:" + mFavSection;
+        if (mMode == MODE_SMB) {
+            String host = mSmbHost == null ? "" : mSmbHost;
+            String path = mSmbPath == null ? "" : mSmbPath;
+            return "smb:" + host + "/" + path;
+        }
+        File dir = mLocalDir != null ? mLocalDir : mLocalRoot;
+        return "local:" + (dir != null ? dir.getAbsolutePath() : "");
+    }
+
+    private String currentSortId() {
+        String id = sortPrefs().getString(sortLocationKey(), SORT_DEFAULT);
+        if (id == null) return SORT_DEFAULT;
+        for (String[] choice : SORT_CHOICES) {
+            if (choice[0].equals(id)) return id;
+        }
+        return SORT_DEFAULT;
+    }
+
+    private static String sortLabel(String id) {
+        for (String[] choice : SORT_CHOICES) {
+            if (choice[0].equals(id)) return choice[1];
+        }
+        return "创建时间 新→旧";
+    }
+
+    private String withSortStatus(String status) {
+        String label = sortLabel(currentSortId());
+        String base = stripSortLabel(status);
+        if (base.isEmpty()) return label;
+        return base + " · " + label;
+    }
+
+    private static String stripSortLabel(String status) {
+        if (status == null) return "";
+        for (String[] choice : SORT_CHOICES) {
+            String suffix = " · " + choice[1];
+            if (status.endsWith(suffix)) {
+                return status.substring(0, status.length() - suffix.length());
+            }
+        }
+        return status;
+    }
+
+    private void refreshSortButton() {
+        if (mSortBtn == null) return;
+        boolean on = sortAppliesHere();
+        mSortBtn.setVisibility(on ? View.VISIBLE : View.GONE);
+        if (!on) return;
+        boolean custom = !SORT_DEFAULT.equals(currentSortId());
+        GradientDrawable bg = new GradientDrawable();
+        bg.setColor(custom ? 0xFF1A73E8 : 0xFF3C4043);
+        bg.setCornerRadius(dp(8));
+        mSortBtn.setBackground(bg);
+    }
+
+    private void showSortMenu(View anchor) {
+        LinearLayout panel = new LinearLayout(this);
+        panel.setOrientation(LinearLayout.VERTICAL);
+        GradientDrawable panelBg = new GradientDrawable();
+        panelBg.setColor(0xFF101018);
+        panelBg.setCornerRadius(dp(8));
+        panelBg.setStroke(dp(1), 0xFF2A2A36);
+        panel.setBackground(panelBg);
+        panel.setPadding(dp(4), dp(4), dp(4), dp(4));
+
+        final PopupWindow popup = new PopupWindow(panel,
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, true);
+        popup.setOutsideTouchable(true);
+        popup.setElevation(dp(6));
+
+        String current = currentSortId();
+        for (String[] choice : SORT_CHOICES) {
+            final String id = choice[0];
+            boolean selected = id.equals(current);
+            TextView row = new TextView(this);
+            row.setText(selected ? ("✓  " + choice[1]) : choice[1]);
+            row.setTextColor(Color.WHITE);
+            row.setTextSize(13);
+            row.setPadding(dp(14), dp(10), dp(14), dp(10));
+            row.setMinWidth(dp(160));
+            if (selected) {
+                GradientDrawable rowBg = new GradientDrawable();
+                rowBg.setColor(0xFF1A73E8);
+                rowBg.setCornerRadius(dp(6));
+                row.setBackground(rowBg);
+            }
+            row.setOnClickListener(v -> {
+                popup.dismiss();
+                if (!id.equals(currentSortId())) setDirSort(id);
+            });
+            panel.addView(row);
+        }
+        popup.showAsDropDown(anchor, 0, dp(2), Gravity.END);
+    }
+
+    private void setDirSort(String id) {
+        sortPrefs().edit().putString(sortLocationKey(), id).apply();
+        String status = mStatus.getText() != null ? mStatus.getText().toString() : "";
+        showEntries(new ArrayList<>(mVisibleEntries), stripSortLabel(status));
+    }
+
+    /** Folders first, then the saved key. Equal keys fall back to name A→Z. */
+    private void sortBrowserEntries(List<BrowserEntry> entries) {
+        final String id = currentSortId();
+        final int colon = id.indexOf(':');
+        final String key = colon >= 0 ? id.substring(0, colon) : "ctime";
+        final boolean desc = id.endsWith(":desc");
+        Collections.sort(entries, (a, b) -> {
+            int ga = a.isDir() ? 0 : 1;
+            int gb = b.isDir() ? 0 : 1;
+            if (ga != gb) return ga - gb;
+            int c;
+            switch (key) {
+                case "name":
+                    c = compareName(a.name, b.name);
+                    break;
+                case "atime":
+                    c = Long.compare(a.atime, b.atime);
+                    break;
+                case "mtime":
+                    c = Long.compare(a.mtime, b.mtime);
+                    break;
+                case "size":
+                    c = Long.compare(a.size, b.size);
+                    break;
+                case "ctime":
+                default:
+                    c = Long.compare(a.ctime, b.ctime);
+                    break;
+            }
+            if (c == 0) return compareName(a.name, b.name);
+            return desc ? -c : c;
+        });
+    }
+
+    private int compareName(String a, String b) {
+        if (a == null) a = "";
+        if (b == null) b = "";
+        return mNameCollator.compare(a, b);
+    }
+
     private void showEntries(List<BrowserEntry> entries, String status) {
+        refreshSortButton();
+        if (entries == null) entries = new ArrayList<>();
+        if (sortAppliesHere()) {
+            sortBrowserEntries(entries);
+            status = withSortStatus(status);
+        }
         mVisibleEntries.clear();
-        if (entries != null) mVisibleEntries.addAll(entries);
+        mVisibleEntries.addAll(entries);
         // Drop selections that are no longer listed
         if (!mSelectedPaths.isEmpty()) {
             Set<String> keep = new LinkedHashSet<>();
@@ -1339,18 +1576,6 @@ public class LauncherActivity extends Activity {
             updateManageButtons();
             return;
         }
-        // Newest-first for folder/file listings; keep host/share order from source
-        boolean sortByMtime = false;
-        for (BrowserEntry e : entries) {
-            if (e.kind == BrowserEntry.Kind.DIR || e.isVideo() || e.isPhoto()) {
-                sortByMtime = true;
-                break;
-            }
-        }
-        if (sortByMtime) {
-            Collections.sort(entries, (a, b) -> Long.compare(b.mtime, a.mtime));
-        }
-
         mLastOsvPlaylist.clear();
         mLastPhotoPlaylist.clear();
         for (BrowserEntry e : entries) {

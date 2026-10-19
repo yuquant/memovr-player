@@ -3,6 +3,7 @@ package com.vrcam.osvplayer;
 import android.util.Log;
 
 import com.hierynomus.msdtyp.AccessMask;
+import com.hierynomus.msdtyp.FileTime;
 import com.hierynomus.msfscc.FileAttributes;
 import com.hierynomus.msfscc.fileinformation.FileIdBothDirectoryInformation;
 import com.hierynomus.mssmb2.SMB2CreateDisposition;
@@ -99,13 +100,16 @@ public final class SmbRepository {
     }
 
     private static SmbConfig playConfig() {
+        // soTimeout 0: once the 20s cushion is full the play sockets sit idle.
+        // A 30s read timeout was treated as a dead socket and closed the share.
+        // Play and seek then failed until the video was opened again.
         return SmbConfig.builder()
                 .withSocketFactory(SmbNetwork.lanSocketFactory(8000))
                 .withBufferSize(8 * 1024 * 1024)
                 .withEncryptData(false)
                 .withSigningRequired(false)
                 .withTimeout(30, TimeUnit.SECONDS)
-                .withSoTimeout(30, TimeUnit.SECONDS)
+                .withSoTimeout(0, TimeUnit.MILLISECONDS)
                 .build();
     }
 
@@ -329,23 +333,31 @@ public final class SmbRepository {
             if (name.startsWith(".")) continue;
             boolean isDir = (f.getFileAttributes() & FileAttributes.FILE_ATTRIBUTE_DIRECTORY.getValue()) != 0;
             String childPath = dir.isEmpty() ? name : (dir + "\\" + name);
+            String full = shareName + "/" + childPath.replace('\\', '/');
+            long mtime = fileTimeMillis(f.getLastWriteTime());
+            long ctime = fileTimeMillis(f.getCreationTime());
+            long atime = fileTimeMillis(f.getLastAccessTime());
             if (isDir) {
-                out.add(new BrowserEntry(BrowserEntry.Kind.DIR, name, shareName + "/" + childPath.replace('\\', '/'),
-                        0, f.getLastWriteTime() != null ? f.getLastWriteTime().toEpochMillis() : 0, true));
+                out.add(new BrowserEntry(BrowserEntry.Kind.DIR, name, full, 0, mtime, ctime, atime, true));
             } else if (name.toLowerCase(Locale.US).endsWith(".osv")) {
-                out.add(new BrowserEntry(BrowserEntry.Kind.OSV, name, shareName + "/" + childPath.replace('\\', '/'),
-                        f.getEndOfFile(), f.getLastWriteTime() != null ? f.getLastWriteTime().toEpochMillis() : 0, true));
+                out.add(new BrowserEntry(BrowserEntry.Kind.OSV, name, full,
+                        f.getEndOfFile(), mtime, ctime, atime, true));
             } else if (name.toLowerCase(Locale.US).endsWith(".mp4")) {
-                out.add(new BrowserEntry(BrowserEntry.Kind.MP4, name, shareName + "/" + childPath.replace('\\', '/'),
-                        f.getEndOfFile(), f.getLastWriteTime() != null ? f.getLastWriteTime().toEpochMillis() : 0, true));
+                out.add(new BrowserEntry(BrowserEntry.Kind.MP4, name, full,
+                        f.getEndOfFile(), mtime, ctime, atime, true));
             } else if (name.toLowerCase(Locale.US).endsWith(".jpg")
                     || name.toLowerCase(Locale.US).endsWith(".jpeg")) {
-                out.add(new BrowserEntry(BrowserEntry.Kind.JPG, name, shareName + "/" + childPath.replace('\\', '/'),
-                        f.getEndOfFile(), f.getLastWriteTime() != null ? f.getLastWriteTime().toEpochMillis() : 0, true));
+                out.add(new BrowserEntry(BrowserEntry.Kind.JPG, name, full,
+                        f.getEndOfFile(), mtime, ctime, atime, true));
             }
         }
-        Collections.sort(out, (a, b) -> Long.compare(b.mtime, a.mtime));
         return out;
+    }
+
+    private static long fileTimeMillis(FileTime t) {
+        if (t == null) return 0L;
+        long ms = t.toEpochMillis();
+        return ms > 0 ? ms : 0L;
     }
 
     /**
@@ -392,7 +404,7 @@ public final class SmbRepository {
         Log.i(TAG, "openContentSource " + smbPath + " multi=" + multiPipe);
         PlayPipe first = openPlayPipeFirst(p.share, filePath);
         int readCap = playMaxReadSize > 0 ? playMaxReadSize : 8 * 1024 * 1024;
-        MultiplexSource mux = new MultiplexSource(first, readCap);
+        MultiplexSource mux = new MultiplexSource(first, readCap, p.share, filePath, playPipeConfig);
         Log.i(TAG, "opened(play) " + filePath + " size=" + first.size
                 + " readCap=" + readCap + " pipes=1");
         if (multiPipe && first.size >= BIG_FILE_FOR_MULTI_PIPE) {
@@ -464,7 +476,7 @@ public final class SmbRepository {
         }
         if (opened.isEmpty()) throw new IOException("SMB 姿态连接失败");
         int readCap = playMaxReadSize > 0 ? playMaxReadSize : 8 * 1024 * 1024;
-        MultiplexSource mux = new MultiplexSource(opened.get(0), readCap);
+        MultiplexSource mux = new MultiplexSource(opened.get(0), readCap, p.share, filePath, cfg);
         for (int i = 1; i < opened.size(); i++) {
             if (!mux.addPipe(opened.get(i))) opened.get(i).close();
         }
@@ -629,11 +641,19 @@ public final class SmbRepository {
         private final int chunkMax;
         private final AtomicInteger rr = new AtomicInteger();
         private final AtomicReference<Boolean> closed = new AtomicReference<>(false);
+        private final String shareName;
+        private final String filePath;
+        private final SmbConfig openConfig;
+        private final Object reviveLock = new Object();
+        private long revivedAtNs;
 
-        MultiplexSource(PlayPipe first, int readCap) {
+        MultiplexSource(PlayPipe first, int readCap, String shareName, String filePath, SmbConfig openConfig) {
             pipes.add(first);
             this.size = first.size;
             this.chunkMax = Math.max(64 * 1024, readCap);
+            this.shareName = shareName;
+            this.filePath = filePath;
+            this.openConfig = openConfig != null ? openConfig : playConfig();
         }
 
         boolean isClosed() {
@@ -657,6 +677,60 @@ public final class SmbRepository {
 
         @Override
         public int readAt(long offset, byte[] buf, int off, int len) throws IOException {
+            try {
+                return readAtOnce(offset, buf, off, len);
+            } catch (IOException e) {
+                if (isClosed() || !isDeadPipe(e) || !revive()) throw e;
+                return readAtOnce(offset, buf, off, len);
+            }
+        }
+
+        private static boolean isDeadPipe(IOException e) {
+            String m = e.getMessage();
+            if (m == null) return false;
+            String l = m.toLowerCase(Locale.US);
+            return l.contains("already been closed")
+                    || l.contains("socket")
+                    || l.contains("transport")
+                    || l.contains("broken pipe")
+                    || l.contains("connection reset")
+                    || l.contains("connection closed");
+        }
+
+        /** Replace pipes whose share was closed (idle timeout or a dropped link). */
+        private boolean revive() {
+            synchronized (reviveLock) {
+                if (isClosed() || shareName == null || filePath == null) return false;
+                long now = System.nanoTime();
+                if (!pipes.isEmpty() && now - revivedAtNs < 1_500_000_000L) return true;
+                Log.w(TAG, "SMB play pipe closed, reopening " + filePath);
+                PlayPipe fresh;
+                try {
+                    fresh = SmbRepository.get().openPlayPipeWith(openConfig, shareName, filePath);
+                } catch (Exception e) {
+                    revivedAtNs = now;
+                    Log.w(TAG, "reopen play pipe failed: " + e.getMessage());
+                    return false;
+                }
+                PlayPipe[] old = pipes.toArray(new PlayPipe[0]);
+                pipes.clear();
+                if (!addPipe(fresh)) {
+                    fresh.close();
+                    return false;
+                }
+                revivedAtNs = System.nanoTime();
+                for (PlayPipe p : old) {
+                    try {
+                        p.close();
+                    } catch (Exception ignored) {
+                    }
+                }
+            }
+            if (!isClosed()) SmbRepository.get().expandPipesAsync(this, shareName, filePath, EXTRA_PLAY_PIPES);
+            return true;
+        }
+
+        private int readAtOnce(long offset, byte[] buf, int off, int len) throws IOException {
             if (isClosed()) throw new IOException("SMB file closed");
             if (len <= 0) return 0;
             long deadline = System.nanoTime() + 8_000_000_000L;

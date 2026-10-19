@@ -91,6 +91,7 @@ public final class SmbStreamingSession {
     private final AtomicBoolean snapConfirmed = new AtomicBoolean(true);
     private volatile long snapWaitSinceNs;
     private long lastStatusLogNs;
+    private volatile long lastPrefetchErrNs;
 
     private SmbStreamingSession(LocalRangeProxy.ContentSource source, File cacheFile,
                                 long size, SmbPlayCache playCache, int blockSize) throws IOException {
@@ -490,7 +491,10 @@ public final class SmbStreamingSession {
                 Thread.currentThread().interrupt();
                 return;
             } catch (Exception e) {
-                if (!closed) Log.w(TAG, "prefetch: " + e.getMessage());
+                if (!closed && System.nanoTime() - lastPrefetchErrNs > 2_000_000_000L) {
+                    lastPrefetchErrNs = System.nanoTime();
+                    Log.w(TAG, "prefetch: " + e.getMessage());
+                }
                 try {
                     Thread.sleep(50);
                 } catch (InterruptedException ie) {

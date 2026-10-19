@@ -8,15 +8,27 @@ public final class BrowserEntry {
     public final String name;
     public final String path;
     public final long size;
+    /** Last write / modification time, epoch millis. */
     public final long mtime;
+    /** Creation (birth) time, epoch millis. Falls back to {@link #mtime} when unknown. */
+    public final long ctime;
+    /** Last access time, epoch millis. Falls back to {@link #mtime} when unknown. */
+    public final long atime;
     public final boolean smb;
 
     public BrowserEntry(Kind kind, String name, String path, long size, long mtime, boolean smb) {
+        this(kind, name, path, size, mtime, mtime, mtime, smb);
+    }
+
+    public BrowserEntry(Kind kind, String name, String path, long size,
+                        long mtime, long ctime, long atime, boolean smb) {
         this.kind = kind;
         this.name = name;
         this.path = path;
         this.size = size;
         this.mtime = mtime;
+        this.ctime = ctime > 0 ? ctime : mtime;
+        this.atime = atime > 0 ? atime : mtime;
         this.smb = smb;
     }
 
