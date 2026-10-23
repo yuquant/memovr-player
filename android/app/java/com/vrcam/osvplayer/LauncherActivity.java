@@ -570,7 +570,7 @@ public class LauncherActivity extends Activity {
         } catch (Exception ignored) {
         }
         mPathView.setText("关于 / 使用说明");
-        mStatus.setText("OSV VR Player  v" + ver);
+        mStatus.setText("MemoVR  v" + ver);
         mFileList.removeAllViews();
         if (md == null || md.trim().isEmpty()) {
             TextView err = guideTextView("无法加载使用说明", 13, false);
@@ -1010,7 +1010,7 @@ public class LauncherActivity extends Activity {
     private void confirmExitApp() {
         new android.app.AlertDialog.Builder(this)
                 .setTitle("退出应用")
-                .setMessage("确定要退出 OSV VR 播放器吗？")
+                .setMessage("确定要退出 MemoVR 吗？")
                 .setPositiveButton("是", (d, w) -> exitApp())
                 .setNegativeButton("否", null)
                 .setCancelable(true)

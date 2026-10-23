@@ -5,7 +5,7 @@ $root = Split-Path -Parent $MyInvocation.MyCommand.Path
 $env:JAVA_HOME = 'C:\Program Files\Microsoft\jdk-17.0.20.101-hotspot'
 $env:ANDROID_SDK_ROOT = 'C:\Android\Sdk'
 $adb = Join-Path $env:ANDROID_SDK_ROOT 'platform-tools\adb.exe'
-$apk = Join-Path $root 'OSV-VR-Player.apk'
+$apk = Join-Path $root 'MemoVR.apk'
 
 if (-not (Test-Path $adb)) {
     throw "adb not found: $adb"
@@ -13,7 +13,7 @@ if (-not (Test-Path $adb)) {
 
 $flavor = if ($env:VR_FLAVOR) { $env:VR_FLAVOR } else { 'pico' }
 $assembleTask = "assemble$($flavor.Substring(0,1).ToUpper() + $flavor.Substring(1))Debug"
-$builtApk = Join-Path $root "android\build\outputs\apk\$flavor\debug\OsvVrPlayer-$flavor-debug.apk"
+$builtApk = Join-Path $root "android\build\outputs\apk\$flavor\debug\MemoVR-$flavor-debug.apk"
 
 # Keep in-app About page in sync with the repo guide before compile.
 # Build the Chinese filename via code points so the .ps1 need not be UTF-8 with BOM.
