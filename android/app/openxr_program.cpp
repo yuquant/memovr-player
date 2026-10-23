@@ -1866,7 +1866,9 @@ struct OpenXrProgram : IOpenXrProgram {
         m_suspendedPlayback = false;
         ANativeWindow* leftWin = nullptr;
         ANativeWindow* rightWin = nullptr;
-        if (m_suspendAndroidSurface && CreateAndroidVideoSurface(m_videoWidth, m_videoHeight)) {
+        const bool preferGlBlitForInterp = m_options.VideoMode == "SBS-ERP-VR180";
+        if (!preferGlBlitForInterp && m_suspendAndroidSurface &&
+            CreateAndroidVideoSurface(m_videoWidth, m_videoHeight)) {
             m_useVideoEquirect = true;
             leftWin = m_androidWindow;
             m_player->setCompositorPaced(true);
@@ -1982,7 +1984,10 @@ struct OpenXrProgram : IOpenXrProgram {
         m_graphicsPlugin->SetVideoWidthHeight(m_videoWidth, m_videoHeight);
         ANativeWindow* leftWin = nullptr;
         ANativeWindow* rightWin = nullptr;
-        if (CreateAndroidVideoSurface(m_videoWidth, m_videoHeight)) {
+        // SBS ERP needs the GL blit path so slow-mo frame interpolation can rewrite
+        // the equirect image between decoded frames. Android surface skips that blit.
+        const bool preferGlBlitForInterp = m_options.VideoMode == "SBS-ERP-VR180";
+        if (!preferGlBlitForInterp && CreateAndroidVideoSurface(m_videoWidth, m_videoHeight)) {
             m_useVideoEquirect = true;
             leftWin = m_androidWindow;
             m_player->setCompositorPaced(true);
