@@ -648,7 +648,13 @@ public class LauncherActivity extends Activity {
         super.onResume();
         if (mThumbs != null) mThumbs.resumeAfterPlayback();
         refreshUsbSideNav();
-        if (consumePendingAdjacentPlay()) {
+        final boolean reloadBrowse = VrActivity.pendingBrowseReload.getAndSet(false);
+        if (consumePendingAdjacentPlay() || consumePendingPlayCurrent()) {
+            return;
+        }
+        if (reloadBrowse) {
+            removePendingDeletedFromPlaylists();
+            reload();
             return;
         }
         // User may grant all-files access then return via Quest home / back.
@@ -2542,13 +2548,55 @@ public class LauncherActivity extends Activity {
         return true;
     }
 
+    /** Drop a path removed during VR from the folder playlists used by {@link #playEntry}. */
+    private void removePendingDeletedFromPlaylists() {
+        String path = VrActivity.pendingDeletedPath;
+        VrActivity.pendingDeletedPath = null;
+        if (path == null || path.isEmpty()) return;
+        mLastOsvPlaylist.removeIf(e -> path.equals(e.path));
+        mLastPhotoPlaylist.removeIf(e -> path.equals(e.path));
+        // Keep in-memory VR queue consistent if playEntry rebuilds from these lists.
+        for (int i = VrActivity.playQueue.size() - 1; i >= 0; i--) {
+            BrowserEntry e = VrActivity.playQueue.get(i);
+            if (e != null && path.equals(e.path)) {
+                VrActivity.playQueue.remove(i);
+                if (VrActivity.playQueueIndex > i) {
+                    VrActivity.playQueueIndex--;
+                } else if (VrActivity.playQueueIndex >= VrActivity.playQueue.size()) {
+                    VrActivity.playQueueIndex = VrActivity.playQueue.size() - 1;
+                }
+            }
+        }
+    }
+
+    /** After HUD delete of a video: play the entry now at playQueueIndex, if any. */
+    private boolean consumePendingPlayCurrent() {
+        if (!VrActivity.pendingPlayCurrent.getAndSet(false)) return false;
+        removePendingDeletedFromPlaylists();
+        int idx = VrActivity.playQueueIndex;
+        if (idx < 0 || idx >= VrActivity.playQueue.size()) {
+            reload();
+            return true;
+        }
+        BrowserEntry next = VrActivity.playQueue.get(idx);
+        mStatus.setText("下一个: " + next.name);
+        playEntry(next);
+        return true;
+    }
+
     @Override
     protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
         setIntent(intent);
         // Do NOT release SMB here — VrActivity.onStop owns teardown. Releasing
         // early races with the still-stopping decoder and can wedge the next open.
-        if (consumePendingAdjacentPlay()) {
+        final boolean reloadBrowse = VrActivity.pendingBrowseReload.getAndSet(false);
+        if (consumePendingAdjacentPlay() || consumePendingPlayCurrent()) {
+            return;
+        }
+        if (reloadBrowse) {
+            removePendingDeletedFromPlaylists();
+            reload();
             return;
         }
         Uri uri = intent.getData();

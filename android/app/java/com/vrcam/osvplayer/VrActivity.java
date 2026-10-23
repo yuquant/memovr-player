@@ -2,18 +2,25 @@ package com.vrcam.osvplayer;
 
 import android.app.NativeActivity;
 import android.content.Intent;
+import android.graphics.Bitmap;
+import android.graphics.Canvas;
+import android.graphics.Paint;
+import android.graphics.Typeface;
 import android.os.Bundle;
 import android.os.ParcelFileDescriptor;
 import android.util.Log;
+import android.widget.Toast;
 
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
+import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -50,6 +57,22 @@ public class VrActivity extends NativeActivity {
      * Written from VR thread / UI; consumed on launcher resume.
      */
     public static final AtomicInteger pendingPlayDelta = new AtomicInteger(0);
+    /**
+     * After HUD delete of a video (or last photo): Launcher should open
+     * {@link #playQueue}[{@link #playQueueIndex}] if the queue is non-empty.
+     */
+    public static final AtomicBoolean pendingPlayCurrent = new AtomicBoolean(false);
+    /** After a successful HUD delete, launcher should refresh the folder listing. */
+    public static final AtomicBoolean pendingBrowseReload = new AtomicBoolean(false);
+    /** Path removed by HUD delete — launcher drops it from folder playlists before next play. */
+    public static volatile String pendingDeletedPath = null;
+
+    /** {@link #deleteCurrentMedia()} results for native HUD. */
+    public static final int DELETE_OK_STAY = 0;
+    public static final int DELETE_OK_EXIT = 1;
+    public static final int DELETE_SMB_DENIED = 2;
+    public static final int DELETE_FAILED = 3;
+    public static final int DELETE_NONE = 4;
 
     /** Native android_main still running — Launcher must wait before next startVr. */
     private static final AtomicBoolean sNativeLoopRunning = new AtomicBoolean(false);
@@ -407,6 +430,170 @@ public class VrActivity extends NativeActivity {
 
     public int getPlayQueueSize() {
         return playQueue.size();
+    }
+
+    /**
+     * Rasterize white text for the VR HUD (e.g. 「删除」).
+     * @param textPx approximate pixel height of the glyphs
+     * @param whOut length-2; filled with width, height
+     */
+    public ByteBuffer makeHudLabelRgba(String text, int textPx, int[] whOut) {
+        if (text == null || text.isEmpty() || whOut == null || whOut.length < 2) return null;
+        int px = Math.max(24, Math.min(textPx, 128));
+        Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        paint.setColor(0xFFFFFFFF);
+        paint.setTextSize(px);
+        paint.setTypeface(Typeface.DEFAULT_BOLD);
+        paint.setTextAlign(Paint.Align.LEFT);
+        Paint.FontMetrics fm = paint.getFontMetrics();
+        int padX = Math.max(4, px / 5);
+        int padY = Math.max(4, px / 6);
+        int tw = (int) Math.ceil(paint.measureText(text));
+        int th = (int) Math.ceil(fm.descent - fm.ascent);
+        int w = Math.max(1, tw + padX * 2);
+        int h = Math.max(1, th + padY * 2);
+        Bitmap bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
+        try {
+            Canvas canvas = new Canvas(bmp);
+            canvas.drawText(text, padX, padY - fm.ascent, paint);
+            ByteBuffer buf = ByteBuffer.allocateDirect(w * h * 4);
+            bmp.copyPixelsToBuffer(buf);
+            buf.rewind();
+            whOut[0] = w;
+            whOut[1] = h;
+            return buf;
+        } finally {
+            bmp.recycle();
+        }
+    }
+
+    private void showHudToast(String msg) {
+        if (msg == null || msg.isEmpty()) return;
+        runOnUiThread(() -> Toast.makeText(this, msg, Toast.LENGTH_LONG).show());
+    }
+
+    private static boolean isSmbAccessDenied(Throwable t) {
+        while (t != null) {
+            String m = t.getMessage();
+            if (m != null) {
+                String u = m.toUpperCase(Locale.US);
+                if (u.contains("ACCESS_DENIED") || u.contains("STATUS_ACCESS_DENIED")
+                        || u.contains("0xC0000022") || u.contains("NT_STATUS_ACCESS")
+                        || u.contains("PERMISSION DENIED") || u.contains("ACCESS IS DENIED")) {
+                    return true;
+                }
+            }
+            String n = t.getClass().getName();
+            if (n != null && n.contains("SMBApiException") && m != null
+                    && m.toLowerCase(Locale.US).contains("access")) {
+                return true;
+            }
+            t = t.getCause();
+        }
+        return false;
+    }
+
+    private BrowserEntry currentQueueEntry() {
+        if (playQueueIndex < 0 || playQueueIndex >= playQueue.size()) return null;
+        return playQueue.get(playQueueIndex);
+    }
+
+    /**
+     * HUD overflow → 删除. Stops SMB hold first when needed.
+     * @return {@link #DELETE_OK_STAY}, {@link #DELETE_OK_EXIT}, {@link #DELETE_SMB_DENIED},
+     *         {@link #DELETE_FAILED}, or {@link #DELETE_NONE}
+     */
+    public int deleteCurrentMedia() {
+        final BrowserEntry entry = currentQueueEntry();
+        if (entry == null || entry.path == null || entry.path.isEmpty()) {
+            showHudToast("无法删除：没有可删除的文件");
+            return DELETE_NONE;
+        }
+        if (entry.isDir()) {
+            showHudToast("无法删除文件夹");
+            return DELETE_NONE;
+        }
+
+        // Release SMB play session before unlink (file may still be open for read).
+        if (entry.smb) {
+            final SmbStreamingSession owned = mOwnedSmbSession;
+            mOwnedSmbSession = null;
+            if (owned != null) {
+                try {
+                    SmbStreamingSession.releaseOwned(owned);
+                } catch (Exception e) {
+                    Log.w(TAG, "release before delete: " + e.getMessage());
+                }
+            }
+        }
+
+        try {
+            if (entry.smb) {
+                SmbRepository.get().delete(entry.path, false);
+            } else {
+                File f = new File(entry.path);
+                if (f.exists() && !f.delete()) {
+                    throw new IOException("无法删除 " + entry.name);
+                }
+            }
+        } catch (Exception ex) {
+            Log.w(TAG, "delete failed " + entry.path, ex);
+            if (entry.smb && isSmbAccessDenied(ex)) {
+                showHudToast("删除失败：没有写入权限。请在电脑上为该共享文件夹设置读写权限。");
+                return DELETE_SMB_DENIED;
+            }
+            String detail = ex.getMessage();
+            showHudToast(detail != null && !detail.isEmpty()
+                    ? ("删除失败：" + detail)
+                    : "删除失败");
+            return DELETE_FAILED;
+        }
+
+        final int removedAt = playQueueIndex;
+        // Prefer the real next item (old index+1); only fall back to previous when deleting the last.
+        BrowserEntry nextEntry = null;
+        if (removedAt + 1 < playQueue.size()) {
+            nextEntry = playQueue.get(removedAt + 1);
+        } else if (removedAt > 0) {
+            nextEntry = playQueue.get(removedAt - 1);
+        }
+        playQueue.remove(removedAt);
+        pendingDeletedPath = entry.path;
+        Log.i(TAG, "deleted " + entry.name + " queue now " + playQueue.size()
+                + " next=" + (nextEntry != null ? nextEntry.name : "none"));
+
+        pendingBrowseReload.set(true);
+
+        if (photoMode) {
+            if (nextEntry == null || playQueue.isEmpty()) {
+                playQueueIndex = -1;
+                videoKey = "";
+                pendingPlayCurrent.set(false);
+                showHudToast("已删除");
+                return DELETE_OK_EXIT;
+            }
+            int nextIdx = playQueue.indexOf(nextEntry);
+            if (nextIdx < 0) nextIdx = Math.min(removedAt, playQueue.size() - 1);
+            playQueueIndex = nextIdx;
+            videoKey = nextEntry.prefsKey();
+            videoPath = nextEntry.name != null ? nextEntry.name : nextEntry.path;
+            PhotoSession.openCurrent(this);
+            showHudToast("已删除");
+            return DELETE_OK_STAY;
+        }
+
+        // Video: leave VR; launcher plays the next entry if any remain.
+        if (nextEntry == null || playQueue.isEmpty()) {
+            playQueueIndex = -1;
+            pendingPlayCurrent.set(false);
+        } else {
+            int nextIdx = playQueue.indexOf(nextEntry);
+            if (nextIdx < 0) nextIdx = Math.min(removedAt, playQueue.size() - 1);
+            playQueueIndex = nextIdx;
+            pendingPlayCurrent.set(true);
+        }
+        showHudToast("已删除");
+        return DELETE_OK_EXIT;
     }
 
     /**

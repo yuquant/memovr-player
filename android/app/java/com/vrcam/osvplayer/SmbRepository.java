@@ -377,10 +377,21 @@ public final class SmbRepository {
         synchronized (lock) {
             ensureSession();
             DiskShare share = openShare(p.share);
-            if (directory) {
-                share.rmdir(filePath, true);
-            } else {
-                share.rm(filePath);
+            try {
+                if (directory) {
+                    share.rmdir(filePath, true);
+                } else {
+                    share.rm(filePath);
+                }
+            } catch (Exception e) {
+                String msg = e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName();
+                String u = msg.toUpperCase(Locale.US);
+                if (u.contains("ACCESS_DENIED") || u.contains("STATUS_ACCESS_DENIED")
+                        || u.contains("0xC0000022") || u.contains("NT_STATUS_ACCESS")) {
+                    throw new IOException("ACCESS_DENIED: 没有写入权限，请在电脑上为该共享设置读写权限", e);
+                }
+                if (e instanceof IOException) throw (IOException) e;
+                throw new IOException(msg, e);
             }
         }
     }

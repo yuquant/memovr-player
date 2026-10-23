@@ -41,6 +41,11 @@ constexpr float kSeekContinuousMaxUs = 60.f * 1000000.f;
 constexpr float kHudShowSeconds = 4.0f;
 // Stick scrub hint stays up briefly after the thumbstick returns to center.
 constexpr float kScrubHintSeconds = 1.15f;
+// Overflow ⋮ sits after the rightmost transport control (volume on video, next on photo).
+constexpr float kHudMoreVideoL = 0.320f;
+constexpr float kHudMoreVideoR = 0.370f;
+constexpr float kHudMorePhotoL = 0.145f;
+constexpr float kHudMorePhotoR = 0.195f;
 
 XrVector3f QuatRotate(const XrQuaternionf& q, const XrVector3f& v) {
     const XrVector3f u{q.x, q.y, q.z};
@@ -80,10 +85,11 @@ static const char* s_uiFragmentShader = R"_(
     uniform vec4 uRect; // L, R, B, T
     uniform float uRadius; // radius
     uniform float uAspect; // screen aspect
-    uniform int uMode; // 0=Rect, 1=Play, 2=Pause, 3=Time, 4=Speed MB/s, 5=0.2x label, 6=Heart, 7=SkipPrev, 8=SkipNext, 9=Speaker
+    uniform int uMode; // 0=Rect … 9=Speaker, 10=MoreDots, 11=Trash, 12=LabelTex
     // Heart (mode 6): uTimeFmt 1=filled, 0=outline
     uniform int uTimeSec; 
-    uniform int uTimeFmt; // 0=MM:SS, 1=HH:MM:SS, 2=speed (uTimeSec = MB/s * 10)
+    uniform int uTimeFmt; // 0=MM:SS, 1=HH:MM:SS, 2=plain int / speed
+    uniform sampler2D uUiTex;
     layout(location = 0) out vec4 outColor;
     
     // 3x5 font for 0-9 and colon
@@ -404,6 +410,43 @@ static const char* s_uiFragmentShader = R"_(
             }
             if (!on) discard;
             outColor = uColor;
+        } else if (uMode == 10) {
+            // Vertical overflow ⋮ — three dots stacked
+            float hw = halfSize.x;
+            float hh = halfSize.y;
+            float r = min(hw * 0.55, hh * 0.14);
+            float d = 100.0;
+            d = min(d, length(p - vec2(0.0, hh * 0.62)) - r);
+            d = min(d, length(p - vec2(0.0, 0.0)) - r);
+            d = min(d, length(p - vec2(0.0, -hh * 0.62)) - r);
+            float alpha = smoothstep(0.002, -0.002, d);
+            if (alpha < 0.01) discard;
+            outColor = vec4(uColor.rgb, uColor.a * alpha);
+        } else if (uMode == 11) {
+            // "删除" label: two 7-seg-ish blocks spelling via timeFmt unused;
+            // Drawn as trash-can icon (lid + body) — Chinese text sits in a textured overlay when available.
+            float hw = halfSize.x;
+            float hh = halfSize.y;
+            bool on = false;
+            // Lid
+            if (abs(p.x) < hw * 0.72 && p.y > hh * 0.42 && p.y < hh * 0.62) on = true;
+            if (abs(p.x) < hw * 0.22 && p.y > hh * 0.58 && p.y < hh * 0.78) on = true;
+            // Body
+            if (p.y > -hh * 0.72 && p.y < hh * 0.38) {
+                float edge = mix(hw * 0.55, hw * 0.70, (p.y + hh * 0.72) / (hh * 1.1));
+                if (abs(p.x) < edge && abs(p.x) > edge - hw * 0.14) on = true;
+                if (abs(p.x) < hw * 0.12 && abs(p.x) > hw * 0.02) on = true;
+                if (p.y < -hh * 0.55 && abs(p.x) < edge) on = true;
+            }
+            if (!on) discard;
+            outColor = uColor;
+        } else if (uMode == 12) {
+            // Sample HUD label texture (e.g. Chinese "删除"). uColor tints.
+            // Android bitmap rows are top-first; flip V so glyphs match mode-3 time text.
+            vec2 uv = (vPos - vec2(uRect.x, uRect.z)) / vec2(uRect.y - uRect.x, uRect.w - uRect.z);
+            vec4 t = texture(uUiTex, vec2(uv.x, 1.0 - uv.y));
+            if (t.a < 0.05) discard;
+            outColor = vec4(uColor.rgb, uColor.a * t.a);
         }
     }
 )_";
@@ -850,6 +893,7 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
         m_uiModeLoc = glGetUniformLocation(m_uiProgram, "uMode");
         m_uiTimeSecLoc = glGetUniformLocation(m_uiProgram, "uTimeSec");
         m_uiTimeFmtLoc = glGetUniformLocation(m_uiProgram, "uTimeFmt");
+        m_uiTexLoc = glGetUniformLocation(m_uiProgram, "uUiTex");
         m_uiMVPLoc = glGetUniformLocation(m_uiProgram, "uMVP");
         glDeleteShader(uiVert);
         glDeleteShader(uiFrag);
@@ -1613,7 +1657,7 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
 
     void DrawUIElement(const XrCompositionLayerProjectionView& layerView, const XrMatrix4x4f& mvp, float ndcL, float ndcR, float ndcB, float ndcT,
                        float r, float g, float b, float a = 1.0f,
-                       int mode = 0, int timeSec = 0, int timeFmt = 0) {
+                       int mode = 0, int timeSec = 0, int timeFmt = 0, GLuint labelTex = 0) {
         if (!m_uiProgram) return;
         const int ox = layerView.subImage.imageRect.offset.x;
         const int oy = layerView.subImage.imageRect.offset.y;
@@ -1625,6 +1669,11 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
         glEnable(GL_BLEND);
         glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
         glDisable(GL_CULL_FACE);
+        if (mode == 12 && labelTex != 0 && m_uiTexLoc >= 0) {
+            glActiveTexture(GL_TEXTURE0);
+            glBindTexture(GL_TEXTURE_2D, labelTex);
+            glUniform1i(m_uiTexLoc, 0);
+        }
         glDisable(GL_DEPTH_TEST);
         
         glUniformMatrix4fv(m_uiMVPLoc, 1, GL_FALSE, reinterpret_cast<const GLfloat*>(&mvp));
@@ -1648,7 +1697,117 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
     void HidePlaybackHud() {
         m_hudVisibleUntil = std::chrono::steady_clock::time_point{};
         m_volumeSliderOpen = false;
+        m_moreMenuOpen = false;
         m_pendingPhotoSeekIndex = -1;
+    }
+
+    void MoreButtonRect(float& outL, float& outR) const {
+        if (m_photoMode) {
+            outL = kHudMorePhotoL;
+            outR = kHudMorePhotoR;
+        } else {
+            outL = kHudMoreVideoL;
+            outR = kHudMoreVideoR;
+        }
+    }
+
+    void DeleteMenuRect(float moreL, float moreR, float btnT, float& outL, float& outR, float& outB, float& outT) const {
+        outL = moreL - 0.02f;
+        outR = moreL + 0.16f;
+        outB = btnT + 0.018f;
+        outT = outB + 0.070f;
+        (void)moreR;
+    }
+
+    void EnsureDeleteLabelTexture() {
+        if (m_deleteLabelTex != 0 || m_deleteLabelTried) return;
+        m_deleteLabelTried = true;
+        if (!m_options || !m_options->Activity) return;
+        JNIEnv* env = GetJniEnv();
+        if (!env) return;
+        jclass cls = env->GetObjectClass(m_options->Activity);
+        if (!cls) return;
+        if (!m_makeHudLabelMid) {
+            m_makeHudLabelMid = env->GetMethodID(cls, "makeHudLabelRgba", "(Ljava/lang/String;I[I)Ljava/nio/ByteBuffer;");
+        }
+        if (!m_makeHudLabelMid) {
+            env->DeleteLocalRef(cls);
+            return;
+        }
+        jstring jtext = env->NewStringUTF("删除");
+        jintArray jwh = env->NewIntArray(2);
+        jobject jbuf = env->CallObjectMethod(m_options->Activity, m_makeHudLabelMid, jtext, (jint)64, jwh);
+        env->DeleteLocalRef(jtext);
+        env->DeleteLocalRef(cls);
+        if (env->ExceptionCheck()) {
+            env->ExceptionClear();
+            if (jwh) env->DeleteLocalRef(jwh);
+            return;
+        }
+        if (!jbuf || !jwh) {
+            if (jwh) env->DeleteLocalRef(jwh);
+            if (jbuf) env->DeleteLocalRef(jbuf);
+            return;
+        }
+        jint wh[2] = {0, 0};
+        env->GetIntArrayRegion(jwh, 0, 2, wh);
+        env->DeleteLocalRef(jwh);
+        void* ptr = env->GetDirectBufferAddress(jbuf);
+        jlong cap = env->GetDirectBufferCapacity(jbuf);
+        if (!ptr || wh[0] <= 0 || wh[1] <= 0 || cap < (jlong)wh[0] * wh[1] * 4) {
+            env->DeleteLocalRef(jbuf);
+            return;
+        }
+        glGenTextures(1, &m_deleteLabelTex);
+        glBindTexture(GL_TEXTURE_2D, m_deleteLabelTex);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, wh[0], wh[1], 0, GL_RGBA, GL_UNSIGNED_BYTE, ptr);
+        glBindTexture(GL_TEXTURE_2D, 0);
+        m_deleteLabelW = wh[0];
+        m_deleteLabelH = wh[1];
+        env->DeleteLocalRef(jbuf);
+    }
+
+    void DrawMoreMenu(const XrCompositionLayerProjectionView& layerView, const XrMatrix4x4f& hudMvp,
+                      float btnB, float btnT) {
+        float moreL = 0.f, moreR = 0.f;
+        MoreButtonRect(moreL, moreR);
+        const float wR = 1.0f, wG = 1.0f, wB = 1.0f;
+        if (m_hudHoverMore || m_moreMenuOpen) {
+            DrawUIElement(layerView, hudMvp, moreL - 0.008f, moreR + 0.008f, btnB - 0.008f, btnT + 0.008f, wR, wG, wB,
+                          0.22f, 0);
+        }
+        DrawUIElement(layerView, hudMvp, moreL, moreR, btnB, btnT, wR, wG, wB, 0.95f, 10);
+
+        if (!m_moreMenuOpen) return;
+        EnsureDeleteLabelTexture();
+        float dL, dR, dB, dT;
+        DeleteMenuRect(moreL, moreR, btnT, dL, dR, dB, dT);
+        // Dark panel like browser overflow menu
+        DrawUIElement(layerView, hudMvp, dL - 0.006f, dR + 0.006f, dB - 0.006f, dT + 0.006f, 0.06f, 0.06f, 0.09f, 0.92f, 0);
+        if (m_hudHoverDelete) {
+            DrawUIElement(layerView, hudMvp, dL, dR, dB, dT, 0.55f, 0.18f, 0.16f, 0.55f, 0);
+        } else {
+            DrawUIElement(layerView, hudMvp, dL, dR, dB, dT, 0.10f, 0.10f, 0.14f, 0.95f, 0);
+        }
+        if (m_deleteLabelTex != 0) {
+            const float aspect = (m_deleteLabelH > 0)
+                                     ? ((float)m_deleteLabelW / (float)m_deleteLabelH)
+                                     : 2.f;
+            const float textH = (dT - dB) * 0.55f;
+            const float textW = textH * aspect;
+            const float cx = (dL + dR) * 0.5f;
+            const float cy = (dB + dT) * 0.5f;
+            DrawUIElement(layerView, hudMvp, cx - textW * 0.5f, cx + textW * 0.5f, cy - textH * 0.5f, cy + textH * 0.5f,
+                          0.91f, 0.92f, 0.93f, 1.0f, 12, 0, 0, m_deleteLabelTex);
+        } else {
+            // Fallback trash icon if label texture missing
+            DrawUIElement(layerView, hudMvp, dL + 0.04f, dR - 0.04f, dB + 0.012f, dT - 0.012f, 0.91f, 0.35f, 0.30f, 1.0f,
+                          11);
+        }
     }
 
     void ShowPlaybackHud(float seconds = kHudShowSeconds, bool forceOverride = false) {
@@ -1800,6 +1959,7 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
                               wR, wG, wB, 0.2f, 0);
             }
         }
+        DrawMoreMenu(layerView, hudMvp, btnB, btnT);
     }
 
     void DrawPlaybackHud(const XrCompositionLayerProjectionView& layerView, const XrMatrix4x4f& vp) {
@@ -1934,6 +2094,8 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
                 DrawUIElement(layerView, hudMvp, sL - 0.006f, sR + 0.006f, cy - 0.006f, cy + 0.006f, 1.f, 0.55f, 0.2f, 1.f, 0);
             }
         }
+
+        DrawMoreMenu(layerView, hudMvp, btnB, btnT);
     }
 
     void DrawScrubHint(const XrCompositionLayerProjectionView& layerView, const XrMatrix4x4f& vp) {
@@ -2257,6 +2419,26 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
                        m_options ? m_options->VideoMode.c_str() : "?"));
     }
 
+    /** @return 0 stay (photo advanced), 1 exit VR, 2 SMB denied, 3 fail, 4 none */
+    int DeleteCurrentMediaViaJni() {
+        if (!m_options || !m_options->Activity) return 4;
+        JNIEnv* env = GetJniEnv();
+        if (!env) return 4;
+        if (!m_deleteCurrentMid) {
+            jclass cls = env->GetObjectClass(m_options->Activity);
+            if (!cls) return 4;
+            m_deleteCurrentMid = env->GetMethodID(cls, "deleteCurrentMedia", "()I");
+            env->DeleteLocalRef(cls);
+            if (!m_deleteCurrentMid) return 4;
+        }
+        jint rc = env->CallIntMethod(m_options->Activity, m_deleteCurrentMid);
+        if (env->ExceptionCheck()) {
+            env->ExceptionClear();
+            return 3;
+        }
+        return (int)rc;
+    }
+
     void ShiftPhotoViaJni(int delta) {
         if (delta == 0) return;
         if (!m_options || !m_options->Activity) return;
@@ -2572,6 +2754,7 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
     void SetPlayer(CPlayer* player) override { m_player = player; }
     void SetPhotoMode(bool photo) override {
         m_photoMode = photo;
+        m_moreMenuOpen = false;
         if (!photo) {
             m_stillReady = false;
             m_photoStickLatched = false;
@@ -2622,8 +2805,13 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
         m_hudHoverNext = false;
         m_hudHoverSlow = false;
         m_hudHoverVolume = false;
+        m_hudHoverMore = false;
+        m_hudHoverDelete = false;
         m_volumeSliderHot = false;
-        if (!IsPlaybackHudVisible()) m_volumeSliderOpen = false;
+        if (!IsPlaybackHudVisible()) {
+            m_volumeSliderOpen = false;
+            m_moreMenuOpen = false;
+        }
         m_triggerHeld = m_triggerHeldThisFrame;
         m_triggerHeldThisFrame = false;
 
@@ -2668,6 +2856,7 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
                 anyHit = true;
                 m_hudHoverPrev = true;
                 if (pressed && m_hasPrevVideo) {
+                    m_moreMenuOpen = false;
                     if (m_photoMode) {
                         ShiftPhotoViaJni(-1);
                     } else if (RequestPlayAdjacentViaJni(-1)) {
@@ -2684,6 +2873,7 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
                 anyHit = true;
                 m_hudHoverPlayPause = true;
                 if (pressed) {
+                    m_moreMenuOpen = false;
                     m_player->togglePause();
                     ShowPlaybackHud();
                     pressed = false;
@@ -2696,6 +2886,7 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
                 anyHit = true;
                 m_hudHoverNext = true;
                 if (pressed && m_hasNextVideo) {
+                    m_moreMenuOpen = false;
                     if (m_photoMode) {
                         ShiftPhotoViaJni(1);
                     } else if (RequestPlayAdjacentViaJni(1)) {
@@ -2713,6 +2904,7 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
                 anyHit = true;
                 m_hudHoverSlow = true;
                 if (pressed) {
+                    m_moreMenuOpen = false;
                     m_player->toggleSlowMotion();
                     ShowPlaybackHud();
                     pressed = false;
@@ -2748,14 +2940,55 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
                 m_hudHoverVolume = true;
                 if (pressed) {
                     m_volumeSliderOpen = !m_volumeSliderOpen;
+                    m_moreMenuOpen = false;
+                    ShowPlaybackHud();
+                    pressed = false;
+                }
+            }
+
+            // Overflow ⋮ + delete menu (after all other transport buttons)
+            bool hitMore = false;
+            bool hitDelete = false;
+            float moreL = 0.f, moreR = 0.f;
+            MoreButtonRect(moreL, moreR);
+            float dL, dR, dB, dT;
+            DeleteMenuRect(moreL, moreR, (-0.38f + kHudTransportDy), dL, dR, dB, dT);
+            if (m_moreMenuOpen && hx >= dL - 0.01f && hx <= dR + 0.01f && hy >= dB - 0.01f && hy <= dT + 0.01f) {
+                hitDelete = true;
+                anyHit = true;
+                m_hudHoverDelete = true;
+                if (pressed) {
+                    const int rc = DeleteCurrentMediaViaJni();
+                    m_moreMenuOpen = false;
+                    ShowPlaybackHud();
+                    // 0=photo stayed, 1=exit VR, 2=SMB denied, 3=fail, 4=none
+                    if (rc == 1) {
+                        m_wantsExitPlayback = true;
+                    } else if (rc == 0) {
+                        m_adjacentAvailCached = false;
+                        m_swapEyesLoaded = false;
+                        EnsureSwapEyesLoaded();
+                        RefreshPhotoQueueInfo();
+                    }
+                    pressed = false;
+                }
+            }
+            if (!hitTransport && !hitSlow && !hitVolume && !hitDelete && hx >= moreL - 0.01f && hx <= moreR + 0.01f &&
+                hy >= tB && hy <= (tT + 0.02f)) {
+                hitMore = true;
+                anyHit = true;
+                m_hudHoverMore = true;
+                if (pressed) {
+                    m_moreMenuOpen = !m_moreMenuOpen;
+                    if (m_moreMenuOpen) m_volumeSliderOpen = false;
                     ShowPlaybackHud();
                     pressed = false;
                 }
             }
 
             // Progress bar (avoid overlapping transport buttons and the volume slider)
-            if (!hitTransport && !hitSlow && !hitVolume && hx >= kHudProgressL && hx <= kHudProgressR && hy >= (pB - 0.04f) &&
-                hy <= (pT + 0.04f)) {
+            if (!hitTransport && !hitSlow && !hitVolume && !hitMore && !hitDelete && hx >= kHudProgressL &&
+                hx <= kHudProgressR && hy >= (pB - 0.04f) && hy <= (pT + 0.04f)) {
                 anyHit = true;
                 const float t = (hx - kHudProgressL) / (kHudProgressR - kHudProgressL);
                 m_hudHoverProgress = true;
@@ -2801,15 +3034,21 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
                             }
                         }
                     }
+                    m_moreMenuOpen = false;
                     ShowPlaybackHud();
                     if (pressed) pressed = false;
                 }
             }
         }
 
-        // If user clicked but hit nothing, hide the HUD
+        // Outside click: dismiss more menu first; second click hides HUD.
         if (pressed && !anyHit) {
-            HidePlaybackHud();
+            if (m_moreMenuOpen) {
+                m_moreMenuOpen = false;
+                ShowPlaybackHud();
+            } else {
+                HidePlaybackHud();
+            }
         }
         // Drop photo scrub preview when the trigger leaves the bar.
         if (m_photoMode && !(m_hudHoverProgress && m_triggerHeld)) {
@@ -3018,6 +3257,9 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
     bool m_hudHoverNext{false};
     bool m_hudHoverSlow{false};
     bool m_hudHoverVolume{false};
+    bool m_hudHoverMore{false};
+    bool m_hudHoverDelete{false};
+    bool m_moreMenuOpen{false};
     bool m_hasPrevVideo{false};
     bool m_hasNextVideo{false};
     bool m_adjacentAvailCached{false};
@@ -3055,7 +3297,14 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
     GLint m_uiModeLoc{-1};
     GLint m_uiTimeSecLoc{-1};
     GLint m_uiTimeFmtLoc{-1};
+    GLint m_uiTexLoc{-1};
     GLint m_uiMVPLoc{-1};
+    GLuint m_deleteLabelTex{0};
+    int m_deleteLabelW{0};
+    int m_deleteLabelH{0};
+    bool m_deleteLabelTried{false};
+    jmethodID m_makeHudLabelMid{nullptr};
+    jmethodID m_deleteCurrentMid{nullptr};
     jmethodID m_bufIsBufferingMid{nullptr};
     jmethodID m_bufSpeedMid{nullptr};
     jmethodID m_toggleFavoriteMid{nullptr};
