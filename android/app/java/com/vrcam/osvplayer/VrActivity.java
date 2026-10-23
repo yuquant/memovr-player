@@ -334,6 +334,11 @@ public class VrActivity extends NativeActivity {
         return VideoPrefs.isSwapEyes(this, videoKey);
     }
 
+    /** Native: 0=off, 1=crossfade. App-wide setting. */
+    public int getSlowMoFiAlgorithm() {
+        return VideoPrefs.slowMoFiCode(this);
+    }
+
     public void setSwapEyes(boolean swap) {
         VideoPrefs.setSwapEyes(this, videoKey, swap);
     }

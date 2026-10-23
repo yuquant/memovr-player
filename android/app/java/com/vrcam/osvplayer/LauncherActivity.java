@@ -747,6 +747,110 @@ public class LauncherActivity extends Activity {
         row.addView(spinner);
         card.addView(row);
         mFileList.addView(card);
+
+        // Slow-mo frame interpolation algorithm.
+        LinearLayout fiCard = new LinearLayout(this);
+        fiCard.setOrientation(LinearLayout.VERTICAL);
+        GradientDrawable fiCardBg = new GradientDrawable();
+        fiCardBg.setColor(0xFF1A1A24);
+        fiCardBg.setCornerRadius(dp(12));
+        fiCardBg.setStroke(dp(1), 0xFF2A2A36);
+        fiCard.setBackground(fiCardBg);
+        fiCard.setPadding(dp(16), dp(14), dp(12), dp(14));
+        LinearLayout.LayoutParams fiCardLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        fiCardLp.topMargin = dp(10);
+        fiCard.setLayoutParams(fiCardLp);
+
+        LinearLayout fiRow = new LinearLayout(this);
+        fiRow.setOrientation(LinearLayout.HORIZONTAL);
+        fiRow.setGravity(Gravity.CENTER_VERTICAL);
+        fiRow.setLayoutParams(new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        LinearLayout fiLabelCol = new LinearLayout(this);
+        fiLabelCol.setOrientation(LinearLayout.VERTICAL);
+        TextView fiTitle = new TextView(this);
+        fiTitle.setText(L.slowMoFi());
+        fiTitle.setTextColor(0xFFE8EAED);
+        fiTitle.setTextSize(15);
+        fiTitle.setTypeface(Typeface.DEFAULT_BOLD);
+        fiLabelCol.addView(fiTitle);
+        TextView fiHint = new TextView(this);
+        fiHint.setText(L.slowMoFiHint());
+        fiHint.setTextColor(0xFF9AA0A6);
+        fiHint.setTextSize(12);
+        fiHint.setPadding(0, dp(2), 0, 0);
+        fiLabelCol.addView(fiHint);
+        LinearLayout.LayoutParams fiLabelLp = new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        fiLabelLp.rightMargin = dp(12);
+        fiRow.addView(fiLabelCol, fiLabelLp);
+
+        final String[] fiIds = {VideoPrefs.FI_OFF, VideoPrefs.FI_CROSSFADE};
+        final String[] fiLabels = {L.slowMoFiOff(), L.slowMoFiCrossfade()};
+        Spinner fiSpinner = new Spinner(this, Spinner.MODE_DROPDOWN);
+        ArrayAdapter<String> fiAdapter = new ArrayAdapter<String>(this,
+                android.R.layout.simple_spinner_dropdown_item, fiLabels) {
+            @Override
+            public View getView(int position, View convertView, ViewGroup parent) {
+                TextView tv = new TextView(LauncherActivity.this);
+                tv.setText(getItem(position));
+                tv.setTextColor(0xFFE8EAED);
+                tv.setTextSize(14);
+                tv.setGravity(Gravity.END | Gravity.CENTER_VERTICAL);
+                tv.setPadding(dp(8), dp(8), dp(4), dp(8));
+                tv.setMinWidth(dp(120));
+                return tv;
+            }
+
+            @Override
+            public View getDropDownView(int position, View convertView, ViewGroup parent) {
+                TextView tv = new TextView(LauncherActivity.this);
+                tv.setText(getItem(position));
+                boolean on = position == fiSpinner.getSelectedItemPosition();
+                tv.setTextColor(on ? 0xFFFFFFFF : 0xFFE8EAED);
+                tv.setBackgroundColor(on ? 0xFF1A73E8 : 0xFF1E1E28);
+                tv.setTextSize(15);
+                tv.setPadding(dp(16), dp(14), dp(16), dp(14));
+                tv.setMinWidth(dp(160));
+                return tv;
+            }
+        };
+        fiSpinner.setAdapter(fiAdapter);
+        GradientDrawable fiSpBg = new GradientDrawable();
+        fiSpBg.setColor(0xFF2A2A36);
+        fiSpBg.setCornerRadius(dp(8));
+        fiSpinner.setBackground(fiSpBg);
+        fiSpinner.setPadding(dp(4), dp(2), dp(4), dp(2));
+        fiSpinner.setPopupBackgroundDrawable(new GradientDrawable() {{
+            setColor(0xFF1E1E28);
+            setCornerRadius(dp(8));
+            setStroke(dp(1), 0xFF2A2A36);
+        }});
+        String fiCur = VideoPrefs.loadSlowMoFi(this);
+        int fiSel = VideoPrefs.FI_OFF.equals(fiCur) ? 0 : 1;
+        final boolean[] fiIgnore = {true};
+        fiSpinner.setSelection(fiSel, false);
+        fiSpinner.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
+            @Override
+            public void onItemSelected(AdapterView<?> parent, View view, int position, long id) {
+                if (fiIgnore[0]) return;
+                if (position < 0 || position >= fiIds.length) return;
+                String next = fiIds[position];
+                if (next.equals(VideoPrefs.loadSlowMoFi(LauncherActivity.this))) return;
+                VideoPrefs.saveSlowMoFi(LauncherActivity.this, next);
+            }
+
+            @Override
+            public void onNothingSelected(AdapterView<?> parent) {
+            }
+        });
+        fiSpinner.post(() -> fiIgnore[0] = false);
+        fiRow.addView(fiSpinner);
+        fiCard.addView(fiRow);
+        mFileList.addView(fiCard);
+
         updateManageButtons();
     }
 

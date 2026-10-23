@@ -589,9 +589,9 @@ static const char* s_fragmentShader = R"_(
             // Prev from hist (matrix baked in oes copy); curr from live OES at full res.
             float t = clamp(uInterpT, 0.0, 1.0);
             t = t * t * (3.0 - 2.0 * t);
-            vec3 prevC = texture(uInterpPrev, uv).rgb;
             vec2 uvVid = (uTexMatrix * vec4(uv, 0.0, 1.0)).xy;
             vec3 currC = texture(videoTex, uvVid).rgb;
+            vec3 prevC = texture(uInterpPrev, uv).rgb;
             rgb = mix(prevC, currC, t);
         } else {
             uv = (uTexMatrix * vec4(uv, 0.0, 1.0)).xy;
@@ -731,43 +731,7 @@ static const char* s_equirectFragmentShader = R"_(
     }
 )_";
 
-// Block match prev→curr at reduced resolution. One fragment per block.
-// RG8 stores UV motion in ±kRange. Used only during slow-mo interpolation.
-static const char* s_mvFragmentShader = R"_(
-    #version 300 es
-    precision highp float;
-    uniform sampler2D uPrev;
-    uniform sampler2D uCurr;
-    layout(location = 0) out vec2 outMv;
-    const float kRange = 0.06;
-    void main() {
-        vec2 block = vec2(1.0 / 32.0);
-        vec2 uv = (gl_FragCoord.xy - 0.5) * block + block * 0.5;
-        vec2 taps[4] = vec2[](vec2(-0.28, -0.28), vec2(0.28, -0.28), vec2(-0.28, 0.28), vec2(0.28, 0.28));
-        float best = 1e6;
-        vec2 bestMv = vec2(0.0);
-        for (int y = -5; y <= 5; ++y) {
-            for (int x = -5; x <= 5; ++x) {
-                vec2 mv = vec2(float(x), float(y)) * block * 0.85;
-                float sad = 0.0;
-                for (int i = 0; i < 4; ++i) {
-                    vec2 p = clamp(uv + taps[i] * block, 0.001, 0.999);
-                    float a = dot(texture(uPrev, p).rgb, vec3(0.299, 0.587, 0.114));
-                    float b = dot(texture(uCurr, clamp(p + mv, 0.001, 0.999)).rgb, vec3(0.299, 0.587, 0.114));
-                    sad += abs(a - b);
-                }
-                if (sad < best) {
-                    best = sad;
-                    bestMv = mv;
-                }
-            }
-        }
-        outMv = clamp(bestMv / kRange, vec2(-1.0), vec2(1.0)) * 0.5 + 0.5;
-    }
-)_";
-
-// Slow-mo temporal crossfade only (no motion warp).
-// Block-match warps caused droplet / blob artifacts on SBS ERP; plain mix stays clean.
+// Slow-mo temporal crossfade (SBS equirect blit path).
 static const char* s_warpFragmentShader = R"_(
     #version 300 es
     precision highp float;
@@ -780,7 +744,6 @@ static const char* s_warpFragmentShader = R"_(
         vec3 prev = texture(uPrev, vUv).rgb;
         vec3 curr = texture(uCurr, vUv).rgb;
         float t = clamp(uT, 0.0, 1.0);
-        // Smoothstep softens the midpoint so fades feel less “double-exposed”.
         t = t * t * (3.0 - 2.0 * t);
         outColor = vec4(mix(prev, curr, t), 1.0);
     }
@@ -850,10 +813,6 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
             glDeleteProgram(m_equirectProgram);
             m_equirectProgram = 0;
         }
-        if (m_mvProgram != 0) {
-            glDeleteProgram(m_mvProgram);
-            m_mvProgram = 0;
-        }
         if (m_warpProgram != 0) {
             glDeleteProgram(m_warpProgram);
             m_warpProgram = 0;
@@ -865,10 +824,6 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
         if (m_histTex[0][0] != 0) {
             glDeleteTextures(4, &m_histTex[0][0]);
             memset(m_histTex, 0, sizeof(m_histTex));
-        }
-        if (m_mvTex[0] != 0) {
-            glDeleteTextures(2, m_mvTex);
-            m_mvTex[0] = m_mvTex[1] = 0;
         }
         if (m_equirectVao != 0) {
             glDeleteVertexArrays(1, &m_equirectVao);
@@ -1058,19 +1013,6 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
         m_eqUvScaleLoc = glGetUniformLocation(m_equirectProgram, "uUvScale");
         m_eqUvOffsetLoc = glGetUniformLocation(m_equirectProgram, "uUvOffset");
 
-        GLuint mvFrag = glCreateShader(GL_FRAGMENT_SHADER);
-        glShaderSource(mvFrag, 1, &s_mvFragmentShader, nullptr);
-        glCompileShader(mvFrag);
-        CheckShader(mvFrag);
-        m_mvProgram = glCreateProgram();
-        glAttachShader(m_mvProgram, eqVert);
-        glAttachShader(m_mvProgram, mvFrag);
-        glLinkProgram(m_mvProgram);
-        CheckProgram(m_mvProgram);
-        glDeleteShader(mvFrag);
-        m_mvPrevLoc = glGetUniformLocation(m_mvProgram, "uPrev");
-        m_mvCurrLoc = glGetUniformLocation(m_mvProgram, "uCurr");
-
         GLuint warpVert = glCreateShader(GL_VERTEX_SHADER);
         glShaderSource(warpVert, 1, &s_equirectVertexShader, nullptr);
         glCompileShader(warpVert);
@@ -1259,8 +1201,29 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
                              || m_options->VideoMode == "200-FISHEYE-TB");
     }
 
+    /** 0=off, 1=crossfade, 2=warp. Refreshed from Java settings. */
+    void RefreshSlowMoFiMode() {
+        if (!m_options || !m_options->Activity) return;
+        JNIEnv* env = GetJniEnv();
+        if (!env) return;
+        jclass cls = env->GetObjectClass(m_options->Activity);
+        if (!cls) return;
+        jmethodID mid = env->GetMethodID(cls, "getSlowMoFiAlgorithm", "()I");
+        env->DeleteLocalRef(cls);
+        if (!mid) return;
+        jint code = env->CallIntMethod(m_options->Activity, mid);
+        if (env->ExceptionCheck()) {
+            env->ExceptionClear();
+            return;
+        }
+        if (code < 0) code = 0;
+        if (code > 1) code = 1;
+        m_slowMoFiMode = (int)code;
+    }
+
     bool SlowMoInterpActive() const {
-        return m_player && m_player->isSlowMotion() && !m_photoMode && !m_stillReady;
+        return m_player && m_player->isSlowMotion() && !m_photoMode && !m_stillReady
+               && m_slowMoFiMode != 0;
     }
 
     /**
@@ -1303,6 +1266,7 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
     }
 
     void UpdateVideoTextures() override {
+        RefreshSlowMoFiMode();
         JNIEnv* env = GetJniEnv();
         if (env) DrainSurfacesIfNeeded(env);
         m_sync.inStereoRender = true;
@@ -1787,11 +1751,8 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
         if (w <= 0 || h <= 0) return;
         if (m_histTex[0][0] != 0 && m_histW == w && m_histH == h) return;
         if (m_histTex[0][0] != 0) glDeleteTextures(4, &m_histTex[0][0]);
-        if (m_mvTex[0] != 0) glDeleteTextures(2, m_mvTex);
         memset(m_histTex, 0, sizeof(m_histTex));
-        m_mvTex[0] = m_mvTex[1] = 0;
         glGenTextures(4, &m_histTex[0][0]);
-        glGenTextures(2, m_mvTex);
         for (int i = 0; i < 4; i++) {
             GLuint tex = (&m_histTex[0][0])[i];
             glBindTexture(GL_TEXTURE_2D, tex);
@@ -1801,45 +1762,11 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
             glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
             glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
         }
-        for (int eye = 0; eye < 2; eye++) {
-            glBindTexture(GL_TEXTURE_2D, m_mvTex[eye]);
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-            std::vector<uint8_t> zeroMv((size_t)kMvDim * (size_t)kMvDim * 2u, 128);
-            glTexImage2D(GL_TEXTURE_2D, 0, GL_RG8, kMvDim, kMvDim, 0, GL_RG, GL_UNSIGNED_BYTE, zeroMv.data());
-        }
         glBindTexture(GL_TEXTURE_2D, 0);
         m_histW = w;
         m_histH = h;
         ResetInterpHistory();
         Log::Write(Log::Level::Info, Fmt("slow-mo frame interp history %dx%d", w, h));
-    }
-
-    void ComputeEyeMotion(int eye) {
-        if (!m_mvProgram || m_histCount[eye] < 2) return;
-        const int curr = m_histSlot[eye];
-        const int prev = 1 - curr;
-        glBindFramebuffer(GL_FRAMEBUFFER, m_swapchainFramebuffer);
-        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, m_mvTex[eye], 0);
-        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_TEXTURE_2D, 0, 0);
-        glViewport(0, 0, kMvDim, kMvDim);
-        glDisable(GL_BLEND);
-        glDisable(GL_SCISSOR_TEST);
-        glUseProgram(m_mvProgram);
-        glActiveTexture(GL_TEXTURE0);
-        glBindTexture(GL_TEXTURE_2D, m_histTex[eye][prev]);
-        glUniform1i(m_mvPrevLoc, 0);
-        glActiveTexture(GL_TEXTURE1);
-        glBindTexture(GL_TEXTURE_2D, m_histTex[eye][curr]);
-        glUniform1i(m_mvCurrLoc, 1);
-        glBindVertexArray(m_equirectVao);
-        glDrawArrays(GL_TRIANGLES, 0, 3);
-        glBindVertexArray(0);
-        glActiveTexture(GL_TEXTURE1);
-        glBindTexture(GL_TEXTURE_2D, 0);
-        glActiveTexture(GL_TEXTURE0);
     }
 
     void CaptureInterpEye(int eye, int eyeIndex, bool sbsErp, bool fullFrame) {
@@ -1876,7 +1803,6 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
         m_histSlot[eye] = slot;
         m_histTs[eye][slot] = ts;
         if (m_histCount[eye] < 2) m_histCount[eye]++;
-        // Motion vectors unused (crossfade only) — skip block match to save GPU.
     }
 
     /** Copy current OES plane into hist for projection-path slow-mo (OSV / Q3U). */
@@ -3861,21 +3787,17 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
     GLint m_eqUvOffsetLoc{-1};
     bool m_videoFromCompositor{false};
 
-    // Slow-mo only: half-res block-match + motion-compensated blend between decoded frames.
-    static constexpr int kMvDim = 32;
+    // Slow-mo crossfade history between decoded frames.
     bool m_interpWasOn{false};
-    GLuint m_mvProgram{0};
+    int m_slowMoFiMode{1};  // 0=off, 1=crossfade (default)
     GLuint m_warpProgram{0};
     GLuint m_oesCopyProgram{0};
-    GLint m_mvPrevLoc{-1};
-    GLint m_mvCurrLoc{-1};
     GLint m_warpPrevLoc{-1};
     GLint m_warpCurrLoc{-1};
     GLint m_warpTLoc{-1};
     GLint m_oesCopyVideoLoc{-1};
     GLint m_oesCopyMatrixLoc{-1};
     GLuint m_histTex[2][2]{};
-    GLuint m_mvTex[2]{};
     int m_histW{0};
     int m_histH{0};
     int m_histSlot[2]{0, 0};

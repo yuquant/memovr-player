@@ -216,6 +216,29 @@ public final class VideoPrefs {
         sp(ctx).edit().putFloat("volume", volume).apply();
     }
 
+    /** Slow-mo frame interpolation: off / crossfade (default). */
+    public static final String FI_OFF = "off";
+    public static final String FI_CROSSFADE = "crossfade";
+    private static final String KEY_SLOW_MO_FI = "slow_mo_fi";
+
+    public static String loadSlowMoFi(Context ctx) {
+        if (ctx == null) return FI_CROSSFADE;
+        String v = sp(ctx).getString(KEY_SLOW_MO_FI, FI_CROSSFADE);
+        if (FI_OFF.equals(v)) return FI_OFF;
+        return FI_CROSSFADE; // also remaps legacy "warp"
+    }
+
+    public static void saveSlowMoFi(Context ctx, String mode) {
+        if (ctx == null) return;
+        String v = FI_OFF.equals(mode) ? FI_OFF : FI_CROSSFADE;
+        sp(ctx).edit().putString(KEY_SLOW_MO_FI, v).apply();
+    }
+
+    /** Native: 0=off, 1=crossfade. */
+    public static int slowMoFiCode(Context ctx) {
+        return FI_OFF.equals(loadSlowMoFi(ctx)) ? 0 : 1;
+    }
+
     public static void save(Context ctx, String key, State state) {
         if (ctx == null || key == null || key.isEmpty() || state == null) return;
         try {

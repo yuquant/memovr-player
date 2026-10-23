@@ -31,8 +31,8 @@ android {
         applicationId "com.vrcam.osvplayer"
         minSdkVersion 26
         targetSdkVersion 29
-        versionCode 1271
-        versionName "1.27.1"
+        versionCode 1272
+        versionName "1.27.2"
 
         shaders {
             glslcArgs.addAll(['-c', '-g'])

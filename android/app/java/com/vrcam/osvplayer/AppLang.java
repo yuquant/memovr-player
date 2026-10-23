@@ -147,6 +147,22 @@ public final class AppLang {
         return "中文";
     }
 
+    public String slowMoFi() {
+        return zh ? "慢放插帧算法" : "Slow-mo interpolation";
+    }
+
+    public String slowMoFiHint() {
+        return zh ? "仅 0.2x 慢放时生效" : "Applies only at 0.2x slow-mo";
+    }
+
+    public String slowMoFiOff() {
+        return zh ? "无插帧" : "Off";
+    }
+
+    public String slowMoFiCrossfade() {
+        return zh ? "平滑叠化" : "Crossfade";
+    }
+
     public String exitTitle() {
         return zh ? "退出应用" : "Exit";
     }
