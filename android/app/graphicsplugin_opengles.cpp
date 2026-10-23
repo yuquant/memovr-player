@@ -19,6 +19,7 @@
 #include <cmath>
 #include <algorithm>
 #include <chrono>
+#include <string>
 #include <time.h>
 #include <common/xr_linear.h>
 
@@ -1713,20 +1714,50 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
 
     void DeleteMenuRect(float moreL, float moreR, float btnT, float& outL, float& outR, float& outB, float& outT) const {
         outL = moreL - 0.02f;
-        outR = moreL + 0.16f;
+        // Wide enough for English "Delete"; Chinese 「删除」 still fits.
+        outR = moreL + 0.22f;
         outB = btnT + 0.018f;
         outT = outB + 0.070f;
         (void)moreR;
     }
 
+    std::string FetchHudDeleteLabel(JNIEnv* env, jclass cls) {
+        if (!m_getHudDeleteLabelMid) {
+            m_getHudDeleteLabelMid = env->GetMethodID(cls, "getHudDeleteLabel", "()Ljava/lang/String;");
+        }
+        if (!m_getHudDeleteLabelMid) return "Delete";
+        jstring jlabel = (jstring)env->CallObjectMethod(m_options->Activity, m_getHudDeleteLabelMid);
+        if (env->ExceptionCheck()) {
+            env->ExceptionClear();
+            return "Delete";
+        }
+        if (!jlabel) return "Delete";
+        const char* utf = env->GetStringUTFChars(jlabel, nullptr);
+        std::string out = utf ? utf : "Delete";
+        if (utf) env->ReleaseStringUTFChars(jlabel, utf);
+        env->DeleteLocalRef(jlabel);
+        return out.empty() ? "Delete" : out;
+    }
+
     void EnsureDeleteLabelTexture() {
-        if (m_deleteLabelTex != 0 || m_deleteLabelTried) return;
-        m_deleteLabelTried = true;
         if (!m_options || !m_options->Activity) return;
         JNIEnv* env = GetJniEnv();
         if (!env) return;
         jclass cls = env->GetObjectClass(m_options->Activity);
         if (!cls) return;
+        std::string label = FetchHudDeleteLabel(env, cls);
+        if (m_deleteLabelTex != 0 && label == m_deleteLabelCached) {
+            env->DeleteLocalRef(cls);
+            return;
+        }
+        if (m_deleteLabelTex != 0) {
+            glDeleteTextures(1, &m_deleteLabelTex);
+            m_deleteLabelTex = 0;
+            m_deleteLabelW = 0;
+            m_deleteLabelH = 0;
+        }
+        m_deleteLabelTried = true;
+        m_deleteLabelCached = label;
         if (!m_makeHudLabelMid) {
             m_makeHudLabelMid = env->GetMethodID(cls, "makeHudLabelRgba", "(Ljava/lang/String;I[I)Ljava/nio/ByteBuffer;");
         }
@@ -1734,7 +1765,7 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
             env->DeleteLocalRef(cls);
             return;
         }
-        jstring jtext = env->NewStringUTF("删除");
+        jstring jtext = env->NewStringUTF(label.c_str());
         jintArray jwh = env->NewIntArray(2);
         jobject jbuf = env->CallObjectMethod(m_options->Activity, m_makeHudLabelMid, jtext, (jint)64, jwh);
         env->DeleteLocalRef(jtext);
@@ -3303,7 +3334,9 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
     int m_deleteLabelW{0};
     int m_deleteLabelH{0};
     bool m_deleteLabelTried{false};
+    std::string m_deleteLabelCached;
     jmethodID m_makeHudLabelMid{nullptr};
+    jmethodID m_getHudDeleteLabelMid{nullptr};
     jmethodID m_deleteCurrentMid{nullptr};
     jmethodID m_bufIsBufferingMid{nullptr};
     jmethodID m_bufSpeedMid{nullptr};

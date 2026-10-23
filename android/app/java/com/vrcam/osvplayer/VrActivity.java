@@ -432,8 +432,13 @@ public class VrActivity extends NativeActivity {
         return playQueue.size();
     }
 
+    /** Localized HUD overflow menu label (Delete / 删除). */
+    public String getHudDeleteLabel() {
+        return AppLang.of(this).delete();
+    }
+
     /**
-     * Rasterize white text for the VR HUD (e.g. 「删除」).
+     * Rasterize white text for the VR HUD (e.g. Delete / 删除).
      * @param textPx approximate pixel height of the glyphs
      * @param whOut length-2; filled with width, height
      */

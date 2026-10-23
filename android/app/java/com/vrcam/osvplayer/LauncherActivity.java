@@ -34,6 +34,8 @@ import android.view.KeyEvent;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.ViewOutlineProvider;
+import android.widget.AdapterView;
+import android.widget.ArrayAdapter;
 import android.widget.Button;
 import android.widget.EditText;
 import android.widget.FrameLayout;
@@ -41,6 +43,7 @@ import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.PopupWindow;
 import android.widget.ScrollView;
+import android.widget.Spinner;
 import android.widget.TableLayout;
 import android.widget.TableRow;
 import android.widget.TextView;
@@ -71,14 +74,17 @@ public class LauncherActivity extends Activity {
     private static final int MODE_SMB = 1;
     private static final int MODE_FAV = 2;
     private static final int MODE_ABOUT = 3;
+    private static final int MODE_SETTINGS = 4;
     private static final int ICON_LOCAL = 0;
     private static final int ICON_SMB = 1;
     private static final int ICON_FAV = 2;
     private static final int ICON_USB = 3;
     private static final int ICON_ABOUT = 4;
-    /** Packaged copy of repo-root {@code 软件使用说明.md}. */
-    private static final String USER_GUIDE_ASSET = "user_guide.md";
-    /** Favorites: root shows 视频/照片 folders; then each folder's list. */
+    private static final int ICON_SETTINGS = 5;
+    /** Packaged guides: Chinese {@code user_guide.md}, English {@code user_guide_en.md}. */
+    private static final String USER_GUIDE_ASSET_ZH = "user_guide.md";
+    private static final String USER_GUIDE_ASSET_EN = "user_guide_en.md";
+    /** Favorites: root shows Videos/Photos folders; then each folder's list. */
     private static final int FAV_ROOT = 0;
     private static final int FAV_VIDEOS = 1;
     private static final int FAV_PHOTOS = 2;
@@ -86,18 +92,6 @@ public class LauncherActivity extends Activity {
     private static final String FAV_PATH_PHOTOS = "__fav__/photos";
     /** Per-directory sort. Default is creation time, newest first. */
     private static final String SORT_DEFAULT = "ctime:desc";
-    private static final String[][] SORT_CHOICES = {
-            {"name:asc", "名称 A→Z"},
-            {"name:desc", "名称 Z→A"},
-            {"ctime:desc", "创建时间 新→旧"},
-            {"ctime:asc", "创建时间 旧→新"},
-            {"mtime:desc", "修改时间 新→旧"},
-            {"mtime:asc", "修改时间 旧→新"},
-            {"atime:desc", "访问时间 新→旧"},
-            {"atime:asc", "访问时间 旧→新"},
-            {"size:desc", "大小 大→小"},
-            {"size:asc", "大小 小→大"},
-    };
 
     /** Removable / secondary volume shown as a left-nav entry. */
     private static final class ExtVolume {
@@ -118,8 +112,10 @@ public class LauncherActivity extends Activity {
     private Button mTabLocal;
     private Button mTabSmb;
     private Button mTabFav;
+    private Button mTabSettings;
     private Button mTabAbout;
     private LinearLayout mUsbTabsHost;
+    private AppLang L = AppLang.of(null);
     private final List<Button> mUsbButtons = new ArrayList<>();
     private Button mUpBtn;
     private Button mRefreshBtn;
@@ -160,15 +156,12 @@ public class LauncherActivity extends Activity {
     private final List<BrowserEntry> mVisibleEntries = new ArrayList<>();
     private boolean mSelecting;
     private final Set<String> mSelectedPaths = new LinkedHashSet<>();
-    private final Collator mNameCollator = Collator.getInstance(Locale.CHINA);
-
-    {
-        mNameCollator.setStrength(Collator.PRIMARY);
-    }
+    private Collator mNameCollator = Collator.getInstance(Locale.US);
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        refreshLang();
         mThumbs = new ThumbnailCache(this);
         mSmbCache = new SmbPlayCache(this);
         mLocalRoot = primaryStorage();
@@ -183,10 +176,11 @@ public class LauncherActivity extends Activity {
         LinearLayout side = new LinearLayout(this);
         side.setOrientation(LinearLayout.VERTICAL);
         side.setGravity(Gravity.CENTER_HORIZONTAL);
-        mTabLocal = makeSideNav("本地视频", ICON_LOCAL, true);
-        mTabSmb = makeSideNav("SMB", ICON_SMB, false);
-        mTabFav = makeSideNav("我的收藏", ICON_FAV, false);
-        mTabAbout = makeSideNav("关于", ICON_ABOUT, false);
+        mTabLocal = makeSideNav(L.navLocal(), ICON_LOCAL, true);
+        mTabSmb = makeSideNav(L.navSmb(), ICON_SMB, false);
+        mTabFav = makeSideNav(L.navFav(), ICON_FAV, false);
+        mTabSettings = makeSideNav(L.navSettings(), ICON_SETTINGS, false);
+        mTabAbout = makeSideNav(L.navAbout(), ICON_ABOUT, false);
         mUsbTabsHost = new LinearLayout(this);
         mUsbTabsHost.setOrientation(LinearLayout.VERTICAL);
         mUsbTabsHost.setGravity(Gravity.CENTER_HORIZONTAL);
@@ -196,6 +190,7 @@ public class LauncherActivity extends Activity {
         mTabLocal.setLayoutParams(navLp);
         mTabSmb.setLayoutParams(navLp);
         mTabFav.setLayoutParams(navLp);
+        mTabSettings.setLayoutParams(navLp);
         mTabAbout.setLayoutParams(new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         mTabLocal.setOnClickListener(v -> {
@@ -208,12 +203,14 @@ public class LauncherActivity extends Activity {
         });
         mTabSmb.setOnClickListener(v -> setMode(MODE_SMB));
         mTabFav.setOnClickListener(v -> setMode(MODE_FAV));
+        mTabSettings.setOnClickListener(v -> setMode(MODE_SETTINGS));
         mTabAbout.setOnClickListener(v -> setMode(MODE_ABOUT));
         side.addView(mTabLocal);
         side.addView(mTabSmb);
         side.addView(mUsbTabsHost, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         side.addView(mTabFav);
+        side.addView(mTabSettings);
         side.addView(mTabAbout);
         ScrollView sideScroll = new ScrollView(this);
         sideScroll.setFillViewport(true);
@@ -230,14 +227,14 @@ public class LauncherActivity extends Activity {
         mStatus.setTextColor(0xFF8AB4F8);
         mStatus.setTextSize(12);
         mStatus.setPadding(0, 0, 0, dp(4));
-        mStatus.setText("正在准备…");
+        mStatus.setText(L.preparing());
         main.addView(mStatus);
 
         LinearLayout pathRow = new LinearLayout(this);
         pathRow.setOrientation(LinearLayout.HORIZONTAL);
         pathRow.setGravity(Gravity.CENTER_VERTICAL);
 
-        mUpBtn = makeButton("上级", 0xFF3C4043);
+        mUpBtn = makeButton(L.up(), 0xFF3C4043);
         compactToolbarButton(mUpBtn);
         mUpBtn.setLayoutParams(toolbarButtonLp(false));
         mUpBtn.setOnClickListener(v -> goUp());
@@ -251,40 +248,40 @@ public class LauncherActivity extends Activity {
         mPathView.setEllipsize(android.text.TextUtils.TruncateAt.MIDDLE);
         pathRow.addView(mPathView, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
-        mSortBtn = makeButton("排序", 0xFF3C4043);
+        mSortBtn = makeButton(L.sort(), 0xFF3C4043);
         compactToolbarButton(mSortBtn);
         mSortBtn.setLayoutParams(toolbarButtonLp(true));
         mSortBtn.setOnClickListener(v -> showSortMenu(v));
         pathRow.addView(mSortBtn);
 
-        mRefreshBtn = makeButton("刷新", 0xFF1A73E8);
+        mRefreshBtn = makeButton(L.refresh(), 0xFF1A73E8);
         compactToolbarButton(mRefreshBtn);
         mRefreshBtn.setLayoutParams(toolbarButtonLp(true));
         mRefreshBtn.setOnClickListener(v -> reload());
         pathRow.addView(mRefreshBtn);
 
-        mSelectBtn = makeButton("选择", 0xFF3C4043);
+        mSelectBtn = makeButton(L.select(), 0xFF3C4043);
         compactToolbarButton(mSelectBtn);
         mSelectBtn.setLayoutParams(toolbarButtonLp(true));
         mSelectBtn.setVisibility(View.GONE);
         mSelectBtn.setOnClickListener(v -> enterSelectMode());
         pathRow.addView(mSelectBtn);
 
-        mDeleteBtn = makeButton("删除", 0xFFD93025);
+        mDeleteBtn = makeButton(L.delete(), 0xFFD93025);
         compactToolbarButton(mDeleteBtn);
         mDeleteBtn.setLayoutParams(toolbarButtonLp(true));
         mDeleteBtn.setVisibility(View.GONE);
         mDeleteBtn.setOnClickListener(v -> confirmDeleteSelected());
         pathRow.addView(mDeleteBtn);
 
-        mCancelSelectBtn = makeButton("取消", 0xFF3C4043);
+        mCancelSelectBtn = makeButton(L.cancel(), 0xFF3C4043);
         compactToolbarButton(mCancelSelectBtn);
         mCancelSelectBtn.setLayoutParams(toolbarButtonLp(true));
         mCancelSelectBtn.setVisibility(View.GONE);
         mCancelSelectBtn.setOnClickListener(v -> exitSelectMode(true));
         pathRow.addView(mCancelSelectBtn);
 
-        mAddHostBtn = makeButton("添加", 0xFF3C4043);
+        mAddHostBtn = makeButton(L.add(), 0xFF3C4043);
         compactToolbarButton(mAddHostBtn);
         mAddHostBtn.setLayoutParams(toolbarButtonLp(true));
         mAddHostBtn.setVisibility(View.GONE);
@@ -310,7 +307,7 @@ public class LauncherActivity extends Activity {
         Uri uri = getIntent() != null ? getIntent().getData() : null;
         if (uri != null && Intent.ACTION_VIEW.equals(getIntent().getAction())) {
             mPendingUri = uri;
-            mStatus.setText("正在打开所选文件…");
+            mStatus.setText(L.openingSelected());
         }
 
         if (needStoragePermission()) {
@@ -415,6 +412,29 @@ public class LauncherActivity extends Activity {
                     canvas.drawCircle(w * 0.50f, h * 0.32f, w * 0.07f, paint);
                     canvas.drawRoundRect(w * 0.43f, h * 0.42f, w * 0.57f, h * 0.72f,
                             w * 0.06f, w * 0.06f, paint);
+                } else if (kind == ICON_SETTINGS) {
+                    // Classic gear silhouette (8 teeth) + hub hole.
+                    final float cx = w * 0.50f;
+                    final float cy = h * 0.50f;
+                    final float rOuter = Math.min(w, h) * 0.46f;
+                    final float rRoot = rOuter * 0.70f;
+                    final float rHole = rOuter * 0.26f;
+                    path.reset();
+                    final int teeth = 8;
+                    final int steps = teeth * 4;
+                    for (int i = 0; i < steps; i++) {
+                        double a = Math.PI * 2 * i / steps - Math.PI / steps;
+                        int phase = i % 4;
+                        float r = (phase == 0 || phase == 1) ? rOuter : rRoot;
+                        float x = cx + (float) (Math.cos(a) * r);
+                        float y = cy + (float) (Math.sin(a) * r);
+                        if (i == 0) path.moveTo(x, y);
+                        else path.lineTo(x, y);
+                    }
+                    path.close();
+                    paint.setStyle(Paint.Style.STROKE);
+                    canvas.drawPath(path, paint);
+                    canvas.drawCircle(cx, cy, rHole, paint);
                 } else {
                     float ax = w * 0.26f, ay = h * 0.30f;
                     float bx = w * 0.74f, by = h * 0.30f;
@@ -512,8 +532,8 @@ public class LauncherActivity extends Activity {
         } else {
             SmbNetwork.clearProcessBind(this);
         }
-        // About is not a folder location — keep last browse path on disk.
-        if (mode != MODE_ABOUT) {
+        // Settings / About are not folder locations — keep last browse path on disk.
+        if (mode != MODE_ABOUT && mode != MODE_SETTINGS) {
             saveBrowseState();
         }
         reload();
@@ -524,6 +544,7 @@ public class LauncherActivity extends Activity {
         styleTab(mTabLocal, onPrimary);
         styleTab(mTabSmb, mMode == MODE_SMB);
         styleTab(mTabFav, mMode == MODE_FAV);
+        styleTab(mTabSettings, mMode == MODE_SETTINGS);
         styleTab(mTabAbout, mMode == MODE_ABOUT);
         for (Button b : mUsbButtons) {
             Object tag = b.getTag();
@@ -538,20 +559,42 @@ public class LauncherActivity extends Activity {
 
     /** Toolbar buttons that only apply while browsing folders. */
     private void updateBrowseChrome() {
-        boolean about = mMode == MODE_ABOUT;
-        int browseVis = about ? View.GONE : View.VISIBLE;
+        boolean pane = mMode == MODE_ABOUT || mMode == MODE_SETTINGS;
+        int browseVis = pane ? View.GONE : View.VISIBLE;
         if (mUpBtn != null) mUpBtn.setVisibility(browseVis);
         if (mRefreshBtn != null) mRefreshBtn.setVisibility(browseVis);
         if (mSortBtn != null) mSortBtn.setVisibility(browseVis);
         if (mAddHostBtn != null) {
-            mAddHostBtn.setVisibility(!about && mMode == MODE_SMB && mSmbHost == null
+            mAddHostBtn.setVisibility(!pane && mMode == MODE_SMB && mSmbHost == null
                     ? View.VISIBLE : View.GONE);
         }
-        if (about) {
+        if (pane) {
             if (mSelectBtn != null) mSelectBtn.setVisibility(View.GONE);
             if (mDeleteBtn != null) mDeleteBtn.setVisibility(View.GONE);
             if (mCancelSelectBtn != null) mCancelSelectBtn.setVisibility(View.GONE);
         }
+    }
+
+    private void refreshLang() {
+        L = AppLang.of(this);
+        mNameCollator = Collator.getInstance(L.isZh() ? Locale.CHINA : Locale.US);
+        mNameCollator.setStrength(Collator.PRIMARY);
+    }
+
+    /** Update fixed chrome labels after language change. */
+    private void applyChromeLabels() {
+        if (mTabLocal != null) mTabLocal.setText(L.navLocal());
+        if (mTabSmb != null) mTabSmb.setText(L.navSmb());
+        if (mTabFav != null) mTabFav.setText(L.navFav());
+        if (mTabSettings != null) mTabSettings.setText(L.navSettings());
+        if (mTabAbout != null) mTabAbout.setText(L.navAbout());
+        if (mUpBtn != null) mUpBtn.setText(L.up());
+        if (mSortBtn != null) mSortBtn.setText(L.sort());
+        if (mRefreshBtn != null) mRefreshBtn.setText(L.refresh());
+        if (mSelectBtn != null) mSelectBtn.setText(L.select());
+        if (mCancelSelectBtn != null) mCancelSelectBtn.setText(L.cancel());
+        if (mAddHostBtn != null) mAddHostBtn.setText(L.add());
+        if (mDeleteBtn != null && !mSelecting) mDeleteBtn.setText(L.delete());
     }
 
     private void styleTab(Button b, boolean on) {
@@ -561,24 +604,149 @@ public class LauncherActivity extends Activity {
         b.setBackground(bg);
     }
 
-    /** Render packaged {@link #USER_GUIDE_ASSET} into the right-hand browse pane. */
+    /** Render packaged user guide into the right-hand browse pane. */
     private void showAboutGuide() {
-        String md = loadAssetText(USER_GUIDE_ASSET);
+        String asset = L.isZh() ? USER_GUIDE_ASSET_ZH : USER_GUIDE_ASSET_EN;
+        String md = loadAssetText(asset);
+        if (md == null || md.trim().isEmpty()) {
+            md = loadAssetText(USER_GUIDE_ASSET_ZH);
+        }
         String ver = "?";
         try {
             ver = getPackageManager().getPackageInfo(getPackageName(), 0).versionName;
         } catch (Exception ignored) {
         }
-        mPathView.setText("关于 / 使用说明");
+        mPathView.setText(L.aboutTitle());
         mStatus.setText("MemoVR  v" + ver);
         mFileList.removeAllViews();
         if (md == null || md.trim().isEmpty()) {
-            TextView err = guideTextView("无法加载使用说明", 13, false);
+            TextView err = guideTextView(L.guideLoadFailed(), 13, false);
             err.setTextColor(0xFFFF8A80);
             mFileList.addView(err);
             return;
         }
         appendGuideViews(mFileList, md);
+        updateManageButtons();
+    }
+
+    /** Settings pane: language row with label + dropdown. */
+    private void showSettings() {
+        mPathView.setText(L.settingsTitle());
+        mStatus.setText("MemoVR");
+        mFileList.removeAllViews();
+
+        LinearLayout card = new LinearLayout(this);
+        card.setOrientation(LinearLayout.VERTICAL);
+        GradientDrawable cardBg = new GradientDrawable();
+        cardBg.setColor(0xFF1A1A24);
+        cardBg.setCornerRadius(dp(12));
+        cardBg.setStroke(dp(1), 0xFF2A2A36);
+        card.setBackground(cardBg);
+        card.setPadding(dp(16), dp(14), dp(12), dp(14));
+        LinearLayout.LayoutParams cardLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        cardLp.topMargin = dp(8);
+        card.setLayoutParams(cardLp);
+
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setLayoutParams(new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        LinearLayout labelCol = new LinearLayout(this);
+        labelCol.setOrientation(LinearLayout.VERTICAL);
+        TextView langTitle = new TextView(this);
+        langTitle.setText(L.language());
+        langTitle.setTextColor(0xFFE8EAED);
+        langTitle.setTextSize(15);
+        langTitle.setTypeface(Typeface.DEFAULT_BOLD);
+        labelCol.addView(langTitle);
+        TextView langHint = new TextView(this);
+        langHint.setText(L.languageHint());
+        langHint.setTextColor(0xFF9AA0A6);
+        langHint.setTextSize(12);
+        langHint.setPadding(0, dp(2), 0, 0);
+        labelCol.addView(langHint);
+        LinearLayout.LayoutParams labelLp = new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        labelLp.rightMargin = dp(12);
+        row.addView(labelCol, labelLp);
+
+        final String[] langs = {AppLang.EN, AppLang.ZH};
+        final String[] labels = {L.langEnglish(), L.langChinese()};
+        Spinner spinner = new Spinner(this, Spinner.MODE_DROPDOWN);
+        ArrayAdapter<String> adapter = new ArrayAdapter<String>(this,
+                android.R.layout.simple_spinner_dropdown_item, labels) {
+            @Override
+            public View getView(int position, View convertView, ViewGroup parent) {
+                TextView tv = new TextView(LauncherActivity.this);
+                tv.setText(getItem(position));
+                tv.setTextColor(0xFFE8EAED);
+                tv.setTextSize(14);
+                tv.setGravity(Gravity.END | Gravity.CENTER_VERTICAL);
+                tv.setPadding(dp(8), dp(8), dp(4), dp(8));
+                tv.setMinWidth(dp(96));
+                return tv;
+            }
+
+            @Override
+            public View getDropDownView(int position, View convertView, ViewGroup parent) {
+                TextView tv = new TextView(LauncherActivity.this);
+                tv.setText(getItem(position));
+                boolean on = position == spinner.getSelectedItemPosition();
+                tv.setTextColor(on ? 0xFFFFFFFF : 0xFFE8EAED);
+                tv.setBackgroundColor(on ? 0xFF1A73E8 : 0xFF1E1E28);
+                tv.setTextSize(15);
+                tv.setPadding(dp(16), dp(14), dp(16), dp(14));
+                tv.setMinWidth(dp(140));
+                return tv;
+            }
+        };
+        spinner.setAdapter(adapter);
+        GradientDrawable spBg = new GradientDrawable();
+        spBg.setColor(0xFF2A2A36);
+        spBg.setCornerRadius(dp(8));
+        spinner.setBackground(spBg);
+        spinner.setPadding(dp(4), dp(2), dp(4), dp(2));
+        spinner.setPopupBackgroundDrawable(new GradientDrawable() {{
+            setColor(0xFF1E1E28);
+            setCornerRadius(dp(8));
+            setStroke(dp(1), 0xFF2A2A36);
+        }});
+        LinearLayout.LayoutParams spLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        spinner.setLayoutParams(spLp);
+
+        String cur = AppLang.get(this);
+        int sel = AppLang.ZH.equals(cur) ? 1 : 0;
+        // Ignore selection events from setAdapter/setSelection/layout. The old
+        // "skip first callback" flag breaks ZH→EN: after rebuild to Chinese,
+        // the next user pick of English is the first callback and gets dropped.
+        final boolean[] ignoreSel = {true};
+        spinner.setSelection(sel, false);
+        spinner.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
+            @Override
+            public void onItemSelected(AdapterView<?> parent, View view, int position, long id) {
+                if (ignoreSel[0]) return;
+                if (position < 0 || position >= langs.length) return;
+                String next = langs[position];
+                if (next.equals(AppLang.get(LauncherActivity.this))) return;
+                AppLang.set(LauncherActivity.this, next);
+                refreshLang();
+                applyChromeLabels();
+                updateSideTabs();
+                showSettings();
+            }
+
+            @Override
+            public void onNothingSelected(AdapterView<?> parent) {
+            }
+        });
+        spinner.post(() -> ignoreSel[0] = false);
+        row.addView(spinner);
+        card.addView(row);
+        mFileList.addView(card);
         updateManageButtons();
     }
 
@@ -851,8 +1019,8 @@ public class LauncherActivity extends Activity {
     }
 
     private void promptManageStorage() {
-        mStatus.setText("需要「所有文件访问」权限才能打开本地 .osv，正在打开系统设置…");
-        Toast.makeText(this, "请开启「允许访问所有文件」后返回应用", Toast.LENGTH_LONG).show();
+        mStatus.setText(L.needAllFilesAccess());
+        Toast.makeText(this, L.toastEnableAllFiles(), Toast.LENGTH_LONG).show();
         try {
             Intent i = new Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION);
             i.setData(Uri.parse("package:" + getPackageName()));
@@ -862,7 +1030,7 @@ public class LauncherActivity extends Activity {
                 Intent i = new Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION);
                 startActivityForResult(i, REQ_MANAGE_STORAGE);
             } catch (Exception e2) {
-                mStatus.setText("无法打开权限设置，请在系统设置中允许所有文件访问");
+                mStatus.setText(L.cannotOpenPermSettings());
                 onReady();
             }
         }
@@ -883,7 +1051,7 @@ public class LauncherActivity extends Activity {
         super.onActivityResult(requestCode, resultCode, data);
         if (requestCode == REQ_MANAGE_STORAGE) {
             if (needManageStoragePermission()) {
-                mStatus.setText("仍无所有文件访问权限，本地 .osv 可能无法打开（SMB 不受影响）");
+                mStatus.setText(L.stillNoAllFiles());
             }
             onReady();
         }
@@ -914,7 +1082,7 @@ public class LauncherActivity extends Activity {
     private void onReady() {
         if (mPendingUri != null) {
             if (needManageStoragePermission()) {
-                mStatus.setText("缺少所有文件访问权限，无法打开本地文件");
+                mStatus.setText(L.missingAllFiles());
                 return;
             }
             playUri(mPendingUri);
@@ -933,7 +1101,7 @@ public class LauncherActivity extends Activity {
                 saveBrowseState();
                 reload();
             } else {
-                mStatus.setText("已在我的收藏");
+                mStatus.setText(L.atFavorites());
             }
             return;
         }
@@ -944,7 +1112,7 @@ public class LauncherActivity extends Activity {
                 mLocalDir = parent;
             } else {
                 mLocalDir = root;
-                mStatus.setText(isPrimaryVolume() ? "已在存储根目录" : "已在外部存储根目录");
+                mStatus.setText(isPrimaryVolume() ? L.atStorageRoot() : L.atExternalRoot());
             }
             saveBrowseState();
             reload();
@@ -952,7 +1120,7 @@ public class LauncherActivity extends Activity {
         }
         // SMB navigation
         if (mSmbHost == null) {
-            mStatus.setText("已在局域网主机列表");
+            mStatus.setText(L.atLanHosts());
             return;
         }
         if (mSmbPath == null || mSmbPath.isEmpty()) {
@@ -986,6 +1154,7 @@ public class LauncherActivity extends Activity {
 
     /** Browser top: local storage root, SMB host scan list, or favorites root. */
     private boolean isBrowserRoot() {
+        if (mMode == MODE_ABOUT || mMode == MODE_SETTINGS) return true;
         if (mMode == MODE_FAV) return mFavSection == FAV_ROOT;
         if (mMode == MODE_LOCAL) return isLocalRoot();
         return mSmbHost == null;
@@ -1009,10 +1178,10 @@ public class LauncherActivity extends Activity {
 
     private void confirmExitApp() {
         new android.app.AlertDialog.Builder(this)
-                .setTitle("退出应用")
-                .setMessage("确定要退出 MemoVR 吗？")
-                .setPositiveButton("是", (d, w) -> exitApp())
-                .setNegativeButton("否", null)
+                .setTitle(L.exitTitle())
+                .setMessage(L.exitMessage())
+                .setPositiveButton(L.yes(), (d, w) -> exitApp())
+                .setNegativeButton(L.no(), null)
                 .setCancelable(true)
                 .show();
     }
@@ -1147,7 +1316,7 @@ public class LauncherActivity extends Activity {
                 if (dir == null || !dir.isDirectory() || samePath(dir, primary)) continue;
                 String label = v.getDescription(this);
                 if (label == null || label.trim().isEmpty()) {
-                    label = v.isRemovable() ? "U盘" : "外部存储";
+                    label = v.isRemovable() ? L.usbLabel() : L.externalStorage();
                 } else {
                     label = label.trim();
                 }
@@ -1183,7 +1352,7 @@ public class LauncherActivity extends Activity {
 
     private void openUsbVolume(ExtVolume vol) {
         if (vol == null || vol.root == null || !vol.root.isDirectory()) {
-            Toast.makeText(this, "外部存储不可用", Toast.LENGTH_SHORT).show();
+            Toast.makeText(this, L.extStorageUnavailable(), Toast.LENGTH_SHORT).show();
             refreshUsbSideNav();
             return;
         }
@@ -1226,7 +1395,7 @@ public class LauncherActivity extends Activity {
                 }
             }
             if (!still || !mLocalRoot.isDirectory()) {
-                Toast.makeText(this, "外部存储已断开，已回到本地", Toast.LENGTH_SHORT).show();
+                Toast.makeText(this, L.extStorageGone(), Toast.LENGTH_SHORT).show();
                 mLocalRoot = primaryStorage();
                 mLocalDir = mLocalRoot;
                 saveBrowseState();
@@ -1239,15 +1408,15 @@ public class LauncherActivity extends Activity {
     }
 
     private void promptAddHost() {
-        EditText hostEdit = makeEdit("", "主机 IP，如 192.168.3.20");
+        EditText hostEdit = makeEdit("", L.hostIpHint());
         android.app.AlertDialog dialog = new android.app.AlertDialog.Builder(this)
-                .setTitle("手动添加 SMB 主机")
+                .setTitle(L.addSmbTitle())
                 .setView(hostEdit)
-                .setPositiveButton("打开", (d, w) -> {
+                .setPositiveButton(L.open(), (d, w) -> {
                     String host = hostEdit.getText().toString().trim();
                     if (!host.isEmpty()) openSmbHost(host);
                 })
-                .setNegativeButton("取消", null)
+                .setNegativeButton(L.cancel(), null)
                 .create();
         dialog.show();
     }
@@ -1258,12 +1427,12 @@ public class LauncherActivity extends Activity {
         box.setOrientation(LinearLayout.VERTICAL);
         int pad = dp(16);
         box.setPadding(pad, pad, pad, 0);
-        EditText user = makeEdit(SmbCredentials.user(sp, host), "用户名");
-        EditText pass = makeEdit(SmbCredentials.pass(sp, host), "密码");
+        EditText user = makeEdit(SmbCredentials.user(sp, host), L.username());
+        EditText pass = makeEdit(SmbCredentials.pass(sp, host), L.password());
         pass.setInputType(android.text.InputType.TYPE_CLASS_TEXT
                 | android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD);
         TextView tip = new TextView(this);
-        tip.setText("账号和密码会记住；主机离线时不出现在列表里，上线后自动显示");
+        tip.setText(L.credTip());
         tip.setTextColor(0xFF9AA0A6);
         tip.setTextSize(13);
         tip.setPadding(0, 0, 0, dp(8));
@@ -1271,15 +1440,15 @@ public class LauncherActivity extends Activity {
         box.addView(user);
         box.addView(pass);
         new android.app.AlertDialog.Builder(this)
-                .setTitle("连接 " + host)
+                .setTitle(L.connectHostTitle(host))
                 .setView(box)
-                .setPositiveButton("连接", (d, w) -> {
+                .setPositiveButton(L.connect(), (d, w) -> {
                     SmbCredentials.save(sp, host,
                             user.getText().toString().trim(),
                             pass.getText().toString());
                     if (onSaved != null) onSaved.run();
                 })
-                .setNegativeButton("取消", null)
+                .setNegativeButton(L.cancel(), null)
                 .show();
     }
 
@@ -1297,7 +1466,7 @@ public class LauncherActivity extends Activity {
         SharedPreferences sp = getPrefs();
         final String user = SmbCredentials.user(sp, host);
         final String pass = SmbCredentials.pass(sp, host);
-        mStatus.setText("正在连接 " + host + " …");
+        mStatus.setText(L.connecting(host));
         mIo.execute(() -> {
             try {
                 SmbNetwork.bindProcessToWifi(this);
@@ -1314,15 +1483,14 @@ public class LauncherActivity extends Activity {
                 runOnUiThread(() -> {
                     mAddHostBtn.setVisibility(View.GONE);
                     saveBrowseState();
-                    showEntries(shares, String.format(Locale.CHINA,
-                            "%s · %d 个共享", host, shares.size()));
+                    showEntries(shares, L.shareCount(host, shares.size()));
                     mPathView.setText("smb://" + host);
                 });
             } catch (Exception e) {
                 android.util.Log.e("OsvSmb", "connect failed", e);
                 runOnUiThread(() -> {
-                    mStatus.setText("连接失败: " + e.getMessage());
-                    Toast.makeText(this, "连接失败，请检查账号或重新输入", Toast.LENGTH_LONG).show();
+                    mStatus.setText(L.connectFailed(e.getMessage()));
+                    Toast.makeText(this, L.toastConnectFailed(), Toast.LENGTH_LONG).show();
                     // Allow re-entering credentials (previous save is kept until overwritten)
                     promptCredentials(host, () -> connectAndShowShares(host));
                 });
@@ -1333,6 +1501,8 @@ public class LauncherActivity extends Activity {
     private void reload() {
         if (mMode == MODE_ABOUT) {
             showAboutGuide();
+        } else if (mMode == MODE_SETTINGS) {
+            showSettings();
         } else if (mMode == MODE_FAV) {
             loadFavorites();
         } else if (mMode == MODE_LOCAL) {
@@ -1345,22 +1515,21 @@ public class LauncherActivity extends Activity {
     private void loadFavorites() {
         refreshSortButton();
         if (mFavSection == FAV_ROOT) {
-            mPathView.setText("我的收藏");
+            mPathView.setText(L.favRoot());
             List<BrowserEntry> folders = new ArrayList<>();
-            folders.add(new BrowserEntry(BrowserEntry.Kind.DIR, "视频", FAV_PATH_VIDEOS,
+            folders.add(new BrowserEntry(BrowserEntry.Kind.DIR, L.favVideos(), FAV_PATH_VIDEOS,
                     0, System.currentTimeMillis(), false));
-            folders.add(new BrowserEntry(BrowserEntry.Kind.DIR, "照片", FAV_PATH_PHOTOS,
+            folders.add(new BrowserEntry(BrowserEntry.Kind.DIR, L.favPhotos(), FAV_PATH_PHOTOS,
                     0, System.currentTimeMillis() - 1, false));
-            showEntries(folders, "我的收藏 · 视频 / 照片");
+            showEntries(folders, L.favRootStatus());
             return;
         }
         final boolean wantVideo = mFavSection == FAV_VIDEOS;
-        mPathView.setText(wantVideo ? "我的收藏 / 视频" : "我的收藏 / 照片");
-        mStatus.setText("正在加载收藏…");
+        mPathView.setText(wantVideo ? L.favPathVideos() : L.favPathPhotos());
+        mStatus.setText(L.loadingFav());
         mIo.execute(() -> {
             List<BrowserEntry> entries = listFavoriteEntries(wantVideo);
-            runOnUiThread(() -> showEntries(entries, String.format(Locale.CHINA,
-                    "收藏%s %d 项", wantVideo ? "视频" : "照片", entries.size())));
+            runOnUiThread(() -> showEntries(entries, L.favCount(wantVideo, entries.size())));
         });
     }
 
@@ -1413,18 +1582,18 @@ public class LauncherActivity extends Activity {
                 || !pathUnder(mLocalDir, mLocalRoot)) {
             mLocalDir = mLocalRoot;
             saveBrowseState();
-            mStatus.setText("上次目录不可用，已回到存储根目录");
+            mStatus.setText(L.lastDirUnavailable());
         }
         mPathView.setText(mLocalDir.getAbsolutePath());
-        if (mStatus.getText() == null || !mStatus.getText().toString().contains("不可用")) {
-            mStatus.setText(isPrimaryVolume() ? "正在列出本地文件夹…" : "正在列出外部存储…");
+        String st = mStatus.getText() != null ? mStatus.getText().toString() : "";
+        if (!st.contains("不可用") && !st.toLowerCase(Locale.US).contains("unavailable")) {
+            mStatus.setText(isPrimaryVolume() ? L.listingLocal() : L.listingExternal());
         }
         final File dir = mLocalDir;
-        final String label = isPrimaryVolume() ? "本地" : "外部存储";
+        final String label = isPrimaryVolume() ? L.localLabel() : L.externalStorage();
         mIo.execute(() -> {
             List<BrowserEntry> entries = listLocal(dir);
-            runOnUiThread(() -> showEntries(entries, String.format(Locale.CHINA,
-                    "%s %d 项（文件夹、.osv、.mp4、.jpg）", label, entries.size())));
+            runOnUiThread(() -> showEntries(entries, L.localListStatus(label, entries.size())));
         });
     }
 
@@ -1505,28 +1674,27 @@ public class LauncherActivity extends Activity {
                 return;
             }
             mPathView.setText("smb://" + mSmbHost);
-            mStatus.setText("正在列出共享…");
+            mStatus.setText(L.listingShares());
             mIo.execute(() -> {
                 try {
                     List<BrowserEntry> shares = SmbRepository.get().listShares();
-                    runOnUiThread(() -> showEntries(shares, String.format(Locale.CHINA,
-                            "%s · %d 个共享", mSmbHost, shares.size())));
+                    runOnUiThread(() -> showEntries(shares, L.shareCount(mSmbHost, shares.size())));
                 } catch (Exception e) {
                     runOnUiThread(() -> {
                         if (isSmbLinkError(e)) {
                             // Dropped browse socket, not a missing share. Stay on this host.
-                            mStatus.setText("SMB 连接中断，请再打开一次目录");
+                            mStatus.setText(L.smbInterrupted());
                             android.util.Log.w("OsvSmb", "list shares link error: " + e.getMessage());
                             return;
                         }
-                        mStatus.setText("列出共享失败: " + e.getMessage());
+                        mStatus.setText(L.listSharesFailed(e.getMessage()));
                         mFileList.removeAllViews();
                         // Host unreachable / gone → SMB root (scan list)
                         mSmbHost = null;
                         mSmbPath = "";
                         mAddHostBtn.setVisibility(View.VISIBLE);
                         saveBrowseState();
-                        mStatus.setText("上次位置不可用，已回到主机列表");
+                        mStatus.setText(L.lastPlaceUnavailableHosts());
                         scanSmbHosts();
                     });
                 }
@@ -1535,7 +1703,7 @@ public class LauncherActivity extends Activity {
         }
         final String path = mSmbPath;
         mPathView.setText("smb://" + mSmbHost + "/" + path);
-        mStatus.setText("正在列出 SMB…");
+        mStatus.setText(L.listingSmb());
         mIo.execute(() -> {
             try {
                 if (!SmbRepository.get().isConnected()) {
@@ -1546,29 +1714,28 @@ public class LauncherActivity extends Activity {
                 }
                 SmbRepository.Parsed p = SmbRepository.parse(path);
                 List<BrowserEntry> entries = SmbRepository.get().list(p.share, p.relative);
-                runOnUiThread(() -> showEntries(entries, String.format(Locale.CHINA,
-                        "SMB %d 项（文件夹、.osv、.mp4、.jpg）", entries.size())));
+                runOnUiThread(() -> showEntries(entries, L.smbListStatus(entries.size())));
             } catch (Exception e) {
                 runOnUiThread(() -> {
                     android.util.Log.w("OsvSmb", "list failed, fallback: " + e.getMessage());
                     if (isSmbLinkError(e)) {
                         // Reconnect already ran inside list/ensureSession. Do not
                         // wipe the folder and rescan the whole LAN.
-                        mStatus.setText("SMB 连接中断: " + e.getMessage());
+                        mStatus.setText(L.smbInterruptedDetail(e.getMessage()));
                         return;
                     }
                     // Path missing → try host share list; if that also fails, root
                     if (mSmbPath != null && !mSmbPath.isEmpty()) {
                         mSmbPath = "";
                         saveBrowseState();
-                        mStatus.setText("上次目录不可用，已回到共享列表");
+                        mStatus.setText(L.lastDirUnavailableShares());
                         reload();
                     } else {
                         mSmbHost = null;
                         mSmbPath = "";
                         mAddHostBtn.setVisibility(View.VISIBLE);
                         saveBrowseState();
-                        mStatus.setText("上次位置不可用，已回到主机列表");
+                        mStatus.setText(L.lastPlaceUnavailableHosts());
                         scanSmbHosts();
                     }
                 });
@@ -1579,28 +1746,26 @@ public class LauncherActivity extends Activity {
     private void scanSmbHosts() {
         refreshSortButton();
         if (mScanning) {
-            mStatus.setText("正在扫描局域网 SMB…");
+            mStatus.setText(L.scanningLan());
             return;
         }
         mScanning = true;
-        mPathView.setText("局域网");
-        mStatus.setText("正在扫描局域网 SMB (Wi‑Fi / 445)…");
+        mPathView.setText(L.lan());
+        mStatus.setText(L.scanningLanDetail());
         mFileList.removeAllViews();
         mAddHostBtn.setVisibility(View.VISIBLE);
         mIo.execute(() -> {
             SmbNetwork.bindProcessToWifi(this);
             List<String> hosts = SmbDiscovery.scan(this, (done, total, found) -> {
                 if (found != null) {
-                    runOnUiThread(() -> mStatus.setText(
-                            String.format(Locale.CHINA, "扫描中 · 发现 %s（%d/%d）", found, done, total)));
+                    runOnUiThread(() -> mStatus.setText(L.scanningFound(found, done, total)));
                 } else if (done % 32 == 0) {
-                    runOnUiThread(() -> mStatus.setText(
-                            String.format(Locale.CHINA, "扫描 Wi‑Fi 局域网 %d/%d …", done, total)));
+                    runOnUiThread(() -> mStatus.setText(L.scanningProgress(done, total)));
                 }
             });
             // Remembered accounts stay on disk; only show hosts whose SMB port is up.
             Set<String> scanned = new LinkedHashSet<>(hosts);
-            runOnUiThread(() -> mStatus.setText("正在确认已保存主机是否在线…"));
+            runOnUiThread(() -> mStatus.setText(L.confirmingSavedHosts()));
             List<String> rememberedOnline = SmbDiscovery.filterOnline(
                     this, SmbDiscovery.rememberedHosts(getPrefs()), scanned);
             for (int i = rememberedOnline.size() - 1; i >= 0; i--) {
@@ -1621,8 +1786,7 @@ public class LauncherActivity extends Activity {
             mScanning = false;
             runOnUiThread(() -> {
                 if (entries.isEmpty()) {
-                    String hint = "当前没有在线的 SMB 主机（已保存账号的离线主机不会显示）。"
-                            + "若开着 Clash：请开启「绕过局域网/私有地址」，或点「添加」手动输入 IP";
+                    String hint = L.noOnlineHostsHint();
                     mStatus.setText(hint);
                     mVisibleEntries.clear();
                     mSelectedPaths.clear();
@@ -1635,7 +1799,7 @@ public class LauncherActivity extends Activity {
                     mFileList.addView(empty);
                     updateManageButtons();
                 } else {
-                    showEntries(entries, String.format(Locale.CHINA, "发现 %d 台 SMB 主机", entries.size()));
+                    showEntries(entries, L.foundHosts(entries.size()));
                 }
             });
         });
@@ -1666,17 +1830,14 @@ public class LauncherActivity extends Activity {
     private String currentSortId() {
         String id = sortPrefs().getString(sortLocationKey(), SORT_DEFAULT);
         if (id == null) return SORT_DEFAULT;
-        for (String[] choice : SORT_CHOICES) {
-            if (choice[0].equals(id)) return id;
+        for (String choice : AppLang.SORT_IDS) {
+            if (choice.equals(id)) return id;
         }
         return SORT_DEFAULT;
     }
 
-    private static String sortLabel(String id) {
-        for (String[] choice : SORT_CHOICES) {
-            if (choice[0].equals(id)) return choice[1];
-        }
-        return "创建时间 新→旧";
+    private String sortLabel(String id) {
+        return L.sortLabel(id);
     }
 
     private String withSortStatus(String status) {
@@ -1688,10 +1849,12 @@ public class LauncherActivity extends Activity {
 
     private static String stripSortLabel(String status) {
         if (status == null) return "";
-        for (String[] choice : SORT_CHOICES) {
-            String suffix = " · " + choice[1];
-            if (status.endsWith(suffix)) {
-                return status.substring(0, status.length() - suffix.length());
+        for (String id : AppLang.SORT_IDS) {
+            for (boolean zh : new boolean[]{true, false}) {
+                String suffix = " · " + AppLang.sortLabelFor(id, zh);
+                if (status.endsWith(suffix)) {
+                    return status.substring(0, status.length() - suffix.length());
+                }
             }
         }
         return status;
@@ -1725,11 +1888,12 @@ public class LauncherActivity extends Activity {
         popup.setElevation(dp(6));
 
         String current = currentSortId();
-        for (String[] choice : SORT_CHOICES) {
-            final String id = choice[0];
+        for (String id0 : AppLang.SORT_IDS) {
+            final String id = id0;
+            String label = L.sortLabel(id);
             boolean selected = id.equals(current);
             TextView row = new TextView(this);
-            row.setText(selected ? ("✓  " + choice[1]) : choice[1]);
+            row.setText(selected ? ("✓  " + label) : label);
             row.setTextColor(Color.WHITE);
             row.setTextSize(13);
             row.setPadding(dp(14), dp(10), dp(14), dp(10));
@@ -1818,11 +1982,11 @@ public class LauncherActivity extends Activity {
         if (entries == null || entries.isEmpty()) {
             TextView empty = new TextView(this);
             if (mMode == MODE_FAV && mFavSection == FAV_VIDEOS) {
-                empty.setText("还没有收藏的视频");
+                empty.setText(L.emptyFavVideos());
             } else if (mMode == MODE_FAV && mFavSection == FAV_PHOTOS) {
-                empty.setText("还没有收藏的照片");
+                empty.setText(L.emptyFavPhotos());
             } else {
-                empty.setText("此目录下没有文件夹、视频或 jpg");
+                empty.setText(L.emptyFolder());
             }
             empty.setTextColor(0xFF9AA0A6);
             empty.setTextSize(15);
@@ -2012,7 +2176,7 @@ public class LauncherActivity extends Activity {
             cell.addView(hostIcon);
         } else if (entry.kind == BrowserEntry.Kind.SHARE) {
             TextView shareIcon = new TextView(this);
-            shareIcon.setText("共享");
+            shareIcon.setText(L.share());
             shareIcon.setTextColor(0xFF81C995);
             shareIcon.setTextSize(22);
             shareIcon.setTypeface(Typeface.DEFAULT_BOLD);
@@ -2107,13 +2271,13 @@ public class LauncherActivity extends Activity {
 
         TextView meta = new TextView(this);
         if (entry.kind == BrowserEntry.Kind.HOST) {
-            meta.setText(SmbCredentials.has(getPrefs(), entry.name) ? "已保存账号" : "点击连接");
+            meta.setText(SmbCredentials.has(getPrefs(), entry.name) ? L.savedAccount() : L.tapToConnect());
         } else if (entry.kind == BrowserEntry.Kind.SHARE) {
-            meta.setText("共享文件夹");
+            meta.setText(L.sharedFolder());
         } else if (isFavVirtualDir(entry)) {
-            meta.setText("收藏夹");
+            meta.setText(L.favoritesFolder());
         } else if (entry.isDir()) {
-            meta.setText("文件夹");
+            meta.setText(L.folder());
         } else {
             String sizeStr = String.format(Locale.CHINA, "%.1f MB", entry.size / (1024f * 1024f));
             float frac = VideoPrefs.progressFraction(this, entry.prefsKey());
@@ -2309,7 +2473,7 @@ public class LauncherActivity extends Activity {
     /** Dark popup matching browser chrome (0xFF101018), not the system light menu. */
     private void showEntryOverflowMenu(View anchor, BrowserEntry entry) {
         TextView item = new TextView(this);
-        item.setText("删除");
+        item.setText(L.delete());
         item.setTextColor(0xFFE8EAED);
         item.setTextSize(12);
         item.setGravity(Gravity.CENTER);
@@ -2349,15 +2513,15 @@ public class LauncherActivity extends Activity {
 
     private void enterSelectMode() {
         if (!hasDeletableEntries()) {
-            Toast.makeText(this, "当前列表没有可删除项", Toast.LENGTH_SHORT).show();
+            Toast.makeText(this, L.noDeletable(), Toast.LENGTH_SHORT).show();
             return;
         }
         mSelecting = true;
         mSelectedPaths.clear();
         updateManageButtons();
         showEntries(new ArrayList<>(mVisibleEntries), mStatus.getText() != null
-                ? mStatus.getText().toString() : "选择要删除的项");
-        mStatus.setText("点选项目，再点删除");
+                ? mStatus.getText().toString() : L.selectToDelete());
+        mStatus.setText(L.tapThenDelete());
     }
 
     private void exitSelectMode(boolean refreshUi) {
@@ -2370,8 +2534,8 @@ public class LauncherActivity extends Activity {
         updateManageButtons();
         if (refreshUi && !mVisibleEntries.isEmpty()) {
             String status = mStatus.getText() != null ? mStatus.getText().toString() : "";
-            if (status.contains("点选") || status.contains("已选")) {
-                status = String.format(Locale.CHINA, "%d 项", mVisibleEntries.size());
+            if (L.looksLikeSelectPrompt(status)) {
+                status = L.itemCount(mVisibleEntries.size());
             }
             showEntries(new ArrayList<>(mVisibleEntries), status);
         }
@@ -2379,7 +2543,7 @@ public class LauncherActivity extends Activity {
 
     private void updateManageButtons() {
         if (mSelectBtn == null || mDeleteBtn == null || mCancelSelectBtn == null) return;
-        if (mMode == MODE_ABOUT) {
+        if (mMode == MODE_ABOUT || mMode == MODE_SETTINGS) {
             mSelectBtn.setVisibility(View.GONE);
             mDeleteBtn.setVisibility(View.GONE);
             mCancelSelectBtn.setVisibility(View.GONE);
@@ -2391,7 +2555,7 @@ public class LauncherActivity extends Activity {
             mDeleteBtn.setVisibility(View.VISIBLE);
             mCancelSelectBtn.setVisibility(View.VISIBLE);
             int n = mSelectedPaths.size();
-            mDeleteBtn.setText(n > 0 ? ("删除" + n) : "删除");
+            mDeleteBtn.setText(L.deleteWithCount(n));
             mDeleteBtn.setEnabled(n > 0);
             mDeleteBtn.setAlpha(n > 0 ? 1f : 0.45f);
         } else {
@@ -2409,35 +2573,35 @@ public class LauncherActivity extends Activity {
             mSelectedPaths.add(entry.path);
         }
         updateManageButtons();
-        String base = String.format(Locale.CHINA, "已选 %d 项", mSelectedPaths.size());
+        String base = L.selectedCount(mSelectedPaths.size());
         showEntries(new ArrayList<>(mVisibleEntries), base);
     }
 
     private void confirmDeleteOne(BrowserEntry entry) {
         if (!canDeleteEntry(entry)) return;
         String msg = entry.kind == BrowserEntry.Kind.DIR
-                ? ("确定删除文件夹「" + entry.name + "」及其全部内容？此操作不可恢复。")
-                : ("确定删除「" + entry.name + "」？此操作不可恢复。");
+                ? L.confirmDeleteFolder(entry.name)
+                : L.confirmDeleteFile(entry.name);
         new android.app.AlertDialog.Builder(this)
-                .setTitle("删除")
+                .setTitle(L.delete())
                 .setMessage(msg)
-                .setPositiveButton("删除", (d, w) -> {
+                .setPositiveButton(L.delete(), (d, w) -> {
                     List<BrowserEntry> one = new ArrayList<>();
                     one.add(entry);
                     performDelete(one);
                 })
-                .setNegativeButton("取消", null)
+                .setNegativeButton(L.cancel(), null)
                 .show();
     }
 
     private void confirmDeleteSelected() {
         if (mSelectedPaths.isEmpty()) {
-            Toast.makeText(this, "请先选择要删除的项", Toast.LENGTH_SHORT).show();
+            Toast.makeText(this, L.selectFirst(), Toast.LENGTH_SHORT).show();
             return;
         }
         List<BrowserEntry> targets = selectedEntries();
         if (targets.isEmpty()) {
-            Toast.makeText(this, "请先选择要删除的项", Toast.LENGTH_SHORT).show();
+            Toast.makeText(this, L.selectFirst(), Toast.LENGTH_SHORT).show();
             return;
         }
         boolean hasDir = false;
@@ -2447,14 +2611,12 @@ public class LauncherActivity extends Activity {
                 break;
             }
         }
-        String msg = hasDir
-                ? String.format(Locale.CHINA, "确定删除已选的 %d 项（含文件夹）？此操作不可恢复。", targets.size())
-                : String.format(Locale.CHINA, "确定删除已选的 %d 项？此操作不可恢复。", targets.size());
+        String msg = L.confirmDeleteMany(targets.size(), hasDir);
         new android.app.AlertDialog.Builder(this)
-                .setTitle("批量删除")
+                .setTitle(L.batchDelete())
                 .setMessage(msg)
-                .setPositiveButton("删除", (d, w) -> performDelete(targets))
-                .setNegativeButton("取消", null)
+                .setPositiveButton(L.delete(), (d, w) -> performDelete(targets))
+                .setNegativeButton(L.cancel(), null)
                 .show();
     }
 
@@ -2468,7 +2630,7 @@ public class LauncherActivity extends Activity {
 
     private void performDelete(List<BrowserEntry> targets) {
         if (targets == null || targets.isEmpty()) return;
-        mStatus.setText("正在删除…");
+        mStatus.setText(L.deleting());
         final List<BrowserEntry> copy = new ArrayList<>(targets);
         mIo.execute(() -> {
             int ok = 0;
@@ -2480,7 +2642,7 @@ public class LauncherActivity extends Activity {
                         SmbRepository.get().delete(e.path, e.kind == BrowserEntry.Kind.DIR);
                     } else {
                         if (!deleteLocalRecursive(new File(e.path))) {
-                            throw new Exception("无法删除 " + e.name);
+                            throw new Exception(L.cannotDelete(e.name));
                         }
                     }
                     ok++;
@@ -2498,13 +2660,12 @@ public class LauncherActivity extends Activity {
                 mSelectedPaths.clear();
                 updateManageButtons();
                 if (failF == 0) {
-                    Toast.makeText(this, String.format(Locale.CHINA, "已删除 %d 项", okF),
-                            Toast.LENGTH_SHORT).show();
+                    Toast.makeText(this, L.deletedOk(okF), Toast.LENGTH_SHORT).show();
                 } else {
-                    Toast.makeText(this, String.format(Locale.CHINA,
-                            "删除完成：成功 %d，失败 %d%s",
-                            okF, failF, errF != null ? ("（" + errF + "）") : ""),
-                            Toast.LENGTH_LONG).show();
+                    String extra = errF != null
+                            ? (L.isZh() ? ("（" + errF + "）") : (" (" + errF + ")"))
+                            : "";
+                    Toast.makeText(this, L.deleteDone(okF, failF, extra), Toast.LENGTH_LONG).show();
                 }
                 reload();
             });
@@ -2550,7 +2711,7 @@ public class LauncherActivity extends Activity {
         }
         // Fully cached → same as local (skipped while SmbPlayCache.ENABLED == false)
         if (SmbPlayCache.ENABLED && mSmbCache.isReady(entry)) {
-            mStatus.setText("本地缓存命中，正在播放…");
+            mStatus.setText(L.cacheHitPlaying());
             File cached = mSmbCache.resolve(entry);
             VrActivity.videoMode = entry.kind == BrowserEntry.Kind.MP4
                     ? Mp4Probe.detectMode(cached.getAbsolutePath())
@@ -2558,16 +2719,14 @@ public class LauncherActivity extends Activity {
             playPath(cached.getAbsolutePath());
             return;
         }
-        mStatus.setText(SmbPlayCache.ENABLED
-                ? "正在打开 SMB 流式播放…"
-                : "正在打开 SMB 流式播放（缓存已关闭）…");
+        mStatus.setText(L.openingSmbStream(!SmbPlayCache.ENABLED));
         mIo.execute(() -> {
             try {
                 final String mode = resolveMp4OrOsvMode(entry);
                 final int fd = SmbStreamingSession.start(this, entry, mSmbCache);
                 runOnUiThread(() -> {
                     VrActivity.videoMode = mode;
-                    mStatus.setText("播放: " + entry.name);
+                    mStatus.setText(L.playing(entry.name));
                     playFd(entry.name, fd);
                 });
             } catch (Exception e) {
@@ -2575,8 +2734,8 @@ public class LauncherActivity extends Activity {
                 SmbStreamingSession.releaseCurrent();
                 runOnUiThread(() -> {
                     if (mThumbs != null) mThumbs.resumeAfterPlayback();
-                    mStatus.setText("SMB 播放失败: " + e.getMessage());
-                    Toast.makeText(this, "无法播放: " + e.getMessage(), Toast.LENGTH_LONG).show();
+                    mStatus.setText(L.smbPlayFailed(e.getMessage()));
+                    Toast.makeText(this, L.cannotPlay(e.getMessage()), Toast.LENGTH_LONG).show();
                 });
             }
         });
@@ -2667,7 +2826,7 @@ public class LauncherActivity extends Activity {
         try {
             pfd = getContentResolver().openFileDescriptor(uri, "r");
             if (pfd == null) {
-                Toast.makeText(this, "无法打开文件", Toast.LENGTH_LONG).show();
+                Toast.makeText(this, L.cannotOpenFile(), Toast.LENGTH_LONG).show();
                 return;
             }
             String name = queryDisplayName(uri);
@@ -2681,7 +2840,7 @@ public class LauncherActivity extends Activity {
                     + " uri=" + uri);
             startVr(name != null ? name : "", fd);
         } catch (Exception e) {
-            Toast.makeText(this, "打开失败: " + e.getMessage(), Toast.LENGTH_LONG).show();
+            Toast.makeText(this, L.openFailed(e.getMessage()), Toast.LENGTH_LONG).show();
         } finally {
             if (pfd != null) {
                 try {
@@ -2755,13 +2914,13 @@ public class LauncherActivity extends Activity {
         // Previous NativeActivity android_main may still be tearing down OpenXR —
         // starting a second VR session in the same process wedges playback.
         if (VrActivity.isNativeLoopRunning()) {
-            mStatus.setText("正在结束上一段播放…");
+            mStatus.setText(L.endingPrevious());
             mIo.execute(() -> {
                 boolean idle = VrActivity.awaitNativeLoopIdle(5000);
                 runOnUiThread(() -> {
                     if (!idle) {
-                        mStatus.setText("上一段播放尚未结束，请稍后再试");
-                        Toast.makeText(this, "请稍后再打开视频", Toast.LENGTH_SHORT).show();
+                        mStatus.setText(L.previousStillRunning());
+                        Toast.makeText(this, L.toastTryLater(), Toast.LENGTH_SHORT).show();
                         if (fd >= 0) {
                             try {
                                 ParcelFileDescriptor.adoptFd(fd).close();
@@ -2797,7 +2956,7 @@ public class LauncherActivity extends Activity {
             return false;
         }
         BrowserEntry next = VrActivity.playQueue.get(idx);
-        mStatus.setText((delta > 0 ? "下一个: " : "上一个: ") + next.name);
+        mStatus.setText(L.adjacentItem(delta > 0, next.name));
         playEntry(next);
         return true;
     }
@@ -2833,7 +2992,7 @@ public class LauncherActivity extends Activity {
             return true;
         }
         BrowserEntry next = VrActivity.playQueue.get(idx);
-        mStatus.setText("下一个: " + next.name);
+        mStatus.setText(L.nextItem(next.name));
         playEntry(next);
         return true;
     }
@@ -2863,7 +3022,7 @@ public class LauncherActivity extends Activity {
         // died while playing then failed the list and fell through to a LAN scan.
         if (mFileList != null && mMode == MODE_SMB && mSmbHost != null
                 && !SmbRepository.get().isConnected()) {
-            mStatus.setText("正在恢复 SMB 连接…");
+            mStatus.setText(L.restoringSmb());
             final String host = mSmbHost;
             mIo.execute(() -> {
                 try {
@@ -2876,7 +3035,7 @@ public class LauncherActivity extends Activity {
                     });
                 } catch (Exception e) {
                     android.util.Log.w("OsvSmb", "resume reconnect failed: " + e.getMessage());
-                    runOnUiThread(() -> mStatus.setText("SMB 重连失败: " + e.getMessage()));
+                    runOnUiThread(() -> mStatus.setText(L.smbReconnectFailed(e.getMessage())));
                 }
             });
             return;

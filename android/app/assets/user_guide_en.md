@@ -1,0 +1,41 @@
+# MemoVR User Guide
+
+## Overview
+
+- Plays standard SBS ERP VR180 MP4 and JPG files.
+- Opens native footage from VR cameras (currently DJI Osmo 360 modded and QooCam 3 Ultra modded), with real-time stabilization.
+- Supports on-device storage, camera USB, and LAN SMB shares (read/write enables delete).
+
+## Quick controls
+
+| Action | Control |
+|------|------|
+| Show HUD | Trigger |
+| Pause / seek | HUD play / scrubber |
+| Rewind / fast-forward | Left / right stick |
+| Prev / next video | HUD ◀ ▶ |
+| Prev / next photo | Stick left / right |
+| Swap eyes | Click stick |
+| Brightness | Stick up / down |
+| Slow motion | 0.2x |
+| Favorite | Double-tap trigger, or heart in browser |
+| Delete | Browser: ⋮ → Delete, or Select → Delete; playback: HUD ⋮ → Delete |
+| Exit playback / go up | B button |
+
+---
+
+## Supported formats
+
+| Type | Notes |
+|------|------|
+| `.osv` | Dual-fisheye (e.g. DJI), 190° fisheye playback, real-time stab |
+| QooCam 3 Ultra dual fisheye | Aspect ~1:2 → top/bottom fisheye (200°), real-time stab |
+| Other `.mp4` | Aspect ~2:1 → SBS ERP VR180; otherwise flat 2D |
+| `.jpg` / `.jpeg` | Aspect ~2:1 → SBS ERP VR180; otherwise flat 2D |
+
+---
+
+## Author
+
+- Author: 鱼游九天 (yuyoujiutian)
+- Email: 569721942@qq.com
