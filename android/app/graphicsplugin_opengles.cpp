@@ -125,7 +125,8 @@ static const char* s_uiFragmentShader = R"_(
             if (abs(p.x) < barW * 0.5 || abs(p.x) > halfSize.x * 0.7) discard;
             outColor = uColor;
         } else if (uMode == 3) {
-            // 7-Segment Digital Time
+            // 7-Segment Digital Time (fmt 0=MM:SS, 1=HH:MM:SS, 2=plain integer)
+            // fmt 2 uses the same 5-slot grid as MM:SS so glyph size matches the video HUD.
             vec2 uv = (vPos - vec2(uRect.x, uRect.z)) / vec2(uRect.y - uRect.x, uRect.w - uRect.z);
             int chars = (uTimeFmt == 1) ? 8 : 5;
             float totalW = float(chars * 3 + (chars - 1)); // 3 units per char, 1 unit space
@@ -147,6 +148,28 @@ static const char* s_uiFragmentShader = R"_(
                 else if (charIdx == 5) c = 10;
                 else if (charIdx == 6) c = (uTimeSec / 10) % 6;
                 else if (charIdx == 7) c = uTimeSec % 10;
+            } else if (uTimeFmt == 2) {
+                // Plain integer, left-aligned in the MM:SS 5-slot grid
+                int plainV = uTimeSec;
+                if (plainV < 0) plainV = 0;
+                if (plainV > 9999) plainV = 9999;
+                int plainDigits = 1;
+                if (plainV >= 1000) plainDigits = 4;
+                else if (plainV >= 100) plainDigits = 3;
+                else if (plainV >= 10) plainDigits = 2;
+                if (charIdx >= plainDigits) discard;
+                if (plainDigits == 1) c = plainV;
+                else if (plainDigits == 2) c = (charIdx == 0) ? (plainV / 10) : (plainV % 10);
+                else if (plainDigits == 3) {
+                    if (charIdx == 0) c = plainV / 100;
+                    else if (charIdx == 1) c = (plainV / 10) % 10;
+                    else c = plainV % 10;
+                } else {
+                    if (charIdx == 0) c = plainV / 1000;
+                    else if (charIdx == 1) c = (plainV / 100) % 10;
+                    else if (charIdx == 2) c = (plainV / 10) % 10;
+                    else c = plainV % 10;
+                }
             } else {
                 // MM:SS
                 if (charIdx == 0) c = (uTimeSec / 600) % 10;
@@ -1625,6 +1648,7 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
     void HidePlaybackHud() {
         m_hudVisibleUntil = std::chrono::steady_clock::time_point{};
         m_volumeSliderOpen = false;
+        m_pendingPhotoSeekIndex = -1;
     }
 
     void ShowPlaybackHud(float seconds = kHudShowSeconds, bool forceOverride = false) {
@@ -1716,6 +1740,68 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
         }
     }
 
+    void DrawPhotoPlaybackHud(const XrCompositionLayerProjectionView& layerView, const XrMatrix4x4f& hudMvp) {
+        RefreshPhotoQueueInfo();
+        EnsureAdjacentAvailability();
+
+        const int count = m_photoCount;
+        const int displayIdx = (m_pendingPhotoSeekIndex >= 0) ? m_pendingPhotoSeekIndex : m_photoIndex;
+        float progress = 0.f;
+        if (count <= 1) {
+            progress = count == 1 ? 1.f : 0.f;
+        } else if (displayIdx >= 0) {
+            progress = std::max(0.f, std::min(1.f, (float)displayIdx / (float)(count - 1)));
+        }
+
+        const float pB = -0.37f + kHudTransportDy;
+        const float pT = -0.35f + kHudTransportDy;
+
+        DrawUIElement(layerView, hudMvp, kHudProgressL, kHudProgressR, pB, pT, 0.08f, 0.08f, 0.1f, 0.7f, 0);
+        const float fillR = kHudProgressL + (kHudProgressR - kHudProgressL) * progress;
+        if (fillR > kHudProgressL + 0.002f) {
+            if (m_pendingPhotoSeekIndex >= 0) {
+                DrawUIElement(layerView, hudMvp, kHudProgressL, fillR, pB, pT, 1.0f, 0.8f, 0.2f, 0.9f, 0);
+            } else {
+                DrawUIElement(layerView, hudMvp, kHudProgressL, fillR, pB, pT, 0.85f, 0.85f, 0.9f, 0.9f, 0);
+            }
+        }
+        if (m_hudHoverProgress) {
+            const float cx = kHudProgressL + (kHudProgressR - kHudProgressL) * m_hudHoverT;
+            DrawUIElement(layerView, hudMvp, cx - 0.005f, cx + 0.005f, pB - 0.005f, pT + 0.005f, 1.f, 0.55f,
+                           0.2f, 1.0f, 0);
+        }
+
+        const float tB = -0.42f + kHudTransportDy;
+        const float tT = -0.39f + kHudTransportDy;
+        const float wR = 1.0f, wG = 1.0f, wB = 1.0f;
+        const int cur = (displayIdx >= 0) ? (displayIdx + 1) : 0;
+        const int total = std::max(0, count);
+        // Left = current index (1-based), right = folder total — same slots as video times.
+        DrawUIElement(layerView, hudMvp, kHudProgressL, kHudProgressL + 0.10f, tB, tT, wR, wG, wB, 1.0f, 3, cur, 2);
+        DrawUIElement(layerView, hudMvp, kHudProgressR - 0.10f, kHudProgressR, tB, tT, wR, wG, wB, 1.0f, 3, total, 2);
+
+        // Prev / Next only (no play/pause, slow-mo, or volume).
+        const float prevL = -0.115f, prevR = -0.065f;
+        const float nextL = 0.065f, nextR = 0.115f;
+        const float btnB = -0.43f + kHudTransportDy, btnT = -0.38f + kHudTransportDy;
+        {
+            const float a = m_hasPrevVideo ? 1.0f : 0.28f;
+            DrawUIElement(layerView, hudMvp, prevL, prevR, btnB, btnT, wR, wG, wB, a, 7);
+            if (m_hudHoverPrev && m_hasPrevVideo) {
+                DrawUIElement(layerView, hudMvp, prevL - 0.015f, prevR + 0.015f, btnB - 0.01f, btnT + 0.01f,
+                              wR, wG, wB, 0.2f, 0);
+            }
+        }
+        {
+            const float a = m_hasNextVideo ? 1.0f : 0.28f;
+            DrawUIElement(layerView, hudMvp, nextL, nextR, btnB, btnT, wR, wG, wB, a, 8);
+            if (m_hudHoverNext && m_hasNextVideo) {
+                DrawUIElement(layerView, hudMvp, nextL - 0.015f, nextR + 0.015f, btnB - 0.01f, btnT + 0.01f,
+                              wR, wG, wB, 0.2f, 0);
+            }
+        }
+    }
+
     void DrawPlaybackHud(const XrCompositionLayerProjectionView& layerView, const XrMatrix4x4f& vp) {
         if (!IsPlaybackHudVisible() || !m_hudMatrixValid) return;
 
@@ -1725,8 +1811,11 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
         // Favorite toast works in both video and still-photo browse.
         DrawFavoriteToast(layerView, hudMvp);
 
-        // Photo mode has no player / transport HUD — only the toast above.
-        if (!m_player || m_photoMode) return;
+        if (m_photoMode) {
+            DrawPhotoPlaybackHud(layerView, hudMvp);
+            return;
+        }
+        if (!m_player) return;
         // Stick scrub uses the small hint instead of this bar and the transport buttons.
         if (IsScrubHintVisible()) return;
 
@@ -1940,7 +2029,36 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
         return true;
     }
 
+    void RefreshPhotoQueueInfo() {
+        m_photoIndex = -1;
+        m_photoCount = 0;
+        if (!m_options || !m_options->Activity) return;
+        JNIEnv* env = GetJniEnv();
+        if (!env) return;
+        jclass cls = env->GetObjectClass(m_options->Activity);
+        if (!cls) return;
+        if (!m_getPlayQueueIndexMid) m_getPlayQueueIndexMid = env->GetMethodID(cls, "getPlayQueueIndex", "()I");
+        if (!m_getPlayQueueSizeMid) m_getPlayQueueSizeMid = env->GetMethodID(cls, "getPlayQueueSize", "()I");
+        if (m_getPlayQueueIndexMid) {
+            m_photoIndex = (int)env->CallIntMethod(m_options->Activity, m_getPlayQueueIndexMid);
+            if (env->ExceptionCheck()) {
+                env->ExceptionClear();
+                m_photoIndex = -1;
+            }
+        }
+        if (m_getPlayQueueSizeMid) {
+            m_photoCount = (int)env->CallIntMethod(m_options->Activity, m_getPlayQueueSizeMid);
+            if (env->ExceptionCheck()) {
+                env->ExceptionClear();
+                m_photoCount = 0;
+            }
+        }
+        env->DeleteLocalRef(cls);
+    }
+
     void EnsureAdjacentAvailability() {
+        // Photo browse changes index in-session; always re-query.
+        if (m_photoMode) m_adjacentAvailCached = false;
         if (m_adjacentAvailCached) return;
         m_hasPrevVideo = false;
         m_hasNextVideo = false;
@@ -2140,6 +2258,7 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
     }
 
     void ShiftPhotoViaJni(int delta) {
+        if (delta == 0) return;
         if (!m_options || !m_options->Activity) return;
         JNIEnv* env = GetJniEnv();
         if (!env) return;
@@ -2157,6 +2276,24 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
         }
         m_swapEyes = swap == JNI_TRUE;
         m_swapEyesLoaded = true;
+        m_adjacentAvailCached = false;
+        m_pendingPhotoSeekIndex = -1;
+        RefreshPhotoQueueInfo();
+    }
+
+    /** Jump to absolute 0-based index in the photo play queue. */
+    void JumpPhotoToIndex(int targetIndex) {
+        RefreshPhotoQueueInfo();
+        if (m_photoCount <= 0 || m_photoIndex < 0) return;
+        if (targetIndex < 0) targetIndex = 0;
+        if (targetIndex >= m_photoCount) targetIndex = m_photoCount - 1;
+        const int delta = targetIndex - m_photoIndex;
+        if (delta == 0) {
+            m_pendingPhotoSeekIndex = -1;
+            return;
+        }
+        m_pendingPhotoSeekIndex = targetIndex;
+        ShiftPhotoViaJni(delta);
     }
 
     void EnsureSwapEyesLoaded() {
@@ -2438,6 +2575,12 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
         if (!photo) {
             m_stillReady = false;
             m_photoStickLatched = false;
+            m_photoIndex = -1;
+            m_photoCount = 0;
+            m_pendingPhotoSeekIndex = -1;
+            m_lastPhotoSeekIndex = -1;
+        } else {
+            m_adjacentAvailCached = false;
         }
     }
 
@@ -2493,13 +2636,14 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
             }
         }
 
-        if (!m_player || !aimPose || !aimValid || aimCount <= 0) return;
+        if ((!m_player && !m_photoMode) || !aimPose || !aimValid || aimCount <= 0) return;
         if (!IsPlaybackHudVisible()) {
             m_triggerPressedPending = false;
             return;
         }
 
         EnsureAdjacentAvailability();
+        if (m_photoMode) RefreshPhotoQueueInfo();
 
         bool pressed = m_triggerPressedPending;
         m_triggerPressedPending = false;
@@ -2518,13 +2662,15 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
 
             bool hitTransport = false;
 
-            // Previous video (left of play/pause)
+            // Previous (left of play/pause on video; same slot on photos)
             if (hx >= -0.13f && hx <= -0.055f && hy >= tB && hy <= (tT + 0.02f)) {
                 hitTransport = true;
                 anyHit = true;
                 m_hudHoverPrev = true;
                 if (pressed && m_hasPrevVideo) {
-                    if (RequestPlayAdjacentViaJni(-1)) {
+                    if (m_photoMode) {
+                        ShiftPhotoViaJni(-1);
+                    } else if (RequestPlayAdjacentViaJni(-1)) {
                         m_wantsExitPlayback = true;
                     }
                     ShowPlaybackHud();
@@ -2532,8 +2678,8 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
                 }
             }
 
-            // Play/Pause
-            if (!hitTransport && hx >= -0.06f && hx <= 0.06f && hy >= tB && hy <= (tT + 0.02f)) {
+            // Play/Pause (video only)
+            if (!m_photoMode && !hitTransport && hx >= -0.06f && hx <= 0.06f && hy >= tB && hy <= (tT + 0.02f)) {
                 hitTransport = true;
                 anyHit = true;
                 m_hudHoverPlayPause = true;
@@ -2544,13 +2690,15 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
                 }
             }
 
-            // Next video (right of play/pause)
+            // Next
             if (!hitTransport && hx >= 0.055f && hx <= 0.13f && hy >= tB && hy <= (tT + 0.02f)) {
                 hitTransport = true;
                 anyHit = true;
                 m_hudHoverNext = true;
                 if (pressed && m_hasNextVideo) {
-                    if (RequestPlayAdjacentViaJni(1)) {
+                    if (m_photoMode) {
+                        ShiftPhotoViaJni(1);
+                    } else if (RequestPlayAdjacentViaJni(1)) {
                         m_wantsExitPlayback = true;
                     }
                     ShowPlaybackHud();
@@ -2558,9 +2706,9 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
                 }
             }
 
-            // Slow-mo 0.2x further right
+            // Slow-mo 0.2x further right (video only)
             bool hitSlow = false;
-            if (!hitTransport && hx >= 0.14f && hx <= 0.22f && hy >= tB && hy <= (tT + 0.02f)) {
+            if (!m_photoMode && !hitTransport && hx >= 0.14f && hx <= 0.22f && hy >= tB && hy <= (tT + 0.02f)) {
                 hitSlow = true;
                 anyHit = true;
                 m_hudHoverSlow = true;
@@ -2571,13 +2719,14 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
                 }
             }
 
-            // Volume button, to the right of slow-mo. Opens a short vertical slider.
+            // Volume button, to the right of slow-mo. Opens a short vertical slider. (video only)
             bool hitVolume = false;
             const float volBtnL = 0.235f, volBtnR = 0.295f;
             const float sL = 0.252f, sR = 0.278f;
             const float sB = (-0.38f + kHudTransportDy) + 0.012f;
             const float sT = sB + 0.13f;
-            if (m_volumeSliderOpen && hx >= (sL - 0.02f) && hx <= (sR + 0.02f) && hy >= (sB - 0.01f) && hy <= (sT + 0.02f)) {
+            if (!m_photoMode && m_volumeSliderOpen && hx >= (sL - 0.02f) && hx <= (sR + 0.02f) && hy >= (sB - 0.01f) &&
+                hy <= (sT + 0.02f)) {
                 hitVolume = true;
                 anyHit = true;
                 const float t = (hy - sB) / (sT - sB);
@@ -2592,8 +2741,8 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
                     if (pressed) pressed = false;
                 }
             }
-            if (!hitTransport && !hitSlow && !hitVolume && hx >= volBtnL - 0.01f && hx <= volBtnR + 0.01f && hy >= tB &&
-                hy <= (tT + 0.02f)) {
+            if (!m_photoMode && !hitTransport && !hitSlow && !hitVolume && hx >= volBtnL - 0.01f && hx <= volBtnR + 0.01f &&
+                hy >= tB && hy <= (tT + 0.02f)) {
                 hitVolume = true;
                 anyHit = true;
                 m_hudHoverVolume = true;
@@ -2612,20 +2761,44 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
                 m_hudHoverProgress = true;
                 m_hudHoverT = std::max(0.f, std::min(1.f, t));
                 if (pressed || m_triggerHeld) {
-                    const int64_t dur = m_player->getDurationUs();
-                    if (dur > 0) {
-                        const int64_t targetUs = (int64_t)((double)dur * (double)m_hudHoverT);
-                        auto now = std::chrono::steady_clock::now();
-                        const int64_t deltaUs = targetUs - m_lastProgressSeekUs;
-                        const bool movedEnough = m_lastProgressSeekUs < 0 ||
-                            deltaUs > 200000 || deltaUs < -200000;  // 0.2s
-                        const bool cooledDown = !m_lastProgressSeekTimeValid ||
-                            std::chrono::duration<float>(now - m_lastProgressSeekTime).count() > 0.12f;
-                        if (pressed || (movedEnough && cooledDown)) {
-                            m_player->seekToUs(targetUs);
-                            m_lastProgressSeekUs = targetUs;
-                            m_lastProgressSeekTime = now;
-                            m_lastProgressSeekTimeValid = true;
+                    if (m_photoMode) {
+                        if (m_photoCount > 0) {
+                            int target = 0;
+                            if (m_photoCount > 1) {
+                                target = (int)std::lround((double)m_hudHoverT * (double)(m_photoCount - 1));
+                            }
+                            if (target < 0) target = 0;
+                            if (target >= m_photoCount) target = m_photoCount - 1;
+                            auto now = std::chrono::steady_clock::now();
+                            const bool movedEnough = m_lastPhotoSeekIndex < 0 || target != m_lastPhotoSeekIndex;
+                            const bool cooledDown = !m_lastProgressSeekTimeValid ||
+                                std::chrono::duration<float>(now - m_lastProgressSeekTime).count() > 0.18f;
+                            if (pressed || (movedEnough && cooledDown)) {
+                                m_pendingPhotoSeekIndex = target;
+                                JumpPhotoToIndex(target);
+                                m_lastPhotoSeekIndex = target;
+                                m_lastProgressSeekTime = now;
+                                m_lastProgressSeekTimeValid = true;
+                            } else {
+                                m_pendingPhotoSeekIndex = target;
+                            }
+                        }
+                    } else {
+                        const int64_t dur = m_player->getDurationUs();
+                        if (dur > 0) {
+                            const int64_t targetUs = (int64_t)((double)dur * (double)m_hudHoverT);
+                            auto now = std::chrono::steady_clock::now();
+                            const int64_t deltaUs = targetUs - m_lastProgressSeekUs;
+                            const bool movedEnough = m_lastProgressSeekUs < 0 ||
+                                deltaUs > 200000 || deltaUs < -200000;  // 0.2s
+                            const bool cooledDown = !m_lastProgressSeekTimeValid ||
+                                std::chrono::duration<float>(now - m_lastProgressSeekTime).count() > 0.12f;
+                            if (pressed || (movedEnough && cooledDown)) {
+                                m_player->seekToUs(targetUs);
+                                m_lastProgressSeekUs = targetUs;
+                                m_lastProgressSeekTime = now;
+                                m_lastProgressSeekTimeValid = true;
+                            }
                         }
                     }
                     ShowPlaybackHud();
@@ -2637,6 +2810,10 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
         // If user clicked but hit nothing, hide the HUD
         if (pressed && !anyHit) {
             HidePlaybackHud();
+        }
+        // Drop photo scrub preview when the trigger leaves the bar.
+        if (m_photoMode && !(m_hudHoverProgress && m_triggerHeld)) {
+            m_pendingPhotoSeekIndex = -1;
         }
     }
 
@@ -2652,15 +2829,13 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
         const float dx = input.x - m_lastInput[hand].x;
         const float dy = input.y - m_lastInput[hand].y;
         
-        // Video player OR still-photo browse: double-trigger toggles favorite + heart toast.
+        // Video player OR still-photo browse: trigger shows transport HUD; double-trigger favorites.
         if (m_player || m_photoMode) {
             // Favorite toast keeps HUD visible; ignore it for "was HUD up" click semantics.
             const bool hudWasVisible = std::chrono::steady_clock::now() < m_hudVisibleUntil || m_triggerHeld;
             if (input.triggerValue > 0.55f) {
                 m_triggerHeldThisFrame = true;
-                if (m_player && !m_photoMode) {
-                    ShowPlaybackHud(0.4f);
-                }
+                ShowPlaybackHud(0.4f);
             }
             if (input.triggerPressed) {
                 auto now = std::chrono::steady_clock::now();
@@ -2681,11 +2856,9 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
                 } else {
                     m_lastTriggerClick = now;
                     m_lastTriggerClickValid = true;
-                    if (m_player && !m_photoMode) {
-                        ShowPlaybackHud();
-                        if (hudWasVisible) {
-                            m_triggerPressedPending = true;
-                        }
+                    ShowPlaybackHud();
+                    if (hudWasVisible) {
+                        m_triggerPressedPending = true;
                     }
                 }
             }
@@ -2889,6 +3062,12 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
     jmethodID m_hasPrevMid{nullptr};
     jmethodID m_hasNextMid{nullptr};
     jmethodID m_requestPlayAdjacentMid{nullptr};
+    jmethodID m_getPlayQueueIndexMid{nullptr};
+    jmethodID m_getPlayQueueSizeMid{nullptr};
+    int m_photoIndex{-1};
+    int m_photoCount{0};
+    int m_pendingPhotoSeekIndex{-1};
+    int m_lastPhotoSeekIndex{-1};
 
     XrMatrix4x4f m_hudModelMatrix;
     bool m_hudMatrixValid{false};

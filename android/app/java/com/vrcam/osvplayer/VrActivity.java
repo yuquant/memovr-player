@@ -400,6 +400,15 @@ public class VrActivity extends NativeActivity {
         return playQueueIndex >= 0 && playQueueIndex + 1 < playQueue.size();
     }
 
+    /** 0-based index in {@link #playQueue}; -1 if unset. */
+    public int getPlayQueueIndex() {
+        return playQueueIndex;
+    }
+
+    public int getPlayQueueSize() {
+        return playQueue.size();
+    }
+
     /**
      * HUD prev/next: queue adjacent play then exit VR so Launcher opens the next file.
      * @param delta -1 previous, +1 next
