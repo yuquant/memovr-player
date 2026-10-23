@@ -477,7 +477,11 @@ static const char* s_fragmentShader = R"_(
     in vec3 vObjPos;
     uniform samplerExternalOES videoTex;
     uniform sampler2D uStillTex;
+    uniform sampler2D uInterpPrev;
+    uniform sampler2D uInterpCurr;
     uniform int uUseStill;
+    uniform int uUseInterp;
+    uniform float uInterpT;
     uniform mat4 uTexMatrix;
     uniform int uFisheye;
     uniform float uFisheyeHalfFov;
@@ -581,11 +585,35 @@ static const char* s_fragmentShader = R"_(
         if (uUseStill != 0) {
             uv.y = 1.0 - uv.y;
             rgb = texture(uStillTex, uv).rgb;
+        } else if (uUseInterp != 0) {
+            // Prev from hist (matrix baked in oes copy); curr from live OES at full res.
+            float t = clamp(uInterpT, 0.0, 1.0);
+            t = t * t * (3.0 - 2.0 * t);
+            vec3 prevC = texture(uInterpPrev, uv).rgb;
+            vec2 uvVid = (uTexMatrix * vec4(uv, 0.0, 1.0)).xy;
+            vec3 currC = texture(videoTex, uvVid).rgb;
+            rgb = mix(prevC, currC, t);
         } else {
             uv = (uTexMatrix * vec4(uv, 0.0, 1.0)).xy;
             rgb = texture(videoTex, uv).rgb;
         }
         outColor = vec4(clamp(applyColor(rgb), 0.0, 1.0), 1.0);
+    }
+)_";
+
+// Copy ExternalOES → RGBA2D with tex matrix (for slow-mo hist on fisheye path).
+static const char* s_oesCopyFragmentShader = R"_(
+    #version 300 es
+    #extension GL_OES_EGL_image_external_essl3 : enable
+    #extension GL_OES_EGL_image_external : enable
+    precision highp float;
+    in vec2 vUv;
+    uniform samplerExternalOES videoTex;
+    uniform mat4 uTexMatrix;
+    layout(location = 0) out vec4 outColor;
+    void main() {
+        vec2 uv = (uTexMatrix * vec4(vUv, 0.0, 1.0)).xy;
+        outColor = texture(videoTex, uv);
     }
 )_";
 
@@ -830,6 +858,10 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
             glDeleteProgram(m_warpProgram);
             m_warpProgram = 0;
         }
+        if (m_oesCopyProgram != 0) {
+            glDeleteProgram(m_oesCopyProgram);
+            m_oesCopyProgram = 0;
+        }
         if (m_histTex[0][0] != 0) {
             glDeleteTextures(4, &m_histTex[0][0]);
             memset(m_histTex, 0, sizeof(m_histTex));
@@ -979,6 +1011,10 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
         m_fisheyeHalfFovLocation = glGetUniformLocation(m_program, "uFisheyeHalfFov");
         m_stillTexLoc = glGetUniformLocation(m_program, "uStillTex");
         m_useStillLoc = glGetUniformLocation(m_program, "uUseStill");
+        m_interpPrevLoc = glGetUniformLocation(m_program, "uInterpPrev");
+        m_interpCurrLoc = glGetUniformLocation(m_program, "uInterpCurr");
+        m_useInterpLoc = glGetUniformLocation(m_program, "uUseInterp");
+        m_interpTLoc = glGetUniformLocation(m_program, "uInterpT");
         m_uvScaleLocation = glGetUniformLocation(m_program, "uUvScale");
         m_uvOffsetLocation = glGetUniformLocation(m_program, "uUvOffset");
         m_stabMatLoc = glGetUniformLocation(m_program, "uStab");
@@ -990,6 +1026,7 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
         m_gammaLocation = glGetUniformLocation(m_program, "uGamma");
         m_satLocation = glGetUniformLocation(m_program, "uSat");
         m_modelViewProjectionUniformLocation = glGetUniformLocation(m_program, "ModelViewProjection");
+        glUniform1i(m_useInterpLoc, 0);
 
         // Equirect unwrap program (compositor layer path for 190-FISHEYE).
         GLuint eqVert = glCreateShader(GL_VERTEX_SHADER);
@@ -1052,6 +1089,19 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
         m_warpPrevLoc = glGetUniformLocation(m_warpProgram, "uPrev");
         m_warpCurrLoc = glGetUniformLocation(m_warpProgram, "uCurr");
         m_warpTLoc = glGetUniformLocation(m_warpProgram, "uT");
+
+        GLuint oesCopyFrag = glCreateShader(GL_FRAGMENT_SHADER);
+        glShaderSource(oesCopyFrag, 1, &s_oesCopyFragmentShader, nullptr);
+        glCompileShader(oesCopyFrag);
+        CheckShader(oesCopyFrag);
+        m_oesCopyProgram = glCreateProgram();
+        glAttachShader(m_oesCopyProgram, eqVert);
+        glAttachShader(m_oesCopyProgram, oesCopyFrag);
+        glLinkProgram(m_oesCopyProgram);
+        CheckProgram(m_oesCopyProgram);
+        glDeleteShader(oesCopyFrag);
+        m_oesCopyVideoLoc = glGetUniformLocation(m_oesCopyProgram, "videoTex");
+        m_oesCopyMatrixLoc = glGetUniformLocation(m_oesCopyProgram, "uTexMatrix");
 
         glDeleteShader(eqVert);
         glGenVertexArrays(1, &m_equirectVao);
@@ -1204,8 +1254,13 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
         }
     }
 
+    bool IsFisheyeVideoMode() const {
+        return m_options && (m_options->VideoMode == "190-FISHEYE"
+                             || m_options->VideoMode == "200-FISHEYE-TB");
+    }
+
     bool SlowMoInterpActive() const {
-        return m_player && m_player->isSlowMotion() && !m_photoMode && m_warpProgram && m_mvProgram;
+        return m_player && m_player->isSlowMotion() && !m_photoMode && !m_stillReady;
     }
 
     /**
@@ -1213,12 +1268,13 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
      * (arriveB - arriveA). t=0 right when B lands (show A→B), t=1 when the next
      * frame is due. Using (now-arriveA)/(arriveB-arriveA) would stick at ~1.
      */
-    float FrameInterpT() const {
-        if (m_histCount[0] < 2) return 1.f;
-        const int curr = m_histSlot[0];
+    float FrameInterpT(int eye = 0) const {
+        if (eye < 0 || eye > 1) eye = 0;
+        if (m_histCount[eye] < 2) return 1.f;
+        const int curr = m_histSlot[eye];
         const int prev = 1 - curr;
-        const int64_t arrivePrev = m_histArriveNs[0][prev];
-        const int64_t arriveCurr = m_histArriveNs[0][curr];
+        const int64_t arrivePrev = m_histArriveNs[eye][prev];
+        const int64_t arriveCurr = m_histArriveNs[eye][curr];
         const int64_t span = arriveCurr - arrivePrev;
         if (span <= 1000000LL) return 1.f;
         struct timespec ts{};
@@ -1232,8 +1288,11 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
 
     bool VideoEquirectNeedsRedraw() const override {
         if (m_videoTsNs[0] != m_equirectBlitTs || m_gradeSerial != m_equirectBlitGrade) return true;
-        // Slow-mo: keep redrawing so intermediate blends show between decoded frames.
-        if (SlowMoInterpActive() && m_histCount[0] >= 2) return true;
+        // Slow-mo SBS: keep redrawing so intermediate blends show between decoded frames.
+        if (SlowMoInterpActive() && m_options && m_options->VideoMode == "SBS-ERP-VR180"
+            && m_histCount[0] >= 2) {
+            return true;
+        }
         return false;
     }
 
@@ -1537,12 +1596,40 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
                     }
                 }
             }
+
+            // Slow-mo temporal blend for OSV (190°) and QooCam TB (200°).
+            const bool fisheye = m_options->VideoMode == "190-FISHEYE" || tbFish;
+            const bool wantProjInterp = fisheye && SlowMoInterpActive() && m_oesCopyProgram;
+            if (m_interpWasOn && !wantProjInterp) ResetInterpHistory();
+            m_interpWasOn = wantProjInterp;
+            if (wantProjInterp) {
+                EnsureInterpTargets(FisheyeInterpHistW(tbFish), FisheyeInterpHistH(tbFish));
+                CaptureOesPlane(eyeIndex, eyeIndex);
+                // Restore eye-buffer FBO / viewport after hist blit.
+                glBindFramebuffer(GL_FRAMEBUFFER, m_swapchainFramebuffer);
+                glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, colorTexture, 0);
+                glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_TEXTURE_2D, depthTexture, 0);
+                glViewport(static_cast<GLint>(layerView.subImage.imageRect.offset.x),
+                           static_cast<GLint>(layerView.subImage.imageRect.offset.y),
+                           static_cast<GLsizei>(layerView.subImage.imageRect.extent.width),
+                           static_cast<GLsizei>(layerView.subImage.imageRect.extent.height));
+                glUseProgram(m_program);
+                glBindVertexArray(m_vao);
+            }
+
+            const int histEye = eyeIndex;
+            const bool useProjInterp =
+                    wantProjInterp && m_histCount[histEye] >= 1 && m_histTex[histEye][0] != 0;
+            const int currSlot = m_histSlot[histEye];
+            const int prevSlot = (m_histCount[histEye] >= 2) ? (1 - currSlot) : currSlot;
+            const float interpT = useProjInterp ? FrameInterpT(histEye) : 1.f;
+            (void)currSlot;
+
             glActiveTexture(GL_TEXTURE0);
             if (m_oesTex[eyeIndex] != 0) {
                 glBindTexture(GL_TEXTURE_EXTERNAL_OES, m_oesTex[eyeIndex]);
             }
             glUniform1i(m_videoTexLocation, 0);
-            const bool fisheye = m_options->VideoMode == "190-FISHEYE" || tbFish;
             glUniform1i(m_fisheyeLocation, fisheye ? 1 : 0);
             // 190° → 1.658 rad half; 200° → 1.745 rad half
             glUniform1f(m_fisheyeHalfFovLocation, tbFish ? 1.74532925f : 1.65806279f);
@@ -1572,6 +1659,18 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
             glBindTexture(GL_TEXTURE_2D, m_stillTex);
             glUniform1i(m_stillTexLoc, 1);
             glUniform1i(m_useStillLoc, m_stillReady ? 1 : 0);
+            // Adreno samples all declared samplers — always bind units 2/3.
+            // Curr is live OES; uInterpCurr stays a dummy bind.
+            const GLuint interpPrevTex =
+                    useProjInterp ? m_histTex[histEye][prevSlot] : m_stillTex;
+            glActiveTexture(GL_TEXTURE2);
+            glBindTexture(GL_TEXTURE_2D, interpPrevTex);
+            glUniform1i(m_interpPrevLoc, 2);
+            glActiveTexture(GL_TEXTURE3);
+            glBindTexture(GL_TEXTURE_2D, m_stillTex);
+            glUniform1i(m_interpCurrLoc, 3);
+            glUniform1i(m_useInterpLoc, useProjInterp ? 1 : 0);
+            glUniform1f(m_interpTLoc, useProjInterp ? interpT : 1.f);
             if (sbsErp) {
                 const bool leftHalf = m_swapEyes ? (eye != 0) : (eye == 0);
                 glUniform2f(m_uvScaleLocation, 0.5f, 1.f);
@@ -1647,10 +1746,41 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
         return m_options && m_options->VideoMode == "SBS-ERP-VR180";
     }
 
+    void SetVideoWidthHeight(int32_t videoWidth, int32_t videoHeight) override {
+        m_videoWidth = videoWidth;
+        m_videoHeight = videoHeight;
+    }
+
     void ResetInterpHistory() {
         m_histCount[0] = m_histCount[1] = 0;
         m_histSlot[0] = m_histSlot[1] = 0;
         m_lastSubmittedT = -1.f;
+    }
+
+    /** Hist size for fisheye slow-mo: near coded size, long edge capped for VRAM. */
+    void FisheyeInterpHistSize(bool tbFish, int& outW, int& outH) const {
+        int w = m_videoWidth > 0 ? m_videoWidth : (tbFish ? 1920 : 2880);
+        int h = m_videoHeight > 0 ? m_videoHeight : (tbFish ? 3840 : 2880);
+        const int longEdge = std::max(w, h);
+        constexpr int kMaxLong = 2048;
+        if (longEdge > kMaxLong) {
+            w = std::max(1, (w * kMaxLong + longEdge / 2) / longEdge);
+            h = std::max(1, (h * kMaxLong + longEdge / 2) / longEdge);
+        }
+        outW = w;
+        outH = h;
+    }
+
+    int FisheyeInterpHistW(bool tbFish) const {
+        int w = 0, h = 0;
+        FisheyeInterpHistSize(tbFish, w, h);
+        return w;
+    }
+
+    int FisheyeInterpHistH(bool tbFish) const {
+        int w = 0, h = 0;
+        FisheyeInterpHistSize(tbFish, w, h);
+        return h;
     }
 
     void EnsureInterpTargets(int w, int h) {
@@ -1749,6 +1879,51 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
         // Motion vectors unused (crossfade only) — skip block match to save GPU.
     }
 
+    /** Copy current OES plane into hist for projection-path slow-mo (OSV / Q3U). */
+    void CaptureOesPlane(int histEye, int eyeIndex) {
+        if (!m_oesCopyProgram || histEye < 0 || histEye > 1 || eyeIndex < 0 || eyeIndex > 1) return;
+        if (m_oesTex[eyeIndex] == 0 || m_histTex[histEye][0] == 0) return;
+        const int64_t ts = m_videoTsNs[eyeIndex];
+        if (ts == 0) return;
+        if (m_histGrade != m_gradeSerial) {
+            m_histCount[0] = m_histCount[1] = 0;
+            m_histGrade = m_gradeSerial;
+        }
+        const int held = m_histSlot[histEye];
+        if (m_histCount[histEye] > 0 && m_histTs[histEye][held] == ts) return;
+        int slot = 0;
+        if (m_histCount[histEye] > 0) {
+            const int64_t gap = ts - m_histTs[histEye][held];
+            if (gap < 2000000LL || gap > 250000000LL) m_histCount[histEye] = 0;
+            else slot = 1 - held;
+        }
+        glBindFramebuffer(GL_FRAMEBUFFER, m_swapchainFramebuffer);
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, m_histTex[histEye][slot], 0);
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_TEXTURE_2D, 0, 0);
+        glViewport(0, 0, m_histW, m_histH);
+        glDisable(GL_BLEND);
+        glDisable(GL_CULL_FACE);
+        glDisable(GL_DEPTH_TEST);
+        glDisable(GL_SCISSOR_TEST);
+        glClearColor(0.f, 0.f, 0.f, 1.f);
+        glClear(GL_COLOR_BUFFER_BIT);
+        glUseProgram(m_oesCopyProgram);
+        glActiveTexture(GL_TEXTURE0);
+        glBindTexture(GL_TEXTURE_EXTERNAL_OES, m_oesTex[eyeIndex]);
+        glUniform1i(m_oesCopyVideoLoc, 0);
+        glUniformMatrix4fv(m_oesCopyMatrixLoc, 1, GL_FALSE, m_texMatrix[eyeIndex]);
+        glBindVertexArray(m_equirectVao);
+        glDrawArrays(GL_TRIANGLES, 0, 3);
+        glBindVertexArray(0);
+        struct timespec wall{};
+        clock_gettime(CLOCK_MONOTONIC, &wall);
+        m_histArriveNs[histEye][slot] =
+                (int64_t)wall.tv_sec * 1000000000LL + (int64_t)wall.tv_nsec;
+        m_histSlot[histEye] = slot;
+        m_histTs[histEye][slot] = ts;
+        if (m_histCount[histEye] < 2) m_histCount[histEye]++;
+    }
+
     void DrawWarpedEye(int eye, float t) {
         const int curr = m_histSlot[eye];
         const int prev = (m_histCount[eye] >= 2) ? (1 - curr) : curr;
@@ -1834,7 +2009,8 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
         // Slow-mo FI must run on that full-frame path (slot 0), not the unused per-eye path.
         const bool fullFrame = eye < 0;
         const int histEye = fullFrame ? 0 : eye;
-        const bool wantInterp = sbsErp && SlowMoInterpActive() && (fullFrame || eye >= 0);
+        const bool wantInterp =
+                sbsErp && SlowMoInterpActive() && m_warpProgram && (fullFrame || eye >= 0);
         if (m_interpWasOn && !wantInterp) ResetInterpHistory();
         m_interpWasOn = wantInterp;
         if (wantInterp && histEye >= 0) {
@@ -3642,6 +3818,10 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
     GLint m_stabOnLoc{-1};
     GLint m_stillTexLoc{-1};
     GLint m_useStillLoc{-1};
+    GLint m_interpPrevLoc{-1};
+    GLint m_interpCurrLoc{-1};
+    GLint m_useInterpLoc{-1};
+    GLint m_interpTLoc{-1};
     GLuint m_stillTex{0};
     bool m_stillReady{false};
     bool m_photoMode{false};
@@ -3686,11 +3866,14 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
     bool m_interpWasOn{false};
     GLuint m_mvProgram{0};
     GLuint m_warpProgram{0};
+    GLuint m_oesCopyProgram{0};
     GLint m_mvPrevLoc{-1};
     GLint m_mvCurrLoc{-1};
     GLint m_warpPrevLoc{-1};
     GLint m_warpCurrLoc{-1};
     GLint m_warpTLoc{-1};
+    GLint m_oesCopyVideoLoc{-1};
+    GLint m_oesCopyMatrixLoc{-1};
     GLuint m_histTex[2][2]{};
     GLuint m_mvTex[2]{};
     int m_histW{0};
@@ -3725,6 +3908,8 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
     std::vector<float> m_vertexCoordData;
     std::vector<GLuint> m_indices;
 
+    int32_t m_videoWidth{0};
+    int32_t m_videoHeight{0};
     GLuint m_oesTex[2]{0, 0};
     jobject m_stObj[2]{nullptr, nullptr};
     jobject m_sfObj[2]{nullptr, nullptr};

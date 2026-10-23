@@ -1986,6 +1986,7 @@ struct OpenXrProgram : IOpenXrProgram {
         ANativeWindow* rightWin = nullptr;
         // SBS ERP needs the GL blit path so slow-mo frame interpolation can rewrite
         // the equirect image between decoded frames. Android surface skips that blit.
+        // OSV / Q3U already use the projection GL path (android surface is SBS-only).
         const bool preferGlBlitForInterp = m_options.VideoMode == "SBS-ERP-VR180";
         if (!preferGlBlitForInterp && CreateAndroidVideoSurface(m_videoWidth, m_videoHeight)) {
             m_useVideoEquirect = true;
