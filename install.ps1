@@ -15,6 +15,25 @@ $flavor = if ($env:VR_FLAVOR) { $env:VR_FLAVOR } else { 'pico' }
 $assembleTask = "assemble$($flavor.Substring(0,1).ToUpper() + $flavor.Substring(1))Debug"
 $builtApk = Join-Path $root "android\build\outputs\apk\$flavor\debug\OsvVrPlayer-$flavor-debug.apk"
 
+# Keep in-app About page in sync with the repo guide before compile.
+# Build the Chinese filename via code points so the .ps1 need not be UTF-8 with BOM.
+$guideName = -join ([char[]]@(0x8F6F, 0x4EF6, 0x4F7F, 0x7528, 0x8BF4, 0x660E)) + '.md'
+$guideSrc = Join-Path $root $guideName
+$guideDstDir = Join-Path $root 'android\app\assets'
+$guideDst = Join-Path $guideDstDir 'user_guide.md'
+if (-not (Test-Path -LiteralPath $guideSrc)) {
+    # Fallback: any root *.md other than readme.md
+    $guideSrc = Get-ChildItem -LiteralPath $root -File -Filter '*.md' |
+        Where-Object { $_.Name -notin @('readme.md', 'README.md') } |
+        Select-Object -First 1 -ExpandProperty FullName
+}
+if (-not $guideSrc -or -not (Test-Path -LiteralPath $guideSrc)) {
+    throw "guide md not found under $root"
+}
+New-Item -ItemType Directory -Force -Path $guideDstDir | Out-Null
+Copy-Item -LiteralPath $guideSrc -Destination $guideDst -Force
+Write-Host "Synced guide -> $guideDst"
+
 Set-Location (Join-Path $root 'android')
 & .\gradlew.bat $assembleTask --no-daemon
 if ($LASTEXITCODE -ne 0) { throw "gradle build failed" }

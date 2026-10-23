@@ -41,11 +41,17 @@ import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.PopupWindow;
 import android.widget.ScrollView;
+import android.widget.TableLayout;
+import android.widget.TableRow;
 import android.widget.TextView;
 import android.widget.Toast;
 
+import java.io.BufferedReader;
 import java.io.File;
+import java.io.InputStream;
+import java.io.InputStreamReader;
 import java.lang.reflect.Method;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.attribute.BasicFileAttributes;
 import java.text.Collator;
@@ -64,10 +70,14 @@ public class LauncherActivity extends Activity {
     private static final int MODE_LOCAL = 0;
     private static final int MODE_SMB = 1;
     private static final int MODE_FAV = 2;
+    private static final int MODE_ABOUT = 3;
     private static final int ICON_LOCAL = 0;
     private static final int ICON_SMB = 1;
     private static final int ICON_FAV = 2;
     private static final int ICON_USB = 3;
+    private static final int ICON_ABOUT = 4;
+    /** Packaged copy of repo-root {@code 软件使用说明.md}. */
+    private static final String USER_GUIDE_ASSET = "user_guide.md";
     /** Favorites: root shows 视频/照片 folders; then each folder's list. */
     private static final int FAV_ROOT = 0;
     private static final int FAV_VIDEOS = 1;
@@ -108,8 +118,11 @@ public class LauncherActivity extends Activity {
     private Button mTabLocal;
     private Button mTabSmb;
     private Button mTabFav;
+    private Button mTabAbout;
     private LinearLayout mUsbTabsHost;
     private final List<Button> mUsbButtons = new ArrayList<>();
+    private Button mUpBtn;
+    private Button mRefreshBtn;
     private Button mAddHostBtn;
     private Button mSortBtn;
     private Button mSelectBtn;
@@ -173,6 +186,7 @@ public class LauncherActivity extends Activity {
         mTabLocal = makeSideNav("本地视频", ICON_LOCAL, true);
         mTabSmb = makeSideNav("SMB", ICON_SMB, false);
         mTabFav = makeSideNav("我的收藏", ICON_FAV, false);
+        mTabAbout = makeSideNav("关于", ICON_ABOUT, false);
         mUsbTabsHost = new LinearLayout(this);
         mUsbTabsHost.setOrientation(LinearLayout.VERTICAL);
         mUsbTabsHost.setGravity(Gravity.CENTER_HORIZONTAL);
@@ -181,7 +195,8 @@ public class LauncherActivity extends Activity {
         navLp.bottomMargin = dp(8);
         mTabLocal.setLayoutParams(navLp);
         mTabSmb.setLayoutParams(navLp);
-        mTabFav.setLayoutParams(new LinearLayout.LayoutParams(
+        mTabFav.setLayoutParams(navLp);
+        mTabAbout.setLayoutParams(new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         mTabLocal.setOnClickListener(v -> {
             File primary = primaryStorage();
@@ -193,11 +208,13 @@ public class LauncherActivity extends Activity {
         });
         mTabSmb.setOnClickListener(v -> setMode(MODE_SMB));
         mTabFav.setOnClickListener(v -> setMode(MODE_FAV));
+        mTabAbout.setOnClickListener(v -> setMode(MODE_ABOUT));
         side.addView(mTabLocal);
         side.addView(mTabSmb);
         side.addView(mUsbTabsHost, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         side.addView(mTabFav);
+        side.addView(mTabAbout);
         ScrollView sideScroll = new ScrollView(this);
         sideScroll.setFillViewport(true);
         sideScroll.setVerticalScrollBarEnabled(false);
@@ -220,11 +237,11 @@ public class LauncherActivity extends Activity {
         pathRow.setOrientation(LinearLayout.HORIZONTAL);
         pathRow.setGravity(Gravity.CENTER_VERTICAL);
 
-        Button up = makeButton("上级", 0xFF3C4043);
-        compactToolbarButton(up);
-        up.setLayoutParams(toolbarButtonLp(false));
-        up.setOnClickListener(v -> goUp());
-        pathRow.addView(up);
+        mUpBtn = makeButton("上级", 0xFF3C4043);
+        compactToolbarButton(mUpBtn);
+        mUpBtn.setLayoutParams(toolbarButtonLp(false));
+        mUpBtn.setOnClickListener(v -> goUp());
+        pathRow.addView(mUpBtn);
 
         mPathView = new TextView(this);
         mPathView.setTextColor(0xFFE8EAED);
@@ -240,11 +257,11 @@ public class LauncherActivity extends Activity {
         mSortBtn.setOnClickListener(v -> showSortMenu(v));
         pathRow.addView(mSortBtn);
 
-        Button refresh = makeButton("刷新", 0xFF1A73E8);
-        compactToolbarButton(refresh);
-        refresh.setLayoutParams(toolbarButtonLp(true));
-        refresh.setOnClickListener(v -> reload());
-        pathRow.addView(refresh);
+        mRefreshBtn = makeButton("刷新", 0xFF1A73E8);
+        compactToolbarButton(mRefreshBtn);
+        mRefreshBtn.setLayoutParams(toolbarButtonLp(true));
+        mRefreshBtn.setOnClickListener(v -> reload());
+        pathRow.addView(mRefreshBtn);
 
         mSelectBtn = makeButton("选择", 0xFF3C4043);
         compactToolbarButton(mSelectBtn);
@@ -390,6 +407,14 @@ public class LauncherActivity extends Activity {
                     canvas.drawRect(w * 0.38f, h * 0.10f, w * 0.62f, h * 0.32f, paint);
                     paint.setStyle(Paint.Style.FILL);
                     canvas.drawCircle(w * 0.50f, h * 0.58f, w * 0.07f, paint);
+                } else if (kind == ICON_ABOUT) {
+                    // Info circle with "i".
+                    paint.setStyle(Paint.Style.STROKE);
+                    canvas.drawCircle(w * 0.50f, h * 0.50f, w * 0.36f, paint);
+                    paint.setStyle(Paint.Style.FILL);
+                    canvas.drawCircle(w * 0.50f, h * 0.32f, w * 0.07f, paint);
+                    canvas.drawRoundRect(w * 0.43f, h * 0.42f, w * 0.57f, h * 0.72f,
+                            w * 0.06f, w * 0.06f, paint);
                 } else {
                     float ax = w * 0.26f, ay = h * 0.30f;
                     float bx = w * 0.74f, by = h * 0.30f;
@@ -487,7 +512,10 @@ public class LauncherActivity extends Activity {
         } else {
             SmbNetwork.clearProcessBind(this);
         }
-        saveBrowseState();
+        // About is not a folder location — keep last browse path on disk.
+        if (mode != MODE_ABOUT) {
+            saveBrowseState();
+        }
         reload();
     }
 
@@ -496,6 +524,7 @@ public class LauncherActivity extends Activity {
         styleTab(mTabLocal, onPrimary);
         styleTab(mTabSmb, mMode == MODE_SMB);
         styleTab(mTabFav, mMode == MODE_FAV);
+        styleTab(mTabAbout, mMode == MODE_ABOUT);
         for (Button b : mUsbButtons) {
             Object tag = b.getTag();
             boolean on = false;
@@ -504,7 +533,25 @@ public class LauncherActivity extends Activity {
             }
             styleTab(b, on);
         }
-        mAddHostBtn.setVisibility(mMode == MODE_SMB && mSmbHost == null ? View.VISIBLE : View.GONE);
+        updateBrowseChrome();
+    }
+
+    /** Toolbar buttons that only apply while browsing folders. */
+    private void updateBrowseChrome() {
+        boolean about = mMode == MODE_ABOUT;
+        int browseVis = about ? View.GONE : View.VISIBLE;
+        if (mUpBtn != null) mUpBtn.setVisibility(browseVis);
+        if (mRefreshBtn != null) mRefreshBtn.setVisibility(browseVis);
+        if (mSortBtn != null) mSortBtn.setVisibility(browseVis);
+        if (mAddHostBtn != null) {
+            mAddHostBtn.setVisibility(!about && mMode == MODE_SMB && mSmbHost == null
+                    ? View.VISIBLE : View.GONE);
+        }
+        if (about) {
+            if (mSelectBtn != null) mSelectBtn.setVisibility(View.GONE);
+            if (mDeleteBtn != null) mDeleteBtn.setVisibility(View.GONE);
+            if (mCancelSelectBtn != null) mCancelSelectBtn.setVisibility(View.GONE);
+        }
     }
 
     private void styleTab(Button b, boolean on) {
@@ -512,6 +559,205 @@ public class LauncherActivity extends Activity {
         bg.setColor(on ? 0xFF1A73E8 : 0xFF2A2A36);
         bg.setCornerRadius(dp(10));
         b.setBackground(bg);
+    }
+
+    /** Render packaged {@link #USER_GUIDE_ASSET} into the right-hand browse pane. */
+    private void showAboutGuide() {
+        String md = loadAssetText(USER_GUIDE_ASSET);
+        String ver = "?";
+        try {
+            ver = getPackageManager().getPackageInfo(getPackageName(), 0).versionName;
+        } catch (Exception ignored) {
+        }
+        mPathView.setText("关于 / 使用说明");
+        mStatus.setText("OSV VR Player  v" + ver);
+        mFileList.removeAllViews();
+        if (md == null || md.trim().isEmpty()) {
+            TextView err = guideTextView("无法加载使用说明", 13, false);
+            err.setTextColor(0xFFFF8A80);
+            mFileList.addView(err);
+            return;
+        }
+        appendGuideViews(mFileList, md);
+        updateManageButtons();
+    }
+
+    private String loadAssetText(String assetName) {
+        try (InputStream in = getAssets().open(assetName);
+             BufferedReader reader = new BufferedReader(
+                     new InputStreamReader(in, StandardCharsets.UTF_8))) {
+            StringBuilder sb = new StringBuilder();
+            String line;
+            while ((line = reader.readLine()) != null) {
+                sb.append(line).append('\n');
+            }
+            return sb.toString();
+        } catch (Exception e) {
+            android.util.Log.w("OsvLauncher", "load asset " + assetName + ": " + e.getMessage());
+            return null;
+        }
+    }
+
+    /** Build headings / paragraphs / real tables into {@code parent}. */
+    private void appendGuideViews(LinearLayout parent, String md) {
+        String[] lines = md.replace("\r\n", "\n").replace('\r', '\n').split("\n", -1);
+        List<String> tableRows = new ArrayList<>();
+        for (String raw : lines) {
+            String line = raw;
+            if (line.startsWith("```")) continue;
+            if (isMarkdownTableRow(line)) {
+                tableRows.add(line);
+                continue;
+            }
+            flushGuideTable(parent, tableRows);
+            if (line.trim().equals("---")) {
+                View rule = new View(this);
+                rule.setBackgroundColor(0xFF2A2A36);
+                LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, dp(1));
+                lp.topMargin = dp(10);
+                lp.bottomMargin = dp(10);
+                parent.addView(rule, lp);
+                continue;
+            }
+            if (line.trim().isEmpty()) {
+                View spacer = new View(this);
+                parent.addView(spacer, new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, dp(8)));
+                continue;
+            }
+            int heading = 0;
+            String text = line;
+            if (text.startsWith("### ")) {
+                heading = 3;
+                text = text.substring(4);
+            } else if (text.startsWith("## ")) {
+                heading = 2;
+                text = text.substring(3);
+            } else if (text.startsWith("# ")) {
+                heading = 1;
+                text = text.substring(2);
+            } else if (text.startsWith("- ")) {
+                text = "•  " + text.substring(2);
+            }
+            text = text.replace("**", "");
+            if (heading == 1) {
+                parent.addView(guideTextView(text, 18, true));
+            } else if (heading == 2) {
+                TextView tv = guideTextView(text, 15, true);
+                LinearLayout.LayoutParams lp = (LinearLayout.LayoutParams) tv.getLayoutParams();
+                lp.topMargin = dp(14);
+                parent.addView(tv);
+            } else if (heading == 3) {
+                TextView tv = guideTextView(text, 14, true);
+                LinearLayout.LayoutParams lp = (LinearLayout.LayoutParams) tv.getLayoutParams();
+                lp.topMargin = dp(10);
+                parent.addView(tv);
+            } else {
+                parent.addView(guideTextView(text, 13, false));
+            }
+        }
+        flushGuideTable(parent, tableRows);
+    }
+
+    private TextView guideTextView(String text, int sp, boolean bold) {
+        TextView tv = new TextView(this);
+        tv.setText(text);
+        tv.setTextColor(0xFFE8EAED);
+        tv.setTextSize(sp);
+        if (bold) tv.setTypeface(Typeface.DEFAULT_BOLD);
+        tv.setLineSpacing(dp(2), 1.12f);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.bottomMargin = dp(4);
+        tv.setLayoutParams(lp);
+        return tv;
+    }
+
+    private static boolean isMarkdownTableRow(String line) {
+        String t = line.trim();
+        return t.startsWith("|") && t.indexOf('|', 1) > 0;
+    }
+
+    private static boolean isMarkdownTableSeparator(String line) {
+        String t = line.trim();
+        if (!t.startsWith("|")) return false;
+        for (int i = 0; i < t.length(); i++) {
+            char c = t.charAt(i);
+            if (c != '|' && c != '-' && c != ':' && c != ' ') return false;
+        }
+        return t.contains("-");
+    }
+
+    private static List<String> splitMarkdownTableCells(String line) {
+        String t = line.trim();
+        if (t.startsWith("|")) t = t.substring(1);
+        if (t.endsWith("|")) t = t.substring(0, t.length() - 1);
+        String[] parts = t.split("\\|", -1);
+        List<String> cells = new ArrayList<>();
+        for (String p : parts) {
+            cells.add(p.trim().replace("**", ""));
+        }
+        return cells;
+    }
+
+    private void flushGuideTable(LinearLayout parent, List<String> rawRows) {
+        if (rawRows.isEmpty()) return;
+        List<List<String>> rows = new ArrayList<>();
+        int colCount = 0;
+        for (String raw : rawRows) {
+            if (isMarkdownTableSeparator(raw)) continue;
+            List<String> cells = splitMarkdownTableCells(raw);
+            if (cells.isEmpty()) continue;
+            rows.add(cells);
+            colCount = Math.max(colCount, cells.size());
+        }
+        rawRows.clear();
+        if (rows.isEmpty() || colCount <= 0) return;
+
+        TableLayout table = new TableLayout(this);
+        table.setStretchAllColumns(true);
+        table.setShrinkAllColumns(true);
+        GradientDrawable tableBg = new GradientDrawable();
+        tableBg.setColor(0xFF1A1A24);
+        tableBg.setCornerRadius(dp(8));
+        tableBg.setStroke(dp(1), 0xFF2A2A36);
+        table.setBackground(tableBg);
+        table.setPadding(dp(2), dp(2), dp(2), dp(2));
+        LinearLayout.LayoutParams tableLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        tableLp.topMargin = dp(6);
+        tableLp.bottomMargin = dp(12);
+
+        for (int r = 0; r < rows.size(); r++) {
+            List<String> cells = rows.get(r);
+            TableRow tr = new TableRow(this);
+            boolean header = (r == 0);
+            for (int c = 0; c < colCount; c++) {
+                String cell = c < cells.size() ? cells.get(c) : "";
+                TextView tv = new TextView(this);
+                tv.setText(cell);
+                tv.setTextColor(header ? 0xFF8AB4F8 : 0xFFE8EAED);
+                tv.setTextSize(12);
+                if (header) tv.setTypeface(Typeface.DEFAULT_BOLD);
+                tv.setPadding(dp(10), dp(8), dp(10), dp(8));
+                // First column narrower for label / action tables.
+                float weight = (colCount == 2 && c == 0) ? 0.9f : 1.2f;
+                TableRow.LayoutParams cellLp = new TableRow.LayoutParams(
+                        0, ViewGroup.LayoutParams.WRAP_CONTENT, weight);
+                if (c > 0) {
+                    cellLp.leftMargin = dp(1);
+                }
+                tr.addView(tv, cellLp);
+            }
+            if (header) {
+                tr.setBackgroundColor(0xFF222230);
+            } else if (r % 2 == 0) {
+                tr.setBackgroundColor(0xFF16161E);
+            }
+            table.addView(tr);
+        }
+        parent.addView(table, tableLp);
     }
 
     private int dp(int v) {
@@ -1085,7 +1331,9 @@ public class LauncherActivity extends Activity {
     }
 
     private void reload() {
-        if (mMode == MODE_FAV) {
+        if (mMode == MODE_ABOUT) {
+            showAboutGuide();
+        } else if (mMode == MODE_FAV) {
             loadFavorites();
         } else if (mMode == MODE_LOCAL) {
             loadLocal();
@@ -2131,6 +2379,12 @@ public class LauncherActivity extends Activity {
 
     private void updateManageButtons() {
         if (mSelectBtn == null || mDeleteBtn == null || mCancelSelectBtn == null) return;
+        if (mMode == MODE_ABOUT) {
+            mSelectBtn.setVisibility(View.GONE);
+            mDeleteBtn.setVisibility(View.GONE);
+            mCancelSelectBtn.setVisibility(View.GONE);
+            return;
+        }
         boolean canManage = hasDeletableEntries();
         if (mSelecting) {
             mSelectBtn.setVisibility(View.GONE);
