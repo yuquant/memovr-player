@@ -310,10 +310,12 @@ public class LauncherActivity extends Activity {
             mStatus.setText(L.openingSelected());
         }
 
-        if (needStoragePermission()) {
-            requestPermissions(new String[]{Manifest.permission.READ_EXTERNAL_STORAGE}, REQ_PERM);
-        } else if (needManageStoragePermission()) {
+        // Android 11+: prefer all-files access (covers .osv / mp4 / jpg browse+delete).
+        // Older APIs: legacy READ_EXTERNAL_STORAGE (manifest maxSdkVersion=32).
+        if (needManageStoragePermission()) {
             promptManageStorage();
+        } else if (needStoragePermission()) {
+            requestPermissions(new String[]{Manifest.permission.READ_EXTERNAL_STORAGE}, REQ_PERM);
         } else {
             onReady();
         }
@@ -526,7 +528,8 @@ public class LauncherActivity extends Activity {
             mFavSection = FAV_ROOT;
         }
         updateSideTabs();
-        if (mode == MODE_SMB) {
+        // Favorites may include SMB paths; bind Wi‑Fi before browse/play (same as SMB tab).
+        if (mode == MODE_SMB || mode == MODE_FAV) {
             // Avoid VPN default route so LAN SMB is reachable
             SmbNetwork.bindProcessToWifi(this);
         } else {
@@ -1101,12 +1104,16 @@ public class LauncherActivity extends Activity {
         }
         refreshUsbSideNav();
         updateSideTabs();
-        if (mMode == MODE_SMB) {
+        if (mMode == MODE_SMB || mMode == MODE_FAV) {
             SmbNetwork.bindProcessToWifi(this);
         }
     }
 
+    /** Pre-Android 11 only; Android 11+ uses {@link #needManageStoragePermission()}. */
     private boolean needStoragePermission() {
+        if (Build.VERSION.SDK_INT >= 30) {
+            return false;
+        }
         if (Build.VERSION.SDK_INT >= 23) {
             return checkSelfPermission(Manifest.permission.READ_EXTERNAL_STORAGE)
                     != PackageManager.PERMISSION_GRANTED;
@@ -1114,7 +1121,10 @@ public class LauncherActivity extends Activity {
         return false;
     }
 
-    /** Quest / Android 11+: .osv is not a MediaStore type; needs all-files access. */
+    /**
+     * Android 11+: all-files access for arbitrary folders, USB, non-MediaStore .osv,
+     * and local delete. Required for current local browse/play behavior.
+     */
     private boolean needManageStoragePermission() {
         if (Build.VERSION.SDK_INT >= 30) {
             return !Environment.isExternalStorageManager();
@@ -2803,6 +2813,10 @@ public class LauncherActivity extends Activity {
         VrActivity.videoKey = entry.prefsKey();
         // Stop gallery thumb SMB so the play stream keeps the link.
         if (mThumbs != null) mThumbs.pauseForPlayback();
+        // Favorites / cold start: SMB probe+stream need Wi‑Fi bind even if SMB tab never opened.
+        if (entry.smb) {
+            SmbNetwork.bindProcessToWifi(this);
+        }
         if (entry.isPhoto()) {
             VrActivity.videoMode = resolveJpegMode(entry);
             startVr(entry.name, -1);
