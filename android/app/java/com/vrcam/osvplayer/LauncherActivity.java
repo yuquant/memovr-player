@@ -51,6 +51,7 @@ import android.widget.Toast;
 
 import java.io.BufferedReader;
 import java.io.File;
+import java.io.IOException;
 import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.lang.reflect.Method;
@@ -528,10 +529,13 @@ public class LauncherActivity extends Activity {
             mFavSection = FAV_ROOT;
         }
         updateSideTabs();
-        // Favorites may include SMB paths; bind Wi‑Fi before browse/play (same as SMB tab).
+        // Favorites may include SMB paths; bind Wi‑Fi and reconnect if needed
+        // (favorite keys store share/path only — session is not kept across cold start).
         if (mode == MODE_SMB || mode == MODE_FAV) {
-            // Avoid VPN default route so LAN SMB is reachable
             SmbNetwork.bindProcessToWifi(this);
+            if (mode == MODE_FAV) {
+                prefetchSmbForFavorites();
+            }
         } else {
             SmbNetwork.clearProcessBind(this);
         }
@@ -1106,6 +1110,9 @@ public class LauncherActivity extends Activity {
         updateSideTabs();
         if (mMode == MODE_SMB || mMode == MODE_FAV) {
             SmbNetwork.bindProcessToWifi(this);
+            if (mMode == MODE_FAV) {
+                prefetchSmbForFavorites();
+            }
         }
     }
 
@@ -1642,9 +1649,91 @@ public class LauncherActivity extends Activity {
         mPathView.setText(wantVideo ? L.favPathVideos() : L.favPathPhotos());
         mStatus.setText(L.loadingFav());
         mIo.execute(() -> {
+            // Thumbs / open need an SMB session; reconnect before listing when possible.
+            try {
+                ensureSmbConnected(preferredHostForFavorites());
+            } catch (Exception e) {
+                android.util.Log.w("OsvSmb", "fav smb prefetch: " + e.getMessage());
+            }
             List<BrowserEntry> entries = listFavoriteEntries(wantVideo);
             runOnUiThread(() -> showEntries(entries, L.favCount(wantVideo, entries.size())));
         });
+    }
+
+    /** Background reconnect when opening the Favorites tab (no UI block). */
+    private void prefetchSmbForFavorites() {
+        mIo.execute(() -> {
+            try {
+                ensureSmbConnected(preferredHostForFavorites());
+            } catch (Exception e) {
+                android.util.Log.w("OsvSmb", "fav tab smb: " + e.getMessage());
+            }
+        });
+    }
+
+    /** Best-effort host for favorite SMB items (stored smbHost → last/browse → remembered). */
+    private String preferredHostForFavorites() {
+        for (VideoPrefs.FavItem item : VideoPrefs.listFavorites(this)) {
+            if (item.smb && item.smbHost != null && !item.smbHost.isEmpty()) {
+                return item.smbHost;
+            }
+        }
+        SharedPreferences sp = getPrefs();
+        String last = sp.getString("smb_last_host", "");
+        if (last != null && !last.trim().isEmpty()) return last.trim();
+        String browse = sp.getString("browse_smb_host", "");
+        if (browse != null && !browse.trim().isEmpty()) return browse.trim();
+        if (mSmbHost != null && !mSmbHost.isEmpty()) return mSmbHost;
+        List<String> remembered = SmbDiscovery.rememberedHosts(sp);
+        return remembered.isEmpty() ? null : remembered.get(0);
+    }
+
+    /**
+     * Bind Wi‑Fi and ensure {@link SmbRepository} is logged in.
+     * Favorites store {@code share/path} only; without this, cold-start play hits「未连接 SMB」.
+     */
+    private void ensureSmbConnected(String preferredHost) throws IOException {
+        SmbNetwork.bindProcessToWifi(this);
+        SmbRepository repo = SmbRepository.get();
+        SharedPreferences sp = getPrefs();
+        if (repo.isConnected()) {
+            String cur = repo.getHost();
+            if (preferredHost == null || preferredHost.isEmpty()
+                    || preferredHost.equalsIgnoreCase(cur)) {
+                return;
+            }
+        }
+        LinkedHashSet<String> candidates = new LinkedHashSet<>();
+        if (preferredHost != null && !preferredHost.trim().isEmpty()) {
+            candidates.add(preferredHost.trim());
+        }
+        if (mSmbHost != null && !mSmbHost.isEmpty()) candidates.add(mSmbHost);
+        String last = sp.getString("smb_last_host", "");
+        if (last != null && !last.trim().isEmpty()) candidates.add(last.trim());
+        String browse = sp.getString("browse_smb_host", "");
+        if (browse != null && !browse.trim().isEmpty()) candidates.add(browse.trim());
+        candidates.addAll(SmbDiscovery.rememberedHosts(sp));
+
+        IOException lastErr = null;
+        for (String host : candidates) {
+            if (!SmbCredentials.has(sp, host)) continue;
+            try {
+                if (repo.isConnected() && host.equalsIgnoreCase(repo.getHost())) {
+                    return;
+                }
+                android.util.Log.i("OsvSmb", "ensureSmbConnected → " + host);
+                repo.connect(host,
+                        SmbCredentials.user(sp, host),
+                        SmbCredentials.pass(sp, host), "");
+                SmbCredentials.markUsed(sp, host);
+                return;
+            } catch (IOException e) {
+                lastErr = e;
+                android.util.Log.w("OsvSmb", "ensure connect " + host + ": " + e.getMessage());
+            }
+        }
+        if (lastErr != null) throw lastErr;
+        throw new IOException("未连接 SMB（无已保存的主机凭据）");
     }
 
     private List<BrowserEntry> listFavoriteEntries(boolean videos) {
@@ -2366,7 +2455,7 @@ public class LauncherActivity extends Activity {
             }
             // Heart (top-left) + overflow ⋮ (top-right); hidden while multi-selecting.
             if (!mSelecting) {
-                addFavoriteHeart(thumbWrap, prefsKey);
+                addFavoriteHeart(thumbWrap, entry, prefsKey);
                 addOverflowMenuButton(thumbWrap, entry);
             }
             cell.addView(thumbWrap);
@@ -2476,7 +2565,7 @@ public class LauncherActivity extends Activity {
     }
 
     /** Outline / filled heart on media thumbs; same path size for both states. */
-    private void addFavoriteHeart(FrameLayout thumbWrap, String prefsKey) {
+    private void addFavoriteHeart(FrameLayout thumbWrap, BrowserEntry entry, String prefsKey) {
         ImageView fav = new ImageView(this);
         int size = dp(22);
         boolean isFav = VideoPrefs.isFavorite(this, prefsKey);
@@ -2487,7 +2576,14 @@ public class LauncherActivity extends Activity {
         favLp.setMargins(dp(0), dp(0), 0, 0);
         fav.setLayoutParams(favLp);
         fav.setOnClickListener(v -> {
-            boolean now = VideoPrefs.toggleFavorite(this, prefsKey);
+            String host = null;
+            if (entry != null && entry.smb) {
+                host = mSmbHost;
+                if (host == null || host.isEmpty()) {
+                    host = SmbRepository.get().getHost();
+                }
+            }
+            boolean now = VideoPrefs.toggleFavorite(this, prefsKey, host);
             fav.setImageDrawable(heartDrawable(now));
             // Drop from favorites list immediately when unfavorited here.
             if (mMode == MODE_FAV && mFavSection != FAV_ROOT && !now) {
@@ -2813,11 +2909,35 @@ public class LauncherActivity extends Activity {
         VrActivity.videoKey = entry.prefsKey();
         // Stop gallery thumb SMB so the play stream keeps the link.
         if (mThumbs != null) mThumbs.pauseForPlayback();
-        // Favorites / cold start: SMB probe+stream need Wi‑Fi bind even if SMB tab never opened.
-        if (entry.smb) {
-            SmbNetwork.bindProcessToWifi(this);
-        }
         if (entry.isPhoto()) {
+            if (entry.smb) {
+                mStatus.setText(L.restoringSmb());
+                mIo.execute(() -> {
+                    try {
+                        String host = smbHostForEntry(entry);
+                        ensureSmbConnected(host);
+                        if (host == null || host.isEmpty()) {
+                            host = SmbRepository.get().getHost();
+                        }
+                        if (host != null && !host.isEmpty()) {
+                            VideoPrefs.setSmbHost(this, entry.prefsKey(), host);
+                        }
+                        final String mode = resolveJpegMode(entry);
+                        runOnUiThread(() -> {
+                            VrActivity.videoMode = mode;
+                            startVr(entry.name, -1);
+                        });
+                    } catch (Exception e) {
+                        android.util.Log.e("OsvSmb", "fav photo smb failed", e);
+                        runOnUiThread(() -> {
+                            if (mThumbs != null) mThumbs.resumeAfterPlayback();
+                            mStatus.setText(L.smbPlayFailed(e.getMessage()));
+                            Toast.makeText(this, L.cannotPlay(e.getMessage()), Toast.LENGTH_LONG).show();
+                        });
+                    }
+                });
+                return;
+            }
             VrActivity.videoMode = resolveJpegMode(entry);
             startVr(entry.name, -1);
             return;
@@ -2840,10 +2960,35 @@ public class LauncherActivity extends Activity {
         mStatus.setText(L.openingSmbStream(!SmbPlayCache.ENABLED));
         mIo.execute(() -> {
             try {
-                final String mode = resolveMp4OrOsvMode(entry);
+                String host = smbHostForEntry(entry);
+                ensureSmbConnected(host);
+                if (host == null || host.isEmpty()) {
+                    host = SmbRepository.get().getHost();
+                }
+                if (host != null && !host.isEmpty()) {
+                    VideoPrefs.setSmbHost(this, entry.prefsKey(), host);
+                }
+                // Open stream first, then probe the play FD (MMR + moov) — same reliability
+                // as local. Pre-open detectModeSmb can miss kfix when a large tail read
+                // stalls and only returns the older half of the window.
                 final int fd = SmbStreamingSession.start(this, entry, mSmbCache);
+                String mode = entry.kind == BrowserEntry.Kind.OSV
+                        ? "190-FISHEYE"
+                        : Mp4Probe.detectModeFromPlayFd(fd);
+                if (entry.kind == BrowserEntry.Kind.MP4
+                        && (mode == null || Mp4Probe.MODE_2D.equals(mode))) {
+                    String viaSmb = Mp4Probe.detectModeSmb(entry.path);
+                    if (viaSmb != null && !Mp4Probe.MODE_2D.equals(viaSmb)) {
+                        mode = viaSmb;
+                    }
+                } else if (entry.kind != BrowserEntry.Kind.MP4
+                        && entry.kind != BrowserEntry.Kind.OSV) {
+                    mode = entry.videoMode();
+                }
+                android.util.Log.i("OsvSmb", "play mode=" + mode + " path=" + entry.path);
+                final String modeF = mode;
                 runOnUiThread(() -> {
-                    VrActivity.videoMode = mode;
+                    VrActivity.videoMode = modeF;
                     mStatus.setText(L.playing(entry.name));
                     playFd(entry.name, fd);
                 });
@@ -2857,6 +3002,15 @@ public class LauncherActivity extends Activity {
                 });
             }
         });
+    }
+
+    /** Host remembered on the prefs key, else current / last SMB host. */
+    private String smbHostForEntry(BrowserEntry entry) {
+        if (entry == null || !entry.smb) return null;
+        VideoPrefs.State s = VideoPrefs.load(this, entry.prefsKey());
+        if (s != null && s.smbHost != null && !s.smbHost.isEmpty()) return s.smbHost;
+        if (mSmbHost != null && !mSmbHost.isEmpty()) return mSmbHost;
+        return preferredHostForFavorites();
     }
 
     /** MP4: TB fisheye / ≈2:1 SBS ERP / else flat 2D. */

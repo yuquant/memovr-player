@@ -2701,16 +2701,24 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
         if (!m_options || width < 16 || height < 16) return;
         // Dual-fisheye .osv is identified by djmd / path — do not override from aspect.
         if (m_options->VideoMode == "190-FISHEYE") return;
-        // Kandao Q3U already tagged TB via kfix — keep even if size parse is odd.
-        if (m_options->VideoMode == "200-FISHEYE-TB") return;
 
         std::string want;
-        if (height == width * 2) {
+        // Match Mp4Probe: exact 2× or slight crop/pad around TB dual-fisheye.
+        const bool exactTb = (height == width * 2);
+        const float tbRatio = width > 0 ? (height / (float)width) : 0.f;
+        const bool approxTb = exactTb || (tbRatio >= 1.90f && tbRatio <= 2.10f);
+        if (approxTb) {
             want = "200-FISHEYE-TB";
         } else if (IsApproxSbsErpAspect(width, height)) {
             want = "SBS-ERP-VR180";
         } else {
             want = "2D";
+        }
+        // Allow correcting a false TB tag (kfix left on Kandao "Output" SBS packs).
+        if (m_options->VideoMode == "200-FISHEYE-TB" && want == "200-FISHEYE-TB") return;
+        if (m_options->VideoMode == "200-FISHEYE-TB" && want != "SBS-ERP-VR180") {
+            // Odd size while tagged TB — keep TB (probe had kfix, decoder size quirky).
+            return;
         }
         if (m_options->VideoMode == want) return;
         Log::Write(Log::Level::Info,

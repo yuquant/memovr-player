@@ -31,6 +31,11 @@ public final class VideoPrefs {
         public boolean limitedExpand;
         /** Left/right eyes swapped for this file. */
         public boolean swapEyes;
+        /**
+         * SMB host used when this file was favorited / last played (IP or hostname).
+         * Favorite keys only store {@code share/path}, so host must live here for reconnect.
+         */
+        public String smbHost;
     }
 
     /** Parsed favorite prefs key for the Favorites browser. */
@@ -39,12 +44,19 @@ public final class VideoPrefs {
         public final String path;
         public final long size;
         public final String key;
+        /** May be empty for older favorites; caller should fall back to last SMB host. */
+        public final String smbHost;
 
         public FavItem(boolean smb, String path, long size, String key) {
+            this(smb, path, size, key, "");
+        }
+
+        public FavItem(boolean smb, String path, long size, String key, String smbHost) {
             this.smb = smb;
             this.path = path;
             this.size = size;
             this.key = key;
+            this.smbHost = smbHost != null ? smbHost : "";
         }
 
         public boolean isPhoto() {
@@ -86,6 +98,8 @@ public final class VideoPrefs {
             s.played = o.optBoolean("played", s.positionUs > 0);
             s.favorite = o.optBoolean("fav", false);
             s.swapEyes = o.optBoolean("swap", false);
+            String host = o.optString("smbHost", "");
+            s.smbHost = host != null && !host.isEmpty() ? host : null;
             s.hasColor = o.has("mode");
             if (s.hasColor) {
                 s.colorMode = o.optInt("mode", 1);
@@ -113,12 +127,34 @@ public final class VideoPrefs {
 
     /** Toggle favorite; creates a prefs entry if needed. Returns new favorite state. */
     public static boolean toggleFavorite(Context ctx, String key) {
+        return toggleFavorite(ctx, key, null);
+    }
+
+    /**
+     * @param smbHost when becoming a favorite for an SMB file, pass the current host
+     *                so Favorites can reconnect without visiting the SMB tab first.
+     */
+    public static boolean toggleFavorite(Context ctx, String key, String smbHost) {
         if (ctx == null || key == null || key.isEmpty()) return false;
         State s = load(ctx, key);
         if (s == null) s = new State();
         s.favorite = !s.favorite;
+        if (s.favorite && smbHost != null && !smbHost.trim().isEmpty()) {
+            s.smbHost = smbHost.trim();
+        }
         save(ctx, key, s);
         return s.favorite;
+    }
+
+    /** Remember which SMB host owns this media key (favorites / reconnect). */
+    public static void setSmbHost(Context ctx, String key, String smbHost) {
+        if (ctx == null || key == null || key.isEmpty()) return;
+        if (smbHost == null || smbHost.trim().isEmpty()) return;
+        State s = load(ctx, key);
+        if (s == null) s = new State();
+        if (smbHost.trim().equals(s.smbHost)) return;
+        s.smbHost = smbHost.trim();
+        save(ctx, key, s);
     }
 
     public static boolean isSwapEyes(Context ctx, String key) {
@@ -159,8 +195,10 @@ public final class VideoPrefs {
             try {
                 JSONObject o = new JSONObject((String) val);
                 if (!o.optBoolean("fav", false)) continue;
-                FavItem item = parseFavKey(key);
-                if (item != null) out.add(item);
+                FavItem base = parseFavKey(key);
+                if (base == null) continue;
+                String host = o.optString("smbHost", "");
+                out.add(new FavItem(base.smb, base.path, base.size, base.key, host));
             } catch (Exception ignored) {
             }
         }
@@ -250,6 +288,13 @@ public final class VideoPrefs {
             o.put("played", state.played);
             o.put("fav", state.favorite);
             o.put("swap", state.swapEyes);
+            String smbHost = state.smbHost;
+            if ((smbHost == null || smbHost.isEmpty()) && prev != null) {
+                smbHost = prev.smbHost;
+            }
+            if (smbHost != null && !smbHost.isEmpty()) {
+                o.put("smbHost", smbHost);
+            }
             if (state.hasColor) {
                 o.put("mode", state.colorMode);
                 o.put("exp", state.exposure);

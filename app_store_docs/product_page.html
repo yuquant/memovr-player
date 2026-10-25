@@ -1,0 +1,114 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>MemoVR — Immersive VR camera footage player</title>
+  <style>
+    :root {
+      --bg: #0b0d12;
+      --fg: #f2f4f8;
+      --muted: #9aa3b2;
+      --accent: #4d9fff;
+      --card: #151a24;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: "Segoe UI", system-ui, -apple-system, sans-serif;
+      background:
+        radial-gradient(1200px 600px at 20% -10%, #1a3a66 0%, transparent 55%),
+        radial-gradient(900px 500px at 100% 0%, #2a1a44 0%, transparent 50%),
+        var(--bg);
+      color: var(--fg);
+      line-height: 1.6;
+      min-height: 100vh;
+    }
+    .wrap { max-width: 40rem; margin: 0 auto; padding: 3.5rem 1.25rem 4rem; }
+    .brand { font-size: 2.75rem; font-weight: 700; letter-spacing: -0.03em; margin: 0 0 0.75rem; }
+    .brand span { background: linear-gradient(90deg, #5ec8ff, #7a6cff); -webkit-background-clip: text; background-clip: text; color: transparent; }
+    .tag { color: var(--muted); font-size: 1.05rem; margin: 0 0 1.75rem; max-width: 34rem; }
+    .cta { display: flex; flex-wrap: wrap; gap: 0.75rem; margin-bottom: 2.5rem; }
+    .cta a {
+      display: inline-block;
+      padding: 0.65rem 1.1rem;
+      border-radius: 0.5rem;
+      text-decoration: none;
+      font-weight: 600;
+      font-size: 0.95rem;
+    }
+    .cta .primary { background: var(--accent); color: #061018; }
+    .cta .ghost { border: 1px solid #334155; color: var(--fg); }
+    h2 { font-size: 1.1rem; margin: 2rem 0 0.75rem; }
+    ul { padding-left: 1.2rem; color: var(--muted); }
+    li { margin: 0.35rem 0; }
+    .box {
+      background: var(--card);
+      border: 1px solid #243044;
+      border-radius: 0.75rem;
+      padding: 1.1rem 1.2rem;
+      margin-top: 1.5rem;
+    }
+    .box p { margin: 0.4rem 0; color: var(--muted); font-size: 0.95rem; }
+    a { color: var(--accent); }
+    footer { margin-top: 2.5rem; color: var(--muted); font-size: 0.85rem; }
+    .lang { font-size: 0.9rem; margin-bottom: 1.5rem; }
+    .lang a { margin-right: 0.75rem; text-decoration: none; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <p class="lang"><a href="#en">English</a><a href="#zh">中文</a></p>
+
+    <div id="en">
+      <h1 class="brand">Memo<span>VR</span></h1>
+      <p class="tag">Immersive VR camera footage player for Meta Quest — browse and play your own media from on-device storage, USB, and LAN SMB.</p>
+      <div class="cta">
+        <a class="primary" href="privacy_policy.html">Privacy Policy</a>
+        <a class="ghost" href="#support-en">Support</a>
+        <a class="ghost" href="mailto:569721942@qq.com">Email</a>
+      </div>
+      <h2>Highlights</h2>
+      <ul>
+        <li>Local / USB / SMB browse &amp; play</li>
+        <li>SBS ERP VR180 (MP4 / JPG)</li>
+        <li>Selected camera originals (e.g. .osv, QooCam 3 Ultra) with real-time stabilization</li>
+        <li>Favorites, sorting, delete — no ads, no analytics SDKs</li>
+      </ul>
+      <div class="box" id="support-en">
+        <strong style="color:#fff">Support</strong>
+        <p>Email: <a href="mailto:569721942@qq.com">569721942@qq.com</a></p>
+        <p>Please include Quest model, app version, and a short description of the issue.</p>
+        <p>For SMB: same Wi‑Fi as the PC, correct credentials; enable share read/write if you need delete.</p>
+      </div>
+    </div>
+
+    <div id="zh" style="margin-top:3rem;padding-top:2rem;border-top:1px solid #243044;">
+      <h1 class="brand">Memo<span>VR</span></h1>
+      <p class="tag">面向 Meta Quest 的沉浸式 VR 相机素材播放器 —— 浏览并播放本机、USB 与局域网 SMB 中的自有媒体。</p>
+      <div class="cta">
+        <a class="primary" href="privacy_policy.html#zh">隐私政策</a>
+        <a class="ghost" href="#support-zh">支持</a>
+        <a class="ghost" href="mailto:569721942@qq.com">发邮件</a>
+      </div>
+      <h2>功能概览</h2>
+      <ul>
+        <li>本地 / USB / SMB 浏览与播放</li>
+        <li>SBS ERP VR180（MP4 / JPG）</li>
+        <li>部分相机原片（如 .osv、QooCam 3 Ultra）与实时防抖</li>
+        <li>收藏、排序、删除；无广告、无分析 SDK</li>
+      </ul>
+      <div class="box" id="support-zh">
+        <strong style="color:#fff">支持</strong>
+        <p>邮箱：<a href="mailto:569721942@qq.com">569721942@qq.com</a></p>
+        <p>请注明头显型号、应用版本与问题简述。</p>
+        <p>SMB：请确认与电脑同一 Wi‑Fi、账号正确；需要删除时请在电脑共享上开启读写。</p>
+      </div>
+    </div>
+
+    <footer>
+      Developer: yuyoujiutian (鱼游九天) · Host this folder over HTTPS and use it as Website / Support / Privacy URLs in Meta Dashboard.
+    </footer>
+  </div>
+</body>
+</html>

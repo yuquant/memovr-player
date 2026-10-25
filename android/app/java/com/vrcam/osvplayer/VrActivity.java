@@ -411,8 +411,12 @@ public class VrActivity extends NativeActivity {
     /** Called from native on double-trigger during playback. Returns new favorite state. */
     public boolean toggleFavorite() {
         if (videoKey == null || videoKey.isEmpty()) return false;
-        boolean fav = VideoPrefs.toggleFavorite(this, videoKey);
-        Log.i(TAG, "favorite=" + fav + " key=" + videoKey);
+        String host = null;
+        if (videoKey.startsWith("smb:")) {
+            host = SmbRepository.get().getHost();
+        }
+        boolean fav = VideoPrefs.toggleFavorite(this, videoKey, host);
+        Log.i(TAG, "favorite=" + fav + " key=" + videoKey + " host=" + host);
         return fav;
     }
 

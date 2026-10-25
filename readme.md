@@ -2,6 +2,7 @@
 直接打开各类VR相机，如dji osmo 360魔改版，qoocam 3 ultra等原始视频和jpeg照片并能正常播放，支持网络共享
 
 ## TODO
+- 支持png图片
 - 支持pico
 - 增加360视频支持
 - 增加校准支持
@@ -15,6 +16,9 @@
 
 
 ## 版本更新记录
+- 1.28.1
+收藏进 SMB 会用已存凭据自动重连，并记住 smbHost。SMB 上 Kandao `*_Output`（7680×3840）按尺寸判为 SBS ERP，不再被残留 kfix 误标为上下鱼眼；原片 3840×7680 仍为 TB。应用图标、headtracking version、OpenXR 应用名 MemoVR；补充上架文档。
+
 - 1.28.0
 Quest 构建 compileSdk/targetSdk 升至 34；收敛存储权限（保留全盘访问，去掉多余媒体/写权限）。修复冷启动进收藏时 SMB 文件无法打开（进入收藏即绑定 Wi‑Fi）。
 

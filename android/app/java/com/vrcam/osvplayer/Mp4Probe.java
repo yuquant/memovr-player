@@ -37,6 +37,9 @@ public final class Mp4Probe {
      */
     private static final float SBS_RATIO_MIN = 1.85f;
     private static final float SBS_RATIO_MAX = 2.20f;
+    /** Height/width for top-bottom dual fisheye (nominal 2.0). Allow encoder crop/pad. */
+    private static final float TB_RATIO_MIN = 1.90f;
+    private static final float TB_RATIO_MAX = 2.10f;
 
     private Mp4Probe() {}
 
@@ -181,7 +184,11 @@ public final class Mp4Probe {
         }
     }
 
-    /** SMB: read file tail for kfix / dimensions (moov typically at end). */
+    /**
+     * SMB: probe moov/kfix near EOF. Prefer small end-window reads first —
+     * a single 3MB read that stalls mid-way used to return the *older* half of
+     * the window and miss kfix (which sits ~100KB before EOF on Q3U originals).
+     */
     public static String detectModeSmb(String smbPath) {
         if (smbPath == null || smbPath.isEmpty()) return MODE_2D;
         LocalRangeProxy.ContentSource src = null;
@@ -189,22 +196,21 @@ public final class Mp4Probe {
             src = SmbRepository.get().openContentSource(smbPath, false);
             long len = src.length();
             if (len < 32) return MODE_2D;
-            int take = (int) Math.min(len, 3L * 1024 * 1024);
-            byte[] buf = new byte[take];
-            long off = len - take;
-            int n = 0;
-            while (n < take) {
-                int r = src.readAt(off + n, buf, n, take - n);
-                if (r <= 0) break;
-                n += r;
+            // 1) Last 768KB — covers typical Q3U moov+kfix without a huge pull.
+            String mode = detectFromSmbTail(src, len, 768 * 1024);
+            if (!MODE_2D.equals(mode)) return mode;
+            // 2) Last 3MB if the short window missed boxes.
+            if (len > 768 * 1024) {
+                mode = detectFromSmbTail(src, len, 3 * 1024 * 1024);
+                if (!MODE_2D.equals(mode)) return mode;
             }
-            if (n <= 0) return MODE_2D;
-            if (n < buf.length) {
-                byte[] slim = new byte[n];
-                System.arraycopy(buf, 0, slim, 0, n);
-                buf = slim;
+            // 3) File head (moov-at-start remuxes).
+            int head = (int) Math.min(len, 512 * 1024);
+            byte[] hbuf = readSmbRangeExact(src, 0L, head);
+            if (hbuf != null && hbuf.length > 0) {
+                return detectFromBytes(hbuf, null);
             }
-            return detectFromBytes(buf, null);
+            return MODE_2D;
         } catch (Exception e) {
             Log.w(TAG, "detect smb failed: " + e.getMessage());
             return MODE_2D;
@@ -212,6 +218,86 @@ public final class Mp4Probe {
             if (src != null) {
                 try {
                     src.close();
+                } catch (Exception ignored) {
+                }
+            }
+        }
+    }
+
+    private static String detectFromSmbTail(LocalRangeProxy.ContentSource src, long len, int want)
+            throws Exception {
+        int take = (int) Math.min(len, (long) want);
+        byte[] tail = readSmbRangeExact(src, len - take, take);
+        if (tail == null || tail.length == 0) return MODE_2D;
+        Log.i(TAG, "smb tail probe got=" + tail.length + "/" + take + " eofOff=" + (len - take));
+        return detectFromBytes(tail, null);
+    }
+
+    /**
+     * Read {@code want} bytes starting at {@code offset}. Uses small SMB chunks from the
+     * end of the span backward-friendly: fill low indices first but require near-full
+     * length — if the pipe stalls, prefer what we have only when it still includes EOF
+     * (caller passes offset=len-take so incomplete reads drop the oldest bytes).
+     */
+    private static byte[] readSmbRangeExact(LocalRangeProxy.ContentSource src, long offset, int want)
+            throws Exception {
+        if (src == null || want <= 0) return null;
+        byte[] buf = new byte[want];
+        int n = 0;
+        // Cap each SMB read — large single reads often stall; 256KB matches play pipe habits.
+        final int step = 256 * 1024;
+        while (n < want) {
+            int need = Math.min(step, want - n);
+            int r = src.readAt(offset + n, buf, n, need);
+            if (r <= 0) break;
+            n += r;
+        }
+        if (n <= 0) return null;
+        if (n == want) return buf;
+        // Partial: keep the *end* of the requested span (nearer EOF when offset=len-want).
+        int keep = n;
+        byte[] slim = new byte[keep];
+        // Bytes [0,n) are the start of the span (farther from EOF). Drop them; we failed
+        // to reach EOF. Re-read the true EOF window instead.
+        int eofWant = Math.min(want, Math.max(keep, 256 * 1024));
+        long eofOff = offset + want - eofWant;
+        if (eofOff < offset) eofOff = offset;
+        int got = 0;
+        byte[] eof = new byte[eofWant];
+        while (got < eofWant) {
+            int need = Math.min(step, eofWant - got);
+            int r = src.readAt(eofOff + got, eof, got, need);
+            if (r <= 0) break;
+            got += r;
+        }
+        if (got <= 0) {
+            System.arraycopy(buf, 0, slim, 0, keep);
+            return slim;
+        }
+        if (got == eof.length) return eof;
+        byte[] out = new byte[got];
+        System.arraycopy(eof, 0, out, 0, got);
+        return out;
+    }
+
+    /**
+     * Probe an already-open streaming FD (SMB ProxyFileDescriptor).
+     * Same path as local content-URI opens: MediaMetadataRetriever + byte scan.
+     * {@code fd} is duplicated; caller keeps ownership.
+     */
+    public static String detectModeFromPlayFd(int fd) {
+        if (fd < 0) return MODE_2D;
+        ParcelFileDescriptor pfd = null;
+        try {
+            pfd = ParcelFileDescriptor.fromFd(fd);
+            return detectModeFd(pfd);
+        } catch (Exception e) {
+            Log.w(TAG, "detect play fd failed: " + e.getMessage());
+            return MODE_2D;
+        } finally {
+            if (pfd != null) {
+                try {
+                    pfd.close();
                 } catch (Exception ignored) {
                 }
             }
@@ -235,20 +321,34 @@ public final class Mp4Probe {
             return MODE_OSV_FISHEYE;
         }
         boolean kandao = hasKandaoKfix(buf);
-        int[] wh = preferredSize;
-        if (wh == null || wh[0] < 16 || wh[1] < 16) {
-            wh = findVisualSize(buf);
+        // Merge MMR size with box-scan. Never let a wrong preferredSize hide a TB
+        // coded size (or vice versa) — pickBestSize prefers TB, then SBS.
+        List<int[]> cands = new ArrayList<>();
+        if (preferredSize != null && preferredSize.length >= 2
+                && preferredSize[0] >= 16 && preferredSize[1] >= 16) {
+            cands.add(new int[]{preferredSize[0], preferredSize[1]});
         }
-        boolean tb = wh != null && wh[0] > 0 && wh[1] == wh[0] * 2;
-        if (kandao || tb) {
+        cands.addAll(findAllVisualSizes(buf));
+        int[] wh = pickBestSize(cands);
+        boolean tb = wh != null && isApproxTbFisheyeAspect(wh[0], wh[1]);
+        boolean sbs = wh != null && isApproxSbsErpAspect(wh[0], wh[1]);
+        // Coded size wins over kfix. Kandao "Output" remuxes often keep a kfix atom
+        // but pack 7680×3840 SBS (or equirect); forcing TB from kfix alone breaks them.
+        // True Q3U originals are 3840×7680 (TB) — size path still catches those.
+        if (tb) {
             Log.i(TAG, "mode=" + MODE_TB_FISHEYE_200
-                    + " kandao=" + kandao
-                    + (wh != null ? (" size=" + wh[0] + "x" + wh[1]) : ""));
+                    + " kandao=" + kandao + " size=" + wh[0] + "x" + wh[1]);
             return MODE_TB_FISHEYE_200;
         }
-        if (wh != null && isApproxSbsErpAspect(wh[0], wh[1])) {
-            Log.i(TAG, "mode=" + MODE_SBS_ERP_VR180 + " size=" + wh[0] + "x" + wh[1]);
+        if (sbs) {
+            Log.i(TAG, "mode=" + MODE_SBS_ERP_VR180
+                    + " kandao=" + kandao + " size=" + wh[0] + "x" + wh[1]);
             return MODE_SBS_ERP_VR180;
+        }
+        if (kandao) {
+            // No usable size (or odd aspect): kfix still implies Q3U TB original.
+            Log.i(TAG, "mode=" + MODE_TB_FISHEYE_200 + " kandao=true size=?");
+            return MODE_TB_FISHEYE_200;
         }
         Log.i(TAG, "mode=" + MODE_2D
                 + (wh != null ? (" size=" + wh[0] + "x" + wh[1]) : " size=?"));
@@ -331,6 +431,15 @@ public final class Mp4Probe {
         return ratio >= SBS_RATIO_MIN && ratio <= SBS_RATIO_MAX;
     }
 
+    /** Height ≈ 2×width → Q3U-style top-bottom dual fisheye. */
+    public static boolean isApproxTbFisheyeAspect(int w, int h) {
+        if (w < 16 || h < 16) return false;
+        // Exact packed squares (common) or slight crop/pad.
+        if (h == w * 2) return true;
+        float ratio = h / (float) w;
+        return ratio >= TB_RATIO_MIN && ratio <= TB_RATIO_MAX;
+    }
+
     /** Still JPEG / decoded frame: ≈2:1 → SBS ERP VR180, else flat 2D. */
     public static String modeForAspect(int w, int h) {
         return isApproxSbsErpAspect(w, h) ? MODE_SBS_ERP_VR180 : MODE_2D;
@@ -404,21 +513,21 @@ public final class Mp4Probe {
         }
     }
 
-    /** Rule 1: kfix atom whose payload mentions QooCam / Kandao. */
+    /**
+     * Kandao / QooCam mark: a well-formed {@code kfix} box is enough.
+     * Older builds also required PRODUCT/QooCam strings inside the payload; some
+     * firmware / remuxes omit those in the scanned window and were mis-tagged 2D/SBS.
+     */
     private static boolean hasKandaoKfix(byte[] buf) {
         int i = 0;
         while (i + 8 <= buf.length) {
             int idx = indexOfAscii(buf, i, "kfix");
             if (idx < 0) return false;
-            int typeAt = idx;
-            if (typeAt >= 4) {
-                long size = u32be(buf, typeAt - 4);
-                if (size >= 8 && size < Integer.MAX_VALUE) {
-                    int dataStart = typeAt + 4;
-                    int dataEnd = (int) Math.min(buf.length, (typeAt - 4L) + size);
-                    if (dataStart < dataEnd && payloadLooksKandao(buf, dataStart, dataEnd)) {
-                        return true;
-                    }
+            if (idx >= 4) {
+                long size = u32be(buf, idx - 4);
+                // Typical kfix is a few KB; reject absurd sizes (false fourcc in mdat).
+                if (size >= 16L && size <= 4L * 1024 * 1024) {
+                    return true;
                 }
             }
             int end = Math.min(buf.length, idx + 4096);
@@ -439,11 +548,16 @@ public final class Mp4Probe {
 
     /**
      * Collect coded sizes from VisualSampleEntry (hvc1/hev1/avc1/av01) and tkhd.
-     * Prefers TB (h==2w), then SBS (~2:1), then largest area — never the first
+     * Prefers TB (h≈2w), then SBS (~2:1), then largest area — never the first
      * random fourcc hit in mdat/codec config.
      */
     private static int[] findVisualSize(byte[] buf) {
+        return pickBestSize(findAllVisualSizes(buf));
+    }
+
+    private static List<int[]> findAllVisualSizes(byte[] buf) {
         List<int[]> cands = new ArrayList<>();
+        if (buf == null) return cands;
         for (String fourcc : new String[]{"hvc1", "hev1", "avc1", "av01"}) {
             int t = 0;
             while ((t = indexOfAscii(buf, t, fourcc)) >= 0) {
@@ -479,7 +593,7 @@ public final class Mp4Probe {
             }
             t += 4;
         }
-        return pickBestSize(cands);
+        return cands;
     }
 
     private static int[] pickBestSize(List<int[]> cands) {
@@ -496,7 +610,7 @@ public final class Mp4Probe {
                 bestAnyArea = area;
                 bestAny = wh;
             }
-            if (wh[0] > 0 && wh[1] == wh[0] * 2 && area > bestTbArea) {
+            if (isApproxTbFisheyeAspect(wh[0], wh[1]) && area > bestTbArea) {
                 bestTbArea = area;
                 bestTb = wh;
             }
