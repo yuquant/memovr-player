@@ -494,8 +494,24 @@ static const char* s_fragmentShader = R"_(
     uniform vec2 uUvScale;
     uniform vec2 uUvOffset;
     uniform mat4 uStab;
+    uniform mat4 uStabPrev;
     uniform int uStabOn;
     layout(location = 0) out vec4 outColor;
+
+    vec3 applyStab(mat4 stab, vec3 dir) {
+        // Reference stabilizer rays are +Z forward; this mesh looks down -Z.
+        vec3 d = vec3(dir.x, dir.y, -dir.z);
+        d = mat3(stab) * d;
+        return normalize(vec3(d.x, d.y, -d.z));
+    }
+
+    // Fisheye dir → UV in [0,1]; rOut > 1 means outside FOV.
+    vec2 fisheyeUv(vec3 dir, float halfFov, out float rOut) {
+        float theta = acos(clamp(-dir.z, -1.0, 1.0));
+        float phi = atan(dir.y, dir.x);
+        rOut = theta / halfFov;
+        return vec2(0.5) + 0.5 * rOut * vec2(cos(phi), sin(phi));
+    }
 
     // Pocket 3 D-Log M (Thatcher Freeman). 40% IRE -> 0.18 linear.
     vec3 dlogmToLinear(vec3 x) {
@@ -560,42 +576,49 @@ static const char* s_fragmentShader = R"_(
     }
 
     void main() {
-        vec2 uv = vTexCoord;
-        if (uFisheye != 0) {
-            vec3 dir = normalize(vObjPos);
-            if (uStabOn != 0) {
-                // Reference stabilizer rays are +Z forward; this mesh looks down -Z.
-                vec3 d = vec3(dir.x, dir.y, -dir.z);
-                d = mat3(uStab) * d;
-                dir = normalize(vec3(d.x, d.y, -d.z));
-            }
-            float theta = acos(clamp(-dir.z, -1.0, 1.0));
-            float phi = atan(dir.y, dir.x);
-            // Default 190° (half≈1.658); Q3U 200° sets uFisheyeHalfFov≈1.745
-            float halfFov = uFisheyeHalfFov > 0.1 ? uFisheyeHalfFov : 1.658062789;
-            float r = theta / halfFov;
-            if (r > 1.0) {
-                outColor = vec4(0.0, 0.0, 0.0, 1.0);
-                return;
-            }
-            uv = vec2(0.5) + 0.5 * r * vec2(cos(phi), sin(phi));
-        }
-        uv = uv * uUvScale + uUvOffset;
+        // Default 190° (half≈1.658); Q3U 200° sets uFisheyeHalfFov≈1.745
+        float halfFov = uFisheyeHalfFov > 0.1 ? uFisheyeHalfFov : 1.658062789;
         vec3 rgb;
-        if (uUseStill != 0) {
-            uv.y = 1.0 - uv.y;
-            rgb = texture(uStillTex, uv).rgb;
-        } else if (uUseInterp != 0) {
-            // Both hist slots: same resolution. Mixing full-res OES with a
-            // downscaled hist made Q3U (and tall TB) pulse sharp↔soft each frame.
+        if (uUseInterp != 0 && uFisheye != 0) {
+            // Slow-mo crossfade: each hist frame needs its own stab matrix.
+            // Sharing curr's pose on prev made OSV/Q3U look unstabilized while blending.
+            vec3 base = normalize(vObjPos);
+            vec3 dirP = (uStabOn != 0) ? applyStab(uStabPrev, base) : base;
+            vec3 dirC = (uStabOn != 0) ? applyStab(uStab, base) : base;
+            float rP = 0.0;
+            float rC = 0.0;
+            vec2 uvP = fisheyeUv(dirP, halfFov, rP) * uUvScale + uUvOffset;
+            vec2 uvC = fisheyeUv(dirC, halfFov, rC) * uUvScale + uUvOffset;
             float t = clamp(uInterpT, 0.0, 1.0);
             t = t * t * (3.0 - 2.0 * t);
-            vec3 prevC = texture(uInterpPrev, uv).rgb;
-            vec3 currC = texture(uInterpCurr, uv).rgb;
+            vec3 prevC = (rP > 1.0) ? vec3(0.0) : texture(uInterpPrev, uvP).rgb;
+            vec3 currC = (rC > 1.0) ? vec3(0.0) : texture(uInterpCurr, uvC).rgb;
             rgb = mix(prevC, currC, t);
         } else {
-            uv = (uTexMatrix * vec4(uv, 0.0, 1.0)).xy;
-            rgb = texture(videoTex, uv).rgb;
+            vec2 uv = vTexCoord;
+            if (uFisheye != 0) {
+                vec3 dir = normalize(vObjPos);
+                if (uStabOn != 0) dir = applyStab(uStab, dir);
+                float r = 0.0;
+                uv = fisheyeUv(dir, halfFov, r);
+                if (r > 1.0) {
+                    outColor = vec4(0.0, 0.0, 0.0, 1.0);
+                    return;
+                }
+            }
+            uv = uv * uUvScale + uUvOffset;
+            if (uUseStill != 0) {
+                uv.y = 1.0 - uv.y;
+                rgb = texture(uStillTex, uv).rgb;
+            } else if (uUseInterp != 0) {
+                // Non-fisheye fallback (should not hit for OSV/Q3U).
+                float t = clamp(uInterpT, 0.0, 1.0);
+                t = t * t * (3.0 - 2.0 * t);
+                rgb = mix(texture(uInterpPrev, uv).rgb, texture(uInterpCurr, uv).rgb, t);
+            } else {
+                uv = (uTexMatrix * vec4(uv, 0.0, 1.0)).xy;
+                rgb = texture(videoTex, uv).rgb;
+            }
         }
         outColor = vec4(clamp(applyColor(rgb), 0.0, 1.0), 1.0);
     }
@@ -973,6 +996,7 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
         m_uvScaleLocation = glGetUniformLocation(m_program, "uUvScale");
         m_uvOffsetLocation = glGetUniformLocation(m_program, "uUvOffset");
         m_stabMatLoc = glGetUniformLocation(m_program, "uStab");
+        m_stabPrevMatLoc = glGetUniformLocation(m_program, "uStabPrev");
         m_stabOnLoc = glGetUniformLocation(m_program, "uStabOn");
         m_colorModeLocation = glGetUniformLocation(m_program, "uColorMode");
         m_limitedLocation = glGetUniformLocation(m_program, "uLimited");
@@ -1597,18 +1621,43 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
             // 190° → 1.658 rad half; 200° → 1.745 rad half
             glUniform1f(m_fisheyeHalfFovLocation, tbFish ? 1.74532925f : 1.65806279f);
             if (m_stabOnLoc >= 0) {
-                float stab[16];
+                float stabCurr[16];
+                float stabPrev[16];
                 bool stabOn = false;
+                bool stabPrevOn = false;
                 if (fisheye && m_player) {
                     const int64_t shown = m_player->getPositionUs();
                     const int64_t queued = m_player->getSeekTargetUs();
                     const int64_t prefetch = m_pendingSeekTargetUs >= 0 ? m_pendingSeekTargetUs
                                              : (queued >= 0 ? queued : shown);
                     OsvStabNoteTiming(prefetch, m_player->getDurationUs());
-                    stabOn = OsvStabMatrix(shown, stab);
+                    int64_t currUs = shown;
+                    int64_t prevUs = shown;
+                    if (useProjInterp && m_histCount[histEye] >= 1) {
+                        const int64_t hu = m_histMediaUs[histEye][currSlot];
+                        if (hu >= 0) currUs = hu;
+                        if (m_histCount[histEye] >= 2) {
+                            const int64_t pu = m_histMediaUs[histEye][prevSlot];
+                            if (pu >= 0) prevUs = pu;
+                        }
+                    }
+                    stabOn = OsvStabMatrix(currUs, stabCurr);
+                    if (useProjInterp && m_histCount[histEye] >= 2 && prevUs != currUs) {
+                        stabPrevOn = OsvStabMatrix(prevUs, stabPrev);
+                    }
+                    if (stabOn && !stabPrevOn) {
+                        std::memcpy(stabPrev, stabCurr, sizeof(stabCurr));
+                        stabPrevOn = true;
+                    }
                 }
                 glUniform1i(m_stabOnLoc, stabOn ? 1 : 0);
-                if (stabOn && m_stabMatLoc >= 0) glUniformMatrix4fv(m_stabMatLoc, 1, GL_FALSE, stab);
+                if (stabOn) {
+                    if (m_stabMatLoc >= 0) glUniformMatrix4fv(m_stabMatLoc, 1, GL_FALSE, stabCurr);
+                    if (m_stabPrevMatLoc >= 0) {
+                        glUniformMatrix4fv(m_stabPrevMatLoc, 1, GL_FALSE,
+                                           stabPrevOn ? stabPrev : stabCurr);
+                    }
+                }
             }
             if (m_stillTex == 0) {
                 glGenTextures(1, &m_stillTex);
@@ -1719,6 +1768,8 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
     void ResetInterpHistory() {
         m_histCount[0] = m_histCount[1] = 0;
         m_histSlot[0] = m_histSlot[1] = 0;
+        m_histMediaUs[0][0] = m_histMediaUs[0][1] = -1;
+        m_histMediaUs[1][0] = m_histMediaUs[1][1] = -1;
         m_lastSubmittedT = -1.f;
     }
 
@@ -1850,6 +1901,10 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
                 (int64_t)wall.tv_sec * 1000000000LL + (int64_t)wall.tv_nsec;
         m_histSlot[histEye] = slot;
         m_histTs[histEye][slot] = ts;
+        // Prefer player PTS (matches OsvStabMatrix); fall back to SurfaceTexture ns→us.
+        int64_t mediaUs = (m_player && m_player->getPositionUs() >= 0) ? m_player->getPositionUs()
+                                                                        : (ts > 0 ? ts / 1000 : -1);
+        m_histMediaUs[histEye][slot] = mediaUs;
         if (m_histCount[histEye] < 2) m_histCount[histEye]++;
     }
 
@@ -3752,6 +3807,7 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
     GLint m_uvScaleLocation{-1};
     GLint m_uvOffsetLocation{-1};
     GLint m_stabMatLoc{-1};
+    GLint m_stabPrevMatLoc{-1};
     GLint m_stabOnLoc{-1};
     GLint m_stillTexLoc{-1};
     GLint m_useStillLoc{-1};
@@ -3814,6 +3870,7 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
     int m_histSlot[2]{0, 0};
     int m_histCount[2]{0, 0};
     int64_t m_histTs[2][2]{};
+    int64_t m_histMediaUs[2][2]{{-1, -1}, {-1, -1}};
     int64_t m_histArriveNs[2][2]{};
     int m_histGrade{-1};
     float m_lastSubmittedT{-1.f};
