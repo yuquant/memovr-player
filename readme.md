@@ -16,6 +16,9 @@
 
 
 ## 版本更新记录
+- 1.28.2
+修复 QooCam 3 Ultra 慢放叠化插帧清晰/模糊交替：前后帧均用同分辨率 hist 混合（不再把降采样 hist 与全分辨率 OES 混叠）；TB 历史纹理长边上限提到 4096。
+
 - 1.28.1
 收藏进 SMB 会用已存凭据自动重连，并记住 smbHost。SMB 上 Kandao `*_Output`（7680×3840）按尺寸判为 SBS ERP，不再被残留 kfix 误标为上下鱼眼；原片 3840×7680 仍为 TB。应用图标、headtracking version、OpenXR 应用名 MemoVR；补充上架文档。
 

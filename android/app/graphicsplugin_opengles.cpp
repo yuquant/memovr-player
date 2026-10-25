@@ -586,12 +586,12 @@ static const char* s_fragmentShader = R"_(
             uv.y = 1.0 - uv.y;
             rgb = texture(uStillTex, uv).rgb;
         } else if (uUseInterp != 0) {
-            // Prev from hist (matrix baked in oes copy); curr from live OES at full res.
+            // Both hist slots: same resolution. Mixing full-res OES with a
+            // downscaled hist made Q3U (and tall TB) pulse sharp↔soft each frame.
             float t = clamp(uInterpT, 0.0, 1.0);
             t = t * t * (3.0 - 2.0 * t);
-            vec2 uvVid = (uTexMatrix * vec4(uv, 0.0, 1.0)).xy;
-            vec3 currC = texture(videoTex, uvVid).rgb;
             vec3 prevC = texture(uInterpPrev, uv).rgb;
+            vec3 currC = texture(uInterpCurr, uv).rgb;
             rgb = mix(prevC, currC, t);
         } else {
             uv = (uTexMatrix * vec4(uv, 0.0, 1.0)).xy;
@@ -1587,7 +1587,6 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
             const int currSlot = m_histSlot[histEye];
             const int prevSlot = (m_histCount[histEye] >= 2) ? (1 - currSlot) : currSlot;
             const float interpT = useProjInterp ? FrameInterpT(histEye) : 1.f;
-            (void)currSlot;
 
             glActiveTexture(GL_TEXTURE0);
             if (m_oesTex[eyeIndex] != 0) {
@@ -1624,14 +1623,16 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
             glUniform1i(m_stillTexLoc, 1);
             glUniform1i(m_useStillLoc, m_stillReady ? 1 : 0);
             // Adreno samples all declared samplers — always bind units 2/3.
-            // Curr is live OES; uInterpCurr stays a dummy bind.
+            // Prev+curr from hist at the same size (see fragment mix).
             const GLuint interpPrevTex =
                     useProjInterp ? m_histTex[histEye][prevSlot] : m_stillTex;
+            const GLuint interpCurrTex =
+                    useProjInterp ? m_histTex[histEye][currSlot] : m_stillTex;
             glActiveTexture(GL_TEXTURE2);
             glBindTexture(GL_TEXTURE_2D, interpPrevTex);
             glUniform1i(m_interpPrevLoc, 2);
             glActiveTexture(GL_TEXTURE3);
-            glBindTexture(GL_TEXTURE_2D, m_stillTex);
+            glBindTexture(GL_TEXTURE_2D, interpCurrTex);
             glUniform1i(m_interpCurrLoc, 3);
             glUniform1i(m_useInterpLoc, useProjInterp ? 1 : 0);
             glUniform1f(m_interpTLoc, useProjInterp ? interpT : 1.f);
@@ -1726,7 +1727,9 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
         int w = m_videoWidth > 0 ? m_videoWidth : (tbFish ? 1920 : 2880);
         int h = m_videoHeight > 0 ? m_videoHeight : (tbFish ? 3840 : 2880);
         const int longEdge = std::max(w, h);
-        constexpr int kMaxLong = 2048;
+        // TB (Q3U ~3840×7680) needs a higher cap or the blend looks soft;
+        // square OSV ~2880 is fine near 2048.
+        const int kMaxLong = tbFish ? 4096 : 2048;
         if (longEdge > kMaxLong) {
             w = std::max(1, (w * kMaxLong + longEdge / 2) / longEdge);
             h = std::max(1, (h * kMaxLong + longEdge / 2) / longEdge);
