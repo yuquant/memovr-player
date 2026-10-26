@@ -51,10 +51,10 @@
 
 ## 6. 二进制与打包（提醒，非本文产出）
 
-- [ ] 正式 keystore 签名的 `assembleQuestRelease`  
-- [ ] `apksigner` 确认 **v2**  
-- [ ] `debuggable=false`、仅 `arm64-v8a`、体积 &lt; 1GB  
-- [ ] Manifest：`headtracking` version=1、图标、OpenXR 名 MemoVR（代码侧已处理 4–6）
+- [x] 正式 keystore 签名的 `assembleQuestRelease`  
+- [x] `apksigner` 确认 **v2**  
+- [x] `debuggable=false`、仅 `arm64-v8a`、体积 &lt; 1GB  
+- [x] Manifest：`headtracking` version=1、图标、OpenXR 名 MemoVR（代码侧已处理 4–6）
 
 ---
 

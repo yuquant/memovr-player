@@ -1,6 +1,22 @@
 ## 产品定位
 直接打开各类VR相机，如dji osmo 360魔改版，qoocam 3 ultra等原始视频和jpeg照片并能正常播放，支持网络共享
 
+## 编译与安装
+
+工程有两个 product flavor：`pico`（默认）与 `quest`（Quest 3 / Meta OpenXR）。
+
+一键（头显需开启开发者模式与 USB 调试）：
+
+```powershell
+# Pico（默认）
+powershell -ExecutionPolicy Bypass -File .\install.ps1
+
+# Quest 3
+cd C:\Users\56972\Documents\projects\vr-player
+$env:VR_FLAVOR = 'quest'
+powershell -ExecutionPolicy Bypass -File .\install.ps1
+```
+
 ## TODO
 - 支持pico
 - 增加360视频支持
@@ -15,6 +31,9 @@
 
 
 ## 版本更新记录
+- 1.28.5
+Quest 正式 release 签名：`keystore.properties` + 本地 `.jks`（不入库）；release 包 APK Signature v2；打包剔除 OpenXR AAR 多余 ABI，仅保留 arm64-v8a。补充上架待办勾选与开发环境 Release 说明。
+
 - 1.28.4
 支持 PNG 静图（浏览/显示与 JPG 相同）。修复大体积 PNG 退出 VR 后 SMB 缩略图整文件读入导致 OOM 闪退：缩略图与静图改为落盘/路径降采样，并兜住 OutOfMemoryError。
 

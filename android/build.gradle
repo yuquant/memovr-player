@@ -1,5 +1,12 @@
 def OBOE_SDK_ROOT = file("${buildDir}/Oboe")
 
+// Release signing: copy keystore.properties.example → keystore.properties (gitignored).
+def keystorePropertiesFile = rootProject.file("keystore.properties")
+def keystoreProperties = new Properties()
+if (keystorePropertiesFile.exists()) {
+    keystoreProperties.load(new FileInputStream(keystorePropertiesFile))
+}
+
 buildscript {
     repositories {
         maven { url 'https://maven.aliyun.com/repository/google' }
@@ -31,8 +38,8 @@ android {
         applicationId "com.vrcam.osvplayer"
         minSdkVersion 26
         targetSdkVersion 29
-        versionCode 1284
-        versionName "1.28.4"
+        versionCode 1285
+        versionName "1.28.5"
 
         shaders {
             glslcArgs.addAll(['-c', '-g'])
@@ -68,10 +75,27 @@ android {
         }
     }
 
+    signingConfigs {
+        release {
+            if (keystorePropertiesFile.exists()) {
+                storeFile rootProject.file(keystoreProperties['storeFile'])
+                storePassword keystoreProperties['storePassword']
+                keyAlias keystoreProperties['keyAlias']
+                keyPassword keystoreProperties['keyPassword']
+            }
+        }
+    }
+
     buildTypes {
         release {
             minifyEnabled false
-            signingConfig signingConfigs.debug
+            // Prefer upload keystore; fall back to debug only when properties are absent
+            // (e.g. fresh clone without secrets — not for store upload).
+            if (keystorePropertiesFile.exists()) {
+                signingConfig signingConfigs.release
+            } else {
+                signingConfig signingConfigs.debug
+            }
         }
         debug {
             jniDebuggable true
@@ -112,6 +136,11 @@ android {
         }
         pickFirst 'lib/arm64-v8a/libopenxr_loader.so'
         pickFirst 'lib/arm64-v8a/liboboe.so'
+        // Quest store: 64-bit only. OpenXR AAR also ships 32-bit / desktop ABIs — strip them.
+        exclude 'lib/armeabi/**'
+        exclude 'lib/armeabi-v7a/**'
+        exclude 'lib/x86/**'
+        exclude 'lib/x86_64/**'
         exclude 'META-INF/DEPENDENCIES'
         exclude 'META-INF/LICENSE'
         exclude 'META-INF/LICENSE.txt'

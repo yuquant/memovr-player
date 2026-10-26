@@ -20,6 +20,12 @@ android/local.properties
 android/.externalNativeBuild/
 android/captures/
 
+# Release signing (never commit secrets or the upload keystore)
+android/keystore.properties
+android/keystore/
+*.jks
+*.keystore
+
 # OS junk
 Thumbs.db
 .DS_Store

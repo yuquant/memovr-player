@@ -18,7 +18,7 @@
 
 ## 一、打包与签名（上传硬门槛）
 
-### 1. [ ] 正式 keystore + `assembleQuestRelease`
+### 1. [x] 正式 keystore + `assembleQuestRelease`
 
 **要做什么**
 
@@ -27,13 +27,21 @@
 3. 把 `buildTypes.release.signingConfig` 从现在的 `signingConfigs.debug` 改成正式配置。
 4. 执行：`.\gradlew.bat assembleQuestRelease`，产物在 `android/build/outputs/apk/quest/release/`。
 
+**本机状态（2026-10-26）**
+
+- 已生成 `android/keystore/memovr-release.jks` + `android/keystore.properties`（均已 gitignore，**请自行备份到安全位置**）。
+- `build.gradle`：存在 `keystore.properties` 时 release 用正式签名，否则回退 debug（方便无密钥的克隆构建）。
+- 模板：`android/keystore.properties.example`。
+- 产物：`android/build/outputs/apk/quest/release/MemoVR-quest-release.apk`（1.28.5-quest3 / versionCode 1285）。
+- 证书 SHA-256：`2D:B2:55:31:AD:5C:8D:DE:82:05:FD:4D:8F:ED:98:3D:B0:4D:58:E5:96:83:5B:50:0E:E0:CF:F2:BA:C4:BB:F5`
+
 **作用**
 
 商店不接受 debug 签名包。正式证书用于证明「以后每个更新都是你发的」，也是上传校验的基本条件。
 
 ---
 
-### 2. [ ] 确认 APK Signature Scheme **v2**
+### 2. [x] 确认 APK Signature Scheme **v2**
 
 **要做什么**
 
@@ -45,19 +53,27 @@ apksigner verify --verbose 你的-quest-release.apk
 
 确认输出中有 **Verified using v2 scheme**（可同时有 v3）。若只有 v1，检查签名配置与 AGP 打包选项。
 
+**本机校验**：`Verified using v2 scheme (APK Signature Scheme v2): true`（v1=false）。
+
 **作用**
 
 对应 **VRC.Quest.Packaging.2**：无 v2 签名时，上传或审核阶段会被拒。
 
 ---
 
-### 3. [ ] 确认 release 包不可调试、仅 64 位、体积合规
+### 3. [x] 确认 release 包不可调试、仅 64 位、体积合规
 
 **要做什么**
 
 - Manifest / 构建结果中 `android:debuggable` 为 false（未显式写 true）。
 - ABI 保持仅 `arm64-v8a`（工程已满足）。
 - APK &lt; 1 GB（本应用通常远小于此）。
+
+**本机校验**
+
+- `debuggable` 未开启。
+- `native-code: arm64-v8a` only（已在 `packagingOptions` 排除 OpenXR AAR 带来的 armeabi-v7a/x86/x86_64）。
+- APK ≈ 10 MB ≪ 1 GB。
 
 **作用**
 
@@ -361,4 +377,4 @@ Manifest 已有 `com.oculus.vr.focusaware=true`。实机验证：弹出系统菜
 
 ---
 
-*文档对应仓库状态：约 1.28.1（含 SDK 34、存储权限收敛、收藏 SMB 重连与 Output 尺寸识别）。完成某项后可把 `[ ]` 改成 `[x]`。*
+*文档对应仓库状态：约 1.28.5（含正式 release 签名、PNG 静图、大图缩略图 OOM 修复）。完成某项后可把 `[ ]` 改成 `[x]`。*

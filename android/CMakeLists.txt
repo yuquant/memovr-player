@@ -15,8 +15,9 @@ add_definitions(-DXR_USE_PLATFORM_ANDROID)
 add_definitions(-DXR_USE_GRAPHICS_API_OPENGL_ES)
 set(CMAKE_SHARED_LINKER_FLAGS "${CMAKE_SHARED_LINKER_FLAGS} -u ANativeActivity_onCreate")
 
-file(GLOB LOCAL_HEADERS "app/*.h")
-file(GLOB LOCAL_SOURCE "app/*.cpp")
+# CONFIGURE_DEPENDS: re-glob when app/*.cpp is added (avoids stale RelWithDebInfo missing osv_stab.cpp).
+file(GLOB LOCAL_HEADERS CONFIGURE_DEPENDS "app/*.h")
+file(GLOB LOCAL_SOURCE CONFIGURE_DEPENDS "app/*.cpp")
 list(FILTER LOCAL_SOURCE EXCLUDE REGEX ".*graphicsplugin_d3d.*")
 list(FILTER LOCAL_SOURCE EXCLUDE REGEX ".*graphicsplugin_opengl\\.cpp")
 list(FILTER LOCAL_SOURCE EXCLUDE REGEX ".*graphicsplugin_vulkan.*")
