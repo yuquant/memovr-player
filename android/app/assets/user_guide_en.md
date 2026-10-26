@@ -1,10 +1,12 @@
 # MemoVR User Guide
 
+**Make VR a simpler way to record life**
+
 ## Overview
 
-- Plays standard SBS ERP VR180 MP4, JPG, and PNG files.
-- Opens native footage from VR cameras (currently DJI Osmo 360 modded and QooCam 3 Ultra modded), with real-time stabilization.
-- Supports on-device storage, camera USB, and LAN SMB shares (read/write enables delete).
+- Browse and manage standard SBS ERP VR180 MP4, JPG, and PNG files.
+- Open native VR-camera video and JPG/PNG photos with real-time stabilization—no complex export step after shooting (currently DJI Osmo 360 modded and QooCam 3 Ultra modded; more cameras to follow).
+- Supports on-device storage, camera USB, and LAN SMB shares (read/write enables delete) for easier VR media management.
 
 ## Quick controls
 
@@ -37,5 +39,5 @@
 
 ## Author
 
-- Author: 鱼游九天 (yuyoujiutian)
+- Author: yuyoujiutian
 - Email: 569721942@qq.com

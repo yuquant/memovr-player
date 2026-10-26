@@ -31,6 +31,9 @@ powershell -ExecutionPolicy Bypass -File .\install.ps1
 
 
 ## 版本更新记录
+- 1.28.6
+更换应用图标（未来视界徽标，透明底、左右贴边）；同步中英文使用说明文案。
+
 - 1.28.5
 Quest 正式 release 签名：`keystore.properties` + 本地 `.jks`（不入库）；release 包 APK Signature v2；打包剔除 OpenXR AAR 多余 ABI，仅保留 arm64-v8a。补充上架待办勾选与开发环境 Release 说明。
 
