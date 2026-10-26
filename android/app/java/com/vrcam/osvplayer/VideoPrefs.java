@@ -60,8 +60,7 @@ public final class VideoPrefs {
         }
 
         public boolean isPhoto() {
-            String s = path == null ? "" : path.toLowerCase(Locale.US);
-            return s.endsWith(".jpg") || s.endsWith(".jpeg");
+            return BrowserEntry.isStillImageName(path);
         }
 
         public boolean isVideo() {

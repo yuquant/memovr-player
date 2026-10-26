@@ -1,7 +1,10 @@
 package com.vrcam.osvplayer;
 
+import java.util.Locale;
+
 /** Folder / host / share / video item in local / SMB browser. */
 public final class BrowserEntry {
+    /** Still photos (JPEG/PNG) share Kind.JPG — same browse / VR display path. */
     public enum Kind { HOST, SHARE, DIR, OSV, MP4, JPG }
 
     public final Kind kind;
@@ -30,6 +33,12 @@ public final class BrowserEntry {
         this.ctime = ctime > 0 ? ctime : mtime;
         this.atime = atime > 0 ? atime : mtime;
         this.smb = smb;
+    }
+
+    /** JPEG / PNG still images (same photo browse + display path). */
+    public static boolean isStillImageName(String name) {
+        String s = name == null ? "" : name.toLowerCase(Locale.US);
+        return s.endsWith(".jpg") || s.endsWith(".jpeg") || s.endsWith(".png");
     }
 
     public boolean isDir() {

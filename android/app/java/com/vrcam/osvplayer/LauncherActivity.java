@@ -151,7 +151,7 @@ public class LauncherActivity extends Activity {
     private volatile boolean mScanning;
     /** .osv / .mp4 entries from the last directory listing (browse order). */
     private final List<BrowserEntry> mLastOsvPlaylist = new ArrayList<>();
-    /** .jpg entries from the last directory listing. */
+    /** .jpg / .png entries from the last directory listing. */
     private final List<BrowserEntry> mLastPhotoPlaylist = new ArrayList<>();
     /** Current folder listing (for multi-select delete). */
     private final List<BrowserEntry> mVisibleEntries = new ArrayList<>();
@@ -1751,7 +1751,7 @@ public class LauncherActivity extends Activity {
             BrowserEntry.Kind kind;
             String lower = item.path.toLowerCase(Locale.US);
             if (lower.endsWith(".mp4")) kind = BrowserEntry.Kind.MP4;
-            else if (lower.endsWith(".jpg") || lower.endsWith(".jpeg")) kind = BrowserEntry.Kind.JPG;
+            else if (BrowserEntry.isStillImageName(item.path)) kind = BrowserEntry.Kind.JPG;
             else kind = BrowserEntry.Kind.OSV;
             String name = item.path;
             int slash = Math.max(name.lastIndexOf('/'), name.lastIndexOf('\\'));
@@ -1818,7 +1818,7 @@ public class LauncherActivity extends Activity {
             } else if (name.toLowerCase(Locale.US).endsWith(".mp4")) {
                 out.add(new BrowserEntry(BrowserEntry.Kind.MP4, name, child.getAbsolutePath(),
                         meta.size, meta.mtime, meta.ctime, meta.atime, false));
-            } else if (isJpegName(name)) {
+            } else if (BrowserEntry.isStillImageName(name)) {
                 out.add(new BrowserEntry(BrowserEntry.Kind.JPG, name, child.getAbsolutePath(),
                         meta.size, meta.mtime, meta.ctime, meta.atime, false));
             }
@@ -2898,8 +2898,7 @@ public class LauncherActivity extends Activity {
     }
 
     private static boolean isJpegName(String name) {
-        String s = name == null ? "" : name.toLowerCase(Locale.US);
-        return s.endsWith(".jpg") || s.endsWith(".jpeg");
+        return BrowserEntry.isStillImageName(name);
     }
 
     private void playEntry(BrowserEntry entry) {
@@ -3039,7 +3038,7 @@ public class LauncherActivity extends Activity {
                 // SMB playFd only has a display name — keep mode set by playEntry.
                 VrActivity.videoMode = Mp4Probe.MODE_2D;
             }
-        } else if (s.endsWith(".jpg") || s.endsWith(".jpeg")) {
+        } else if (BrowserEntry.isStillImageName(s)) {
             File f = nameOrPath != null ? new File(nameOrPath) : null;
             if (f != null && f.isFile()) {
                 VrActivity.videoMode = Mp4Probe.detectJpegMode(f.getAbsolutePath());
@@ -3129,7 +3128,7 @@ public class LauncherActivity extends Activity {
      */
     private static void applyUriOpenMode(String displayName, ParcelFileDescriptor pfd) {
         String s = displayName == null ? "" : displayName.toLowerCase(Locale.US);
-        VrActivity.photoMode = s.endsWith(".jpg") || s.endsWith(".jpeg");
+        VrActivity.photoMode = BrowserEntry.isStillImageName(s);
         if (VrActivity.photoMode) {
             VrActivity.videoMode = Mp4Probe.detectJpegModeFd(pfd);
             return;

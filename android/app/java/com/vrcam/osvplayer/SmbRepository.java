@@ -345,8 +345,7 @@ public final class SmbRepository {
             } else if (name.toLowerCase(Locale.US).endsWith(".mp4")) {
                 out.add(new BrowserEntry(BrowserEntry.Kind.MP4, name, full,
                         f.getEndOfFile(), mtime, ctime, atime, true));
-            } else if (name.toLowerCase(Locale.US).endsWith(".jpg")
-                    || name.toLowerCase(Locale.US).endsWith(".jpeg")) {
+            } else if (BrowserEntry.isStillImageName(name)) {
                 out.add(new BrowserEntry(BrowserEntry.Kind.JPG, name, full,
                         f.getEndOfFile(), mtime, ctime, atime, true));
             }

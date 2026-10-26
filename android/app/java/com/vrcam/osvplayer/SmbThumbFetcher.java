@@ -12,18 +12,23 @@ import android.system.ErrnoException;
 import android.system.OsConstants;
 import android.util.Log;
 
+import java.io.File;
 import java.io.FileDescriptor;
+import java.io.FileOutputStream;
 import java.io.IOException;
+import java.util.Locale;
 
 /** One-shot SMB thumbnail via ProxyFileDescriptor (independent of play session). */
 final class SmbThumbFetcher {
     private static final String TAG = "OsvSmbThumb";
+    /** Below this, a single heap buffer is fine; above, spill to disk then subsample. */
+    private static final long HEAP_THUMB_MAX = 2L * 1024L * 1024L;
 
     private SmbThumbFetcher() {}
 
     static Bitmap fetch(Context context, BrowserEntry entry, SmbPlayCache playCache) {
         if (entry == null || entry.isDir()) return null;
-        if (entry.isPhoto()) return fetchJpeg(entry);
+        if (entry.isPhoto()) return fetchStill(context, entry);
         if (playCache != null && playCache.isReady(entry)) {
             return ThumbnailCache.extractFile(playCache.resolve(entry).getAbsolutePath());
         }
@@ -75,7 +80,7 @@ final class SmbThumbFetcher {
                     handler);
 
             return ThumbnailCache.extractFd(pfd.getFileDescriptor());
-        } catch (Exception e) {
+        } catch (Throwable e) {
             Log.w(TAG, "fetch failed " + entry.path + ": " + e.getMessage());
             return null;
         } finally {
@@ -97,33 +102,62 @@ final class SmbThumbFetcher {
         }
     }
 
-    private static Bitmap fetchJpeg(BrowserEntry entry) {
+    /**
+     * Still JPEG/PNG thumbs. Never allocate a multi‑hundred‑MB byte[] — that OOMs
+     * after VR exit when the heap is already tight.
+     */
+    private static Bitmap fetchStill(Context context, BrowserEntry entry) {
         LocalRangeProxy.ContentSource src = null;
+        File tmp = null;
         try {
             src = SmbRepository.get().openContentSource(entry.path);
             long size = src.length() > 0 ? src.length() : entry.size;
             if (size <= 0 || size > Integer.MAX_VALUE) return null;
-            byte[] data = new byte[(int) size];
+
+            if (size <= HEAP_THUMB_MAX) {
+                byte[] data = new byte[(int) size];
+                byte[] chunk = new byte[256 * 1024];
+                int off = 0;
+                while (off < data.length) {
+                    int want = Math.min(chunk.length, data.length - off);
+                    int n = src.readAt(off, chunk, 0, want);
+                    if (n <= 0) break;
+                    System.arraycopy(chunk, 0, data, off, n);
+                    off += n;
+                }
+                if (off <= 0) return null;
+                if (off < data.length) {
+                    byte[] trimmed = new byte[off];
+                    System.arraycopy(data, 0, trimmed, 0, off);
+                    data = trimmed;
+                }
+                return ThumbnailCache.extractJpegBytes(data);
+            }
+
+            File dir = new File(context.getCacheDir(), "smb_thumb");
+            if (!dir.isDirectory() && !dir.mkdirs()) return null;
+            tmp = File.createTempFile("still_", suffixOf(entry), dir);
             byte[] chunk = new byte[256 * 1024];
-            int off = 0;
-            while (off < data.length) {
-                int want = Math.min(chunk.length, data.length - off);
-                int n = src.readAt(off, chunk, 0, want);
-                if (n <= 0) break;
-                System.arraycopy(chunk, 0, data, off, n);
-                off += n;
+            long written = 0;
+            try (FileOutputStream fos = new FileOutputStream(tmp)) {
+                while (written < size) {
+                    int want = (int) Math.min(chunk.length, size - written);
+                    int n = src.readAt(written, chunk, 0, want);
+                    if (n <= 0) break;
+                    fos.write(chunk, 0, n);
+                    written += n;
+                }
             }
-            if (off <= 0) return null;
-            if (off < data.length) {
-                byte[] trimmed = new byte[off];
-                System.arraycopy(data, 0, trimmed, 0, off);
-                data = trimmed;
-            }
-            return ThumbnailCache.extractJpegBytes(data);
-        } catch (Exception e) {
-            Log.w(TAG, "jpeg thumb failed " + entry.path + ": " + e.getMessage());
+            if (written <= 0) return null;
+            return ThumbnailCache.extractStillFile(tmp.getAbsolutePath());
+        } catch (Throwable e) {
+            Log.w(TAG, "still thumb failed " + entry.path + ": " + e.getMessage());
             return null;
         } finally {
+            if (tmp != null) {
+                //noinspection ResultOfMethodCallIgnored
+                tmp.delete();
+            }
             if (src != null) {
                 try {
                     src.close();
@@ -131,5 +165,17 @@ final class SmbThumbFetcher {
                 }
             }
         }
+    }
+
+    private static String suffixOf(BrowserEntry entry) {
+        String name = entry.name != null ? entry.name : entry.path;
+        if (name == null) return ".img";
+        int slash = Math.max(name.lastIndexOf('/'), name.lastIndexOf('\\'));
+        if (slash >= 0 && slash < name.length() - 1) name = name.substring(slash + 1);
+        int dot = name.lastIndexOf('.');
+        if (dot < 0 || dot >= name.length() - 1) return ".img";
+        String s = name.substring(dot).toLowerCase(Locale.US);
+        if (s.length() > 8) return ".img";
+        return s;
     }
 }

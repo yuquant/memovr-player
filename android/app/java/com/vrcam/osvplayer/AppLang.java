@@ -246,19 +246,19 @@ public final class AppLang {
     public String localListStatus(String label, int n) {
         if (zh) {
             return String.format(java.util.Locale.CHINA,
-                    "%s %d 项（文件夹、.osv、.mp4、.jpg）", label, n);
+                    "%s %d 项（文件夹、.osv、.mp4、.jpg、.png）", label, n);
         }
         return String.format(java.util.Locale.US,
-                "%s · %d items (folders, .osv, .mp4, .jpg)", label, n);
+                "%s · %d items (folders, .osv, .mp4, .jpg, .png)", label, n);
     }
 
     public String smbListStatus(int n) {
         if (zh) {
             return String.format(java.util.Locale.CHINA,
-                    "SMB %d 项（文件夹、.osv、.mp4、.jpg）", n);
+                    "SMB %d 项（文件夹、.osv、.mp4、.jpg、.png）", n);
         }
         return String.format(java.util.Locale.US,
-                "SMB · %d items (folders, .osv, .mp4, .jpg)", n);
+                "SMB · %d items (folders, .osv, .mp4, .jpg, .png)", n);
     }
 
     public String savedAccount() {
@@ -466,7 +466,7 @@ public final class AppLang {
     }
 
     public String emptyFolder() {
-        return zh ? "此目录下没有文件夹、视频或 jpg" : "No folders, videos, or JPG files here";
+        return zh ? "此目录下没有文件夹、视频或图片" : "No folders, videos, or image files here";
     }
 
     public String share() {

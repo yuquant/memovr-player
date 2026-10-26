@@ -2,7 +2,7 @@
 
 ## Overview
 
-- Plays standard SBS ERP VR180 MP4 and JPG files.
+- Plays standard SBS ERP VR180 MP4, JPG, and PNG files.
 - Opens native footage from VR cameras (currently DJI Osmo 360 modded and QooCam 3 Ultra modded), with real-time stabilization.
 - Supports on-device storage, camera USB, and LAN SMB shares (read/write enables delete).
 
@@ -31,7 +31,7 @@
 | `.osv` | Dual-fisheye (e.g. DJI), 190° fisheye playback, real-time stab |
 | QooCam 3 Ultra dual fisheye | Aspect ~1:2 → top/bottom fisheye (200°), real-time stab |
 | Other `.mp4` | Aspect ~2:1 → SBS ERP VR180; otherwise flat 2D |
-| `.jpg` / `.jpeg` | Aspect ~2:1 → SBS ERP VR180; otherwise flat 2D |
+| `.jpg` / `.jpeg` / `.png` | Aspect ~2:1 → SBS ERP VR180; otherwise flat 2D |
 
 ---
 

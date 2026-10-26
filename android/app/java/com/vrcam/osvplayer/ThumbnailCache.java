@@ -237,26 +237,35 @@ public final class ThumbnailCache {
     }
 
     static Bitmap extractJpegBytes(byte[] jpeg) {
-        Bitmap b = PhotoSession.decodeThumb(jpeg);
-        if (b == null) return null;
-        return processFrame(b);
+        try {
+            Bitmap b = PhotoSession.decodeThumb(jpeg);
+            if (b == null) return null;
+            return processFrame(b);
+        } catch (Throwable e) {
+            Log.w(TAG, "extract jpeg bytes failed: " + e.getMessage());
+            return null;
+        }
+    }
+
+    /** Still JPEG/PNG from a path — subsample via BitmapFactory, never readAllBytes. */
+    static Bitmap extractStillFile(String localPath) {
+        try {
+            Bitmap b = PhotoSession.decodeThumbFile(localPath);
+            if (b == null) return null;
+            return processFrame(b);
+        } catch (Throwable e) {
+            Log.w(TAG, "extract still file failed: " + e.getMessage());
+            return null;
+        }
     }
 
     private static boolean isJpegPath(String path) {
-        if (path == null) return false;
-        String s = path.toLowerCase(Locale.US);
-        return s.endsWith(".jpg") || s.endsWith(".jpeg");
+        return BrowserEntry.isStillImageName(path);
     }
 
     static Bitmap extractFile(String localPath) {
         if (isJpegPath(localPath)) {
-            try {
-                byte[] data = java.nio.file.Files.readAllBytes(new File(localPath).toPath());
-                return extractJpegBytes(data);
-            } catch (Exception e) {
-                Log.w(TAG, "extract jpeg failed: " + e.getMessage());
-                return null;
-            }
+            return extractStillFile(localPath);
         }
         MediaMetadataRetriever r = new MediaMetadataRetriever();
         try {
