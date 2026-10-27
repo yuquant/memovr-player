@@ -3,7 +3,7 @@
     <application>
         <meta-data
             android:name="com.oculus.supportedDevices"
-            android:value="quest|quest2|questpro|quest3|quest3s" />
+            android:value="quest3|quest3s" />
 
         <!-- Horizon OS default / min panel size (Meta docs: 1024×640) -->
         <activity android:name="com.vrcam.osvplayer.LauncherActivity">

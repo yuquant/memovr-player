@@ -578,6 +578,18 @@ public final class AppLang {
         return zh ? ("无法删除 " + name) : ("Could not delete " + name);
     }
 
+    /** SMB share is read-only / ACL denies write — dialog title. */
+    public String smbNoWritePermissionTitle() {
+        return zh ? "权限不足" : "Permission denied";
+    }
+
+    /** SMB share is read-only / ACL denies write — dialog body / status line. */
+    public String smbNoWritePermission() {
+        return zh
+                ? "请在电脑上为该共享文件夹设置「读写」权限后再删除。"
+                : "Set the SMB share to Read/Write on the PC, then try deleting again.";
+    }
+
     public String deletedOk(int n) {
         if (zh) {
             return String.format(java.util.Locale.CHINA, "已删除 %d 项", n);

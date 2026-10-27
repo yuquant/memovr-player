@@ -28,12 +28,15 @@ namespace {
 constexpr float DarkSlateGray[] = {0.01f, 0.01f, 0.01f, 1.0f};
 
 // Head-locked HUD in NDC-ish space after perspective divide (x,y ≈ tan(angle)/tan(fov)).
-// Transport sits in the lower view. kHudTransportDy shifts the bar, times, and buttons together.
+// Transport sits in the lower view. kHudTransportDy shifts the whole strip;
+// kHudButtonsExtraDy pushes times/buttons further below the progress (fewer mis-taps).
 constexpr float kHudProgressL = -0.55f;
 constexpr float kHudProgressR = 0.55f;
 constexpr float kHudProgressB = -0.38f;
 constexpr float kHudProgressT = -0.36f;
 constexpr float kHudTransportDy = -0.18f;
+constexpr float kHudButtonsExtraDy = -0.05f;
+constexpr float kHudControlsDy = kHudTransportDy + kHudButtonsExtraDy;
 constexpr int64_t kSeekStepUs = 10 * 1000000LL;
 // A flick steps once. Continuous scrub starts only after the stick is held.
 constexpr float kSeekHoldBeforeRepeatSec = 0.40f;
@@ -2395,8 +2398,8 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
                            0.2f, 1.0f, 0);
         }
 
-        const float tB = -0.42f + kHudTransportDy;
-        const float tT = -0.39f + kHudTransportDy;
+        const float tB = -0.42f + kHudControlsDy;
+        const float tT = -0.39f + kHudControlsDy;
         const float wR = 1.0f, wG = 1.0f, wB = 1.0f;
         const int cur = (displayIdx >= 0) ? (displayIdx + 1) : 0;
         const int total = std::max(0, count);
@@ -2407,7 +2410,7 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
         // Prev / Next only (no play/pause, slow-mo, or volume).
         const float prevL = -0.115f, prevR = -0.065f;
         const float nextL = 0.065f, nextR = 0.115f;
-        const float btnB = -0.43f + kHudTransportDy, btnT = -0.38f + kHudTransportDy;
+        const float btnB = -0.43f + kHudControlsDy, btnT = -0.38f + kHudControlsDy;
         {
             const float a = m_hasPrevVideo ? 1.0f : 0.28f;
             DrawUIElement(layerView, hudMvp, prevL, prevR, btnB, btnT, wR, wG, wB, a, 7);
@@ -2475,9 +2478,9 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
                            0.2f, 1.0f, 0);
         }
 
-        // Text Time and Play/Pause button
-        const float tB = -0.42f + kHudTransportDy;
-        const float tT = -0.39f + kHudTransportDy;
+        // Text Time and Play/Pause button (below progress; extra gap via kHudControlsDy)
+        const float tB = -0.42f + kHudControlsDy;
+        const float tT = -0.39f + kHudControlsDy;
         
         int secPos = (int)(pos / 1000000);
         int secDur = (int)(dur / 1000000);
@@ -2495,7 +2498,7 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
         // Prev | Play/Pause | Next  (slow-mo further right)
         const float prevL = -0.115f, prevR = -0.065f;
         const float nextL = 0.065f, nextR = 0.115f;
-        const float btnB = -0.43f + kHudTransportDy, btnT = -0.38f + kHudTransportDy;
+        const float btnB = -0.43f + kHudControlsDy, btnT = -0.38f + kHudControlsDy;
 
         {
             const float a = m_hasPrevVideo ? 1.0f : 0.28f;
@@ -2511,7 +2514,7 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
         DrawUIElement(layerView, hudMvp, -0.025f, 0.025f, btnB, btnT, wR, wG, wB, 1.0f, btnMode);
 
         if (m_hudHoverPlayPause) {
-            DrawUIElement(layerView, hudMvp, -0.04f, 0.04f, -0.44f + kHudTransportDy, -0.37f + kHudTransportDy, wR, wG, wB, 0.2f, 0);
+            DrawUIElement(layerView, hudMvp, -0.04f, 0.04f, -0.44f + kHudControlsDy, -0.37f + kHudControlsDy, wR, wG, wB, 0.2f, 0);
         }
 
         {
@@ -2526,13 +2529,13 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
         // Slow-mo toggle (0.2x): white; on = full opacity + light backdrop
         const bool slowOn = m_player->isSlowMotion();
         if (slowOn) {
-            DrawUIElement(layerView, hudMvp, 0.145f, 0.215f, -0.422f + kHudTransportDy, -0.388f + kHudTransportDy, wR, wG, wB, 0.25f, 0);
-            DrawUIElement(layerView, hudMvp, 0.15f, 0.21f, -0.42f + kHudTransportDy, -0.39f + kHudTransportDy, wR, wG, wB, 1.0f, 5);
+            DrawUIElement(layerView, hudMvp, 0.145f, 0.215f, -0.422f + kHudControlsDy, -0.388f + kHudControlsDy, wR, wG, wB, 0.25f, 0);
+            DrawUIElement(layerView, hudMvp, 0.15f, 0.21f, -0.42f + kHudControlsDy, -0.39f + kHudControlsDy, wR, wG, wB, 1.0f, 5);
         } else {
-            DrawUIElement(layerView, hudMvp, 0.15f, 0.21f, -0.42f + kHudTransportDy, -0.39f + kHudTransportDy, wR, wG, wB, 0.55f, 5);
+            DrawUIElement(layerView, hudMvp, 0.15f, 0.21f, -0.42f + kHudControlsDy, -0.39f + kHudControlsDy, wR, wG, wB, 0.55f, 5);
         }
         if (m_hudHoverSlow) {
-            DrawUIElement(layerView, hudMvp, 0.14f, 0.22f, -0.425f + kHudTransportDy, -0.385f + kHudTransportDy, wR, wG, wB, 0.2f, 0);
+            DrawUIElement(layerView, hudMvp, 0.14f, 0.22f, -0.425f + kHudControlsDy, -0.385f + kHudControlsDy, wR, wG, wB, 0.2f, 0);
         }
 
         // Volume button sits just to the right of slow-mo. Click opens a short vertical slider.
@@ -3318,8 +3321,9 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
 
             const float pB = -0.37f + kHudTransportDy;
             const float pT = -0.35f + kHudTransportDy;
-            const float tB = -0.45f + kHudTransportDy;
-            const float tT = -0.39f + kHudTransportDy;
+            const float tB = -0.45f + kHudControlsDy;
+            const float tT = -0.39f + kHudControlsDy;
+            const float btnT = -0.38f + kHudControlsDy;
 
             bool hitTransport = false;
 
@@ -3388,7 +3392,7 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
             bool hitVolume = false;
             const float volBtnL = 0.235f, volBtnR = 0.295f;
             const float sL = 0.252f, sR = 0.278f;
-            const float sB = (-0.38f + kHudTransportDy) + 0.012f;
+            const float sB = btnT + 0.012f;
             const float sT = sB + 0.13f;
             if (!m_photoMode && m_volumeSliderOpen && hx >= (sL - 0.02f) && hx <= (sR + 0.02f) && hy >= (sB - 0.01f) &&
                 hy <= (sT + 0.02f)) {
@@ -3425,7 +3429,7 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
             float moreL = 0.f, moreR = 0.f;
             MoreButtonRect(moreL, moreR);
             float dL, dR, dB, dT;
-            DeleteMenuRect(moreL, moreR, (-0.38f + kHudTransportDy), dL, dR, dB, dT);
+            DeleteMenuRect(moreL, moreR, btnT, dL, dR, dB, dT);
             if (m_moreMenuOpen && hx >= dL - 0.01f && hx <= dR + 0.01f && hy >= dB - 0.01f && hy <= dT + 0.01f) {
                 hitDelete = true;
                 anyHit = true;
@@ -3459,9 +3463,9 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
                 }
             }
 
-            // Progress bar (avoid overlapping transport buttons and the volume slider)
+            // Progress bar (smaller downward pad so it does not eat into the button row)
             if (!hitTransport && !hitSlow && !hitVolume && !hitMore && !hitDelete && hx >= kHudProgressL &&
-                hx <= kHudProgressR && hy >= (pB - 0.04f) && hy <= (pT + 0.04f)) {
+                hx <= kHudProgressR && hy >= (pB - 0.02f) && hy <= (pT + 0.04f)) {
                 anyHit = true;
                 const float t = (hx - kHudProgressL) / (kHudProgressR - kHudProgressL);
                 m_hudHoverProgress = true;

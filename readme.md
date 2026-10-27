@@ -31,6 +31,9 @@ powershell -ExecutionPolicy Bypass -File .\install.ps1
 
 
 ## 版本更新记录
+- 1.28.7
+SMB 删除无写入权限时弹出居中对话框提示设置读写；HUD 进度条与下方按钮间距加大，减少误触。Quest 支持设备收窄为 Quest 3 / 3S。
+
 - 1.28.6
 更换应用图标（未来视界徽标，透明底、左右贴边）；同步中英文使用说明文案。
 

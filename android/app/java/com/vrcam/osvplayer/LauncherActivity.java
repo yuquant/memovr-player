@@ -2845,6 +2845,7 @@ public class LauncherActivity extends Activity {
         mIo.execute(() -> {
             int ok = 0;
             int fail = 0;
+            boolean accessDenied = false;
             String lastErr = null;
             for (BrowserEntry e : copy) {
                 try {
@@ -2858,12 +2859,18 @@ public class LauncherActivity extends Activity {
                     ok++;
                 } catch (Exception ex) {
                     fail++;
-                    lastErr = ex.getMessage();
+                    if (e.smb && SmbRepository.isAccessDenied(ex)) {
+                        accessDenied = true;
+                        lastErr = L.smbNoWritePermission();
+                    } else {
+                        lastErr = ex.getMessage();
+                    }
                     android.util.Log.w("OsvLauncher", "delete failed: " + e.path, ex);
                 }
             }
             final int okF = ok;
             final int failF = fail;
+            final boolean deniedF = accessDenied;
             final String errF = lastErr;
             runOnUiThread(() -> {
                 mSelecting = false;
@@ -2871,6 +2878,18 @@ public class LauncherActivity extends Activity {
                 updateManageButtons();
                 if (failF == 0) {
                     Toast.makeText(this, L.deletedOk(okF), Toast.LENGTH_SHORT).show();
+                } else if (deniedF) {
+                    // Dialog is centered and fully readable; Toast sits low and truncates on Quest.
+                    if (okF > 0) {
+                        mStatus.setText(L.deleteDone(okF, failF, ""));
+                    } else {
+                        mStatus.setText(L.smbNoWritePermissionTitle());
+                    }
+                    new android.app.AlertDialog.Builder(this)
+                            .setTitle(L.smbNoWritePermissionTitle())
+                            .setMessage(L.smbNoWritePermission())
+                            .setPositiveButton(L.ok(), null)
+                            .show();
                 } else {
                     String extra = errF != null
                             ? (L.isZh() ? ("（" + errF + "）") : (" (" + errF + ")"))

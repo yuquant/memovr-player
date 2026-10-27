@@ -6,9 +6,11 @@ import com.hierynomus.msdtyp.AccessMask;
 import com.hierynomus.msdtyp.FileTime;
 import com.hierynomus.msfscc.FileAttributes;
 import com.hierynomus.msfscc.fileinformation.FileIdBothDirectoryInformation;
+import com.hierynomus.mserref.NtStatus;
 import com.hierynomus.mssmb2.SMB2CreateDisposition;
 import com.hierynomus.mssmb2.SMB2CreateOptions;
 import com.hierynomus.mssmb2.SMB2ShareAccess;
+import com.hierynomus.mssmb2.SMBApiException;
 import com.hierynomus.smbj.SMBClient;
 import com.hierynomus.smbj.SmbConfig;
 import com.hierynomus.smbj.auth.AuthenticationContext;
@@ -359,6 +361,40 @@ public final class SmbRepository {
         return ms > 0 ? ms : 0L;
     }
 
+    /** Thrown when SMB delete/write is rejected (share is read-only or ACL denies write). */
+    public static final class AccessDeniedException extends IOException {
+        public AccessDeniedException(Throwable cause) {
+            super("ACCESS_DENIED", cause);
+        }
+    }
+
+    /** True if {@code t} or any cause is SMB STATUS_ACCESS_DENIED / our marker. */
+    public static boolean isAccessDenied(Throwable t) {
+        while (t != null) {
+            if (t instanceof AccessDeniedException) return true;
+            if (t instanceof SMBApiException) {
+                SMBApiException api = (SMBApiException) t;
+                if (api.getStatusCode() == 0xC0000022L) return true;
+                try {
+                    if (api.getStatus() == NtStatus.STATUS_ACCESS_DENIED) return true;
+                } catch (Throwable ignored) {
+                    // status enum lookup can fail for unknown codes
+                }
+            }
+            String m = t.getMessage();
+            if (m != null) {
+                String u = m.toUpperCase(Locale.US);
+                if (u.contains("ACCESS_DENIED") || u.contains("STATUS_ACCESS_DENIED")
+                        || u.contains("0xC0000022") || u.contains("NT_STATUS_ACCESS")
+                        || u.contains("PERMISSION DENIED") || u.contains("ACCESS IS DENIED")) {
+                    return true;
+                }
+            }
+            t = t.getCause();
+        }
+        return false;
+    }
+
     /**
      * Delete a file or directory under an SMB share.
      * {@code smbPath} is {@code share/rel/path}; share root itself cannot be deleted.
@@ -383,12 +419,10 @@ public final class SmbRepository {
                     share.rm(filePath);
                 }
             } catch (Exception e) {
-                String msg = e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName();
-                String u = msg.toUpperCase(Locale.US);
-                if (u.contains("ACCESS_DENIED") || u.contains("STATUS_ACCESS_DENIED")
-                        || u.contains("0xC0000022") || u.contains("NT_STATUS_ACCESS")) {
-                    throw new IOException("ACCESS_DENIED: 没有写入权限，请在电脑上为该共享设置读写权限", e);
+                if (isAccessDenied(e)) {
+                    throw new AccessDeniedException(e);
                 }
+                String msg = e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName();
                 if (e instanceof IOException) throw (IOException) e;
                 throw new IOException(msg, e);
             }

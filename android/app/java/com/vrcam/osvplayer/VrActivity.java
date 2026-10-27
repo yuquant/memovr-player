@@ -1,5 +1,6 @@
 package com.vrcam.osvplayer;
 
+import android.app.AlertDialog;
 import android.app.NativeActivity;
 import android.content.Intent;
 import android.graphics.Bitmap;
@@ -20,7 +21,6 @@ import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.util.ArrayList;
 import java.util.List;
-import java.util.Locale;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -483,28 +483,25 @@ public class VrActivity extends NativeActivity {
 
     private void showHudToast(String msg) {
         if (msg == null || msg.isEmpty()) return;
-        runOnUiThread(() -> Toast.makeText(this, msg, Toast.LENGTH_LONG).show());
+        // Short feedback only. Long / important copy uses {@link #showHudNotice}.
+        runOnUiThread(() -> Toast.makeText(this, msg, Toast.LENGTH_SHORT).show());
     }
 
-    private static boolean isSmbAccessDenied(Throwable t) {
-        while (t != null) {
-            String m = t.getMessage();
-            if (m != null) {
-                String u = m.toUpperCase(Locale.US);
-                if (u.contains("ACCESS_DENIED") || u.contains("STATUS_ACCESS_DENIED")
-                        || u.contains("0xC0000022") || u.contains("NT_STATUS_ACCESS")
-                        || u.contains("PERMISSION DENIED") || u.contains("ACCESS IS DENIED")) {
-                    return true;
-                }
-            }
-            String n = t.getClass().getName();
-            if (n != null && n.contains("SMBApiException") && m != null
-                    && m.toLowerCase(Locale.US).contains("access")) {
-                return true;
-            }
-            t = t.getCause();
-        }
-        return false;
+    /**
+     * Centered system dialog — readable on Quest (Toast sits low and truncates).
+     * targetSdk 30+ also blocks custom Toast views / gravity.
+     */
+    private void showHudNotice(String title, String message) {
+        if (message == null || message.isEmpty()) return;
+        runOnUiThread(() -> {
+            AppLang lang = AppLang.of(this);
+            new AlertDialog.Builder(this)
+                    .setTitle(title != null && !title.isEmpty() ? title : lang.smbNoWritePermissionTitle())
+                    .setMessage(message)
+                    .setPositiveButton(lang.ok(), null)
+                    .setCancelable(true)
+                    .show();
+        });
     }
 
     private BrowserEntry currentQueueEntry() {
@@ -552,14 +549,15 @@ public class VrActivity extends NativeActivity {
             }
         } catch (Exception ex) {
             Log.w(TAG, "delete failed " + entry.path, ex);
-            if (entry.smb && isSmbAccessDenied(ex)) {
-                showHudToast("删除失败：没有写入权限。请在电脑上为该共享文件夹设置读写权限。");
+            AppLang lang = AppLang.of(this);
+            if (entry.smb && SmbRepository.isAccessDenied(ex)) {
+                showHudNotice(lang.smbNoWritePermissionTitle(), lang.smbNoWritePermission());
                 return DELETE_SMB_DENIED;
             }
             String detail = ex.getMessage();
             showHudToast(detail != null && !detail.isEmpty()
-                    ? ("删除失败：" + detail)
-                    : "删除失败");
+                    ? (lang.isZh() ? ("删除失败：" + detail) : ("Delete failed: " + detail))
+                    : (lang.isZh() ? "删除失败" : "Delete failed"));
             return DELETE_FAILED;
         }
 
