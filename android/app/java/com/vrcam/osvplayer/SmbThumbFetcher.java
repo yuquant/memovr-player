@@ -2,27 +2,27 @@ package com.vrcam.osvplayer;
 
 import android.content.Context;
 import android.graphics.Bitmap;
-import android.media.MediaMetadataRetriever;
-import android.os.Handler;
-import android.os.HandlerThread;
-import android.os.ParcelFileDescriptor;
-import android.os.ProxyFileDescriptorCallback;
-import android.os.storage.StorageManager;
-import android.system.ErrnoException;
-import android.system.OsConstants;
+import android.media.MediaDataSource;
 import android.util.Log;
 
 import java.io.File;
-import java.io.FileDescriptor;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.util.Locale;
+import java.util.concurrent.Semaphore;
+import java.util.concurrent.TimeUnit;
 
-/** One-shot SMB thumbnail via ProxyFileDescriptor (independent of play session). */
+/**
+ * SMB thumbnails. Videos use {@link MediaDataSource} (not ProxyFileDescriptor) so
+ * MediaMetadataRetriever can seek moov/keyframes over SMB more reliably.
+ * Concurrent opens are limited — many parallel TCP sessions often fail silently.
+ */
 final class SmbThumbFetcher {
     private static final String TAG = "OsvSmbThumb";
     /** Below this, a single heap buffer is fine; above, spill to disk then subsample. */
     private static final long HEAP_THUMB_MAX = 2L * 1024L * 1024L;
+    /** A few SMB thumb sessions in parallel. One-at-a-time made a folder feel stuck. */
+    private static final Semaphore GATE = new Semaphore(3);
 
     private SmbThumbFetcher() {}
 
@@ -32,72 +32,80 @@ final class SmbThumbFetcher {
         if (playCache != null && playCache.isReady(entry)) {
             return ThumbnailCache.extractFile(playCache.resolve(entry).getAbsolutePath());
         }
-        if (!SmbRepository.get().isConnected()) return null;
+        if (!SmbRepository.get().isConnected()) {
+            Log.w(TAG, "skip video thumb: SMB not connected");
+            return null;
+        }
+        boolean locked = false;
+        try {
+            locked = GATE.tryAcquire(40, TimeUnit.SECONDS);
+            if (!locked) {
+                Log.e(TAG, "thumb gate timeout " + entry.name);
+                return null;
+            }
+            return fetchVideo(entry);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            Log.w(TAG, "thumb interrupted " + entry.name);
+            return null;
+        } finally {
+            if (locked) GATE.release();
+        }
+    }
 
+    private static Bitmap fetchVideo(BrowserEntry entry) {
         LocalRangeProxy.ContentSource src = null;
-        HandlerThread thread = null;
-        ParcelFileDescriptor pfd = null;
         try {
             src = SmbRepository.get().openContentSource(entry.path);
             final LocalRangeProxy.ContentSource source = src;
             final long fileSize = src.length() > 0 ? src.length() : entry.size;
-            if (fileSize <= 0) return null;
+            if (fileSize <= 0) {
+                Log.e(TAG, "bad size " + entry.path);
+                return null;
+            }
 
-            thread = new HandlerThread("osv-smb-thumb");
-            thread.start();
-            Handler handler = new Handler(thread.getLooper());
-            StorageManager sm = context.getSystemService(StorageManager.class);
-            if (sm == null) return null;
+            MediaDataSource ds = new MediaDataSource() {
+                @Override
+                public int readAt(long position, byte[] buffer, int offset, int size)
+                        throws IOException {
+                    if (position < 0 || buffer == null) {
+                        throw new IOException("bad readAt args");
+                    }
+                    if (position >= fileSize) return -1;
+                    int want = (int) Math.min(size, fileSize - position);
+                    want = Math.min(want, buffer.length - offset);
+                    if (want <= 0) return -1;
+                    int n = source.readAt(position, buffer, offset, want);
+                    return n <= 0 ? -1 : n;
+                }
 
-            pfd = sm.openProxyFileDescriptor(
-                    ParcelFileDescriptor.MODE_READ_ONLY,
-                    new ProxyFileDescriptorCallback() {
-                        @Override
-                        public long onGetSize() {
-                            return fileSize;
-                        }
+                @Override
+                public long getSize() {
+                    return fileSize;
+                }
 
-                        @Override
-                        public int onRead(long offset, int length, byte[] data) throws ErrnoException {
-                            try {
-                                if (offset >= fileSize) return 0;
-                                int want = (int) Math.min(length, fileSize - offset);
-                                want = Math.min(want, data.length);
-                                int n = source.readAt(offset, data, 0, want);
-                                return Math.max(0, n);
-                            } catch (IOException e) {
-                                Log.w(TAG, "read: " + e.getMessage());
-                                throw new ErrnoException("onRead", OsConstants.EIO);
-                            }
-                        }
+                @Override
+                public void close() {
+                    // ContentSource closed by fetchVideo finally.
+                }
+            };
 
-                        @Override
-                        public void onFsync() {}
-
-                        @Override
-                        public void onRelease() {}
-                    },
-                    handler);
-
-            return ThumbnailCache.extractFd(pfd.getFileDescriptor());
+            Bitmap b = ThumbnailCache.extractMediaDataSource(ds);
+            if (b == null) {
+                Log.e(TAG, "no frame " + entry.name + " size=" + fileSize);
+            } else {
+                Log.i(TAG, "ok " + entry.name + " " + b.getWidth() + "x" + b.getHeight());
+            }
+            return b;
         } catch (Throwable e) {
-            Log.w(TAG, "fetch failed " + entry.path + ": " + e.getMessage());
+            Log.e(TAG, "fetch failed " + entry.path + ": " + e.getMessage());
             return null;
         } finally {
-            if (pfd != null) {
-                try {
-                    pfd.close();
-                } catch (Exception ignored) {
-                }
-            }
             if (src != null) {
                 try {
                     src.close();
                 } catch (Exception ignored) {
                 }
-            }
-            if (thread != null) {
-                thread.quitSafely();
             }
         }
     }
@@ -107,12 +115,25 @@ final class SmbThumbFetcher {
      * after VR exit when the heap is already tight.
      */
     private static Bitmap fetchStill(Context context, BrowserEntry entry) {
+        if (!SmbRepository.get().isConnected()) {
+            Log.w(TAG, "skip still thumb: SMB not connected");
+            return null;
+        }
+        boolean locked = false;
         LocalRangeProxy.ContentSource src = null;
         File tmp = null;
         try {
+            locked = GATE.tryAcquire(40, TimeUnit.SECONDS);
+            if (!locked) {
+                Log.e(TAG, "still gate timeout " + entry.name);
+                return null;
+            }
             src = SmbRepository.get().openContentSource(entry.path);
             long size = src.length() > 0 ? src.length() : entry.size;
-            if (size <= 0 || size > Integer.MAX_VALUE) return null;
+            if (size <= 0 || size > Integer.MAX_VALUE) {
+                Log.e(TAG, "bad still size " + entry.path + " size=" + size);
+                return null;
+            }
 
             if (size <= HEAP_THUMB_MAX) {
                 byte[] data = new byte[(int) size];
@@ -125,13 +146,18 @@ final class SmbThumbFetcher {
                     System.arraycopy(chunk, 0, data, off, n);
                     off += n;
                 }
-                if (off <= 0) return null;
+                if (off <= 0) {
+                    Log.e(TAG, "still empty read " + entry.name);
+                    return null;
+                }
                 if (off < data.length) {
                     byte[] trimmed = new byte[off];
                     System.arraycopy(data, 0, trimmed, 0, off);
                     data = trimmed;
                 }
-                return ThumbnailCache.extractJpegBytes(data);
+                Bitmap b = ThumbnailCache.extractJpegBytes(data);
+                if (b == null) Log.e(TAG, "still decode null " + entry.name);
+                return b;
             }
 
             File dir = new File(context.getCacheDir(), "smb_thumb");
@@ -148,10 +174,15 @@ final class SmbThumbFetcher {
                     written += n;
                 }
             }
-            if (written <= 0) return null;
-            return ThumbnailCache.extractStillFile(tmp.getAbsolutePath());
+            if (written <= 0) {
+                Log.e(TAG, "still spill empty " + entry.name);
+                return null;
+            }
+            Bitmap b = ThumbnailCache.extractStillFile(tmp.getAbsolutePath());
+            if (b == null) Log.e(TAG, "still file decode null " + entry.name);
+            return b;
         } catch (Throwable e) {
-            Log.w(TAG, "still thumb failed " + entry.path + ": " + e.getMessage());
+            Log.e(TAG, "still thumb failed " + entry.path + ": " + e.getMessage());
             return null;
         } finally {
             if (tmp != null) {
@@ -164,6 +195,7 @@ final class SmbThumbFetcher {
                 } catch (Exception ignored) {
                 }
             }
+            if (locked) GATE.release();
         }
     }
 

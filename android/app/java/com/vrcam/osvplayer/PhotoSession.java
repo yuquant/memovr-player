@@ -28,6 +28,7 @@ final class PhotoSession {
     private static final String TAG = "OsvPhoto";
     private static final int PREFETCH = 5;
     private static final int MAX_EDGE = 8192;
+    /** Half of the previous 2048 thumb decode, matching the video thumb box. */
     private static final int THUMB_MAX_EDGE = 1024;
     /** Compressed blobs larger than this stay on disk only (avoids OOM on big PNG). */
     private static final int HEAP_CACHE_MAX = 8 * 1024 * 1024;

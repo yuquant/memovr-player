@@ -4,7 +4,9 @@ import android.content.Context;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
 import android.graphics.Color;
+import android.media.MediaDataSource;
 import android.media.MediaMetadataRetriever;
+import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
 import android.util.Log;
@@ -14,11 +16,15 @@ import android.widget.ImageView;
 import java.io.File;
 import java.io.FileDescriptor;
 import java.io.FileOutputStream;
+import java.lang.ref.WeakReference;
 import java.security.MessageDigest;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Locale;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -29,23 +35,61 @@ import java.util.concurrent.atomic.AtomicInteger;
  */
 public final class ThumbnailCache {
     private static final String TAG = "OsvThumb";
-    private static final int MAX_EDGE = 384;
+    /**
+     * Longest side kept after crop. Half of the previous 1024 cap so each thumb
+     * decodes fewer pixels; still near the Quest grid cell size.
+     */
+    private static final int MAX_EDGE = 512;
+    /**
+     * Decode box before crop. SBS thumbs keep only the center quarter of the width,
+     * so the frame must be decoded wider than {@link #MAX_EDGE}.
+     */
+    private static final int DECODE_EDGE = 1024;
     /** Disk thumbnail directory cap. Oldest last-used files are deleted past this. */
     private static final long MAX_DISK_BYTES = 200L * 1024L * 1024L;
     /** Bump to invalidate previously saved bad SMB/local thumbs. */
-    private static final String KEY_VER = "v7:";
+    private static final String KEY_VER = "v9:";
     /** Center crop relative to fisheye diameter (keep inside the circle). */
     private static final float FISHEYE_CROP_FRAC = 0.58f;
+    /** One retry only — repeated seeks were blocking the rest of the folder. */
+    private static final int MAX_EXTRACT_ATTEMPTS = 2;
+    private static final long RETRY_BASE_MS = 400L;
 
     private final Context appCtx;
     private final File dir;
     private final LruCache<String, Bitmap> memory;
-    private final ExecutorService pool = Executors.newFixedThreadPool(2);
+    private final ExecutorService pool = Executors.newFixedThreadPool(3);
+    /** Latest ImageView waiting for a key (cells get rebound while a fetch is in flight). */
+    private final ConcurrentHashMap<String, WeakReference<ImageView>> targets = new ConcurrentHashMap<>();
+    private final Set<String> inflight = ConcurrentHashMap.newKeySet();
     private final Handler main = new Handler(Looper.getMainLooper());
     private final Object diskMu = new Object();
     /** True while VR/SMB playback owns the network — skip new thumb fetches. */
     private final AtomicBoolean paused = new AtomicBoolean(false);
     private final AtomicInteger pauseGen = new AtomicInteger(0);
+    /** Network/extract jobs deferred while {@link #paused}; flushed on resume. */
+    private final List<PendingThumb> pending = new ArrayList<>();
+
+    private static final class PendingThumb {
+        final WeakReference<ImageView> viewRef;
+        final BrowserEntry entry;
+        final SmbPlayCache playCache;
+        final String playUrlOrNull;
+        final boolean smb;
+        final String key;
+        final int attempts;
+
+        PendingThumb(ImageView view, BrowserEntry entry, SmbPlayCache playCache,
+                     String playUrlOrNull, boolean smb, String key, int attempts) {
+            this.viewRef = new WeakReference<>(view);
+            this.entry = entry;
+            this.playCache = playCache;
+            this.playUrlOrNull = playUrlOrNull;
+            this.smb = smb;
+            this.key = key;
+            this.attempts = attempts;
+        }
+    }
 
     /** Pause thumbnail SMB/local work so play prefetch is not starved. */
     public void pauseForPlayback() {
@@ -57,10 +101,62 @@ public final class ThumbnailCache {
     public void resumeAfterPlayback() {
         paused.set(false);
         Log.i(TAG, "resumed after playback");
+        flushPending();
     }
 
     private boolean thumbWorkAllowed(int gen) {
         return !paused.get() && gen == pauseGen.get();
+    }
+
+    private void enqueuePending(ImageView view, BrowserEntry entry, SmbPlayCache playCache,
+                                String playUrlOrNull, boolean smb, String key, int attempts) {
+        if (view == null || entry == null || key == null) return;
+        synchronized (pending) {
+            for (Iterator<PendingThumb> it = pending.iterator(); it.hasNext(); ) {
+                PendingThumb p = it.next();
+                if (key.equals(p.key)) it.remove();
+            }
+            pending.add(new PendingThumb(view, entry, playCache, playUrlOrNull, smb, key, attempts));
+        }
+    }
+
+    private void flushPending() {
+        final List<PendingThumb> copy;
+        synchronized (pending) {
+            if (pending.isEmpty()) return;
+            copy = new ArrayList<>(pending);
+            pending.clear();
+        }
+        for (PendingThumb p : copy) {
+            ImageView v = p.viewRef.get();
+            if (v == null) continue;
+            main.post(() -> {
+                if (!p.key.equals(v.getTag())) return;
+                if (p.smb) {
+                    extractSmbAsync(v, p.entry, p.playCache, p.key, p.attempts);
+                } else {
+                    requestExtract(v, p.entry, p.playUrlOrNull, p.attempts);
+                }
+            });
+        }
+    }
+
+    private void scheduleRetry(ImageView view, BrowserEntry entry, SmbPlayCache playCache,
+                               String playUrlOrNull, boolean smb, String key, int nextAttempt) {
+        if (nextAttempt >= MAX_EXTRACT_ATTEMPTS) return;
+        long delay = RETRY_BASE_MS * (1L << Math.min(nextAttempt, 2));
+        main.postDelayed(() -> {
+            if (!key.equals(view.getTag())) return;
+            if (paused.get()) {
+                enqueuePending(view, entry, playCache, playUrlOrNull, smb, key, nextAttempt);
+                return;
+            }
+            if (smb) {
+                extractSmbAsync(view, entry, playCache, key, nextAttempt);
+            } else {
+                requestExtract(view, entry, playUrlOrNull, nextAttempt);
+            }
+        }, delay);
     }
 
     public ThumbnailCache(Context context) {
@@ -131,23 +227,21 @@ public final class ThumbnailCache {
         // Keep parent/rounded plate; do not replace with a square ColorDrawable.
         File disk = diskFile(key);
         if (disk.exists()) {
+            trackTarget(key, view);
             pool.execute(() -> {
                 Bitmap b = BitmapFactory.decodeFile(disk.getAbsolutePath());
-                if (b != null && isUsefulFrame(b)) {
+                if (b != null) {
                     touch(disk);
-                    memory.put(key, b);
-                    main.post(() -> {
-                        if (key.equals(view.getTag())) view.setImageBitmap(b);
-                    });
+                    deliver(key, b);
                 } else {
                     //noinspection ResultOfMethodCallIgnored
                     disk.delete();
-                    requestExtract(view, entry, playUrlOrNull);
+                    requestExtract(view, entry, playUrlOrNull, 0);
                 }
             });
             return;
         }
-        requestExtract(view, entry, playUrlOrNull);
+        requestExtract(view, entry, playUrlOrNull, 0);
     }
 
     /** Async SMB thumbnail (complete local cache or on-demand SMB read). */
@@ -163,60 +257,115 @@ public final class ThumbnailCache {
         view.setImageBitmap(null);
         File disk = diskFile(key);
         if (disk.exists()) {
+            trackTarget(key, view);
             pool.execute(() -> {
-                if (paused.get()) return;
                 Bitmap b = BitmapFactory.decodeFile(disk.getAbsolutePath());
-                if (b != null && isUsefulFrame(b)) {
+                if (b != null) {
                     touch(disk);
-                    memory.put(key, b);
-                    main.post(() -> {
-                        if (key.equals(view.getTag())) view.setImageBitmap(b);
-                    });
+                    deliver(key, b);
                 } else {
                     //noinspection ResultOfMethodCallIgnored
                     disk.delete();
-                    extractSmbAsync(view, entry, playCache, key);
+                    extractSmbAsync(view, entry, playCache, key, 0);
                 }
             });
             return;
         }
-        extractSmbAsync(view, entry, playCache, key);
+        extractSmbAsync(view, entry, playCache, key, 0);
     }
 
-    private void extractSmbAsync(ImageView view, BrowserEntry entry, SmbPlayCache playCache, String key) {
-        if (paused.get()) return;
+    private void extractSmbAsync(ImageView view, BrowserEntry entry, SmbPlayCache playCache,
+                                 String key, int attempt) {
+        trackTarget(key, view);
+        if (paused.get()) {
+            enqueuePending(view, entry, playCache, null, true, key, attempt);
+            return;
+        }
+        if (!inflight.add(key)) return;
         final int gen = pauseGen.get();
         pool.execute(() -> {
-            if (!thumbWorkAllowed(gen)) return;
-            Bitmap b = SmbThumbFetcher.fetch(appCtx, entry, playCache);
-            if (!thumbWorkAllowed(gen)) return;
-            if (b == null || !isUsefulFrame(b)) return;
-            memory.put(key, b);
-            saveDisk(key, b);
-            main.post(() -> {
-                if (key.equals(view.getTag())) view.setImageBitmap(b);
-            });
+            boolean retry = false;
+            try {
+                if (!thumbWorkAllowed(gen)) {
+                    enqueuePending(view, entry, playCache, null, true, key, attempt);
+                    return;
+                }
+                Bitmap b = null;
+                try {
+                    b = SmbThumbFetcher.fetch(appCtx, entry, playCache);
+                } catch (Throwable e) {
+                    Log.w(TAG, "smb thumb: " + e.getMessage());
+                }
+                if (!thumbWorkAllowed(gen)) {
+                    enqueuePending(view, entry, playCache, null, true, key, attempt);
+                    return;
+                }
+                if (b == null) {
+                    retry = true;
+                    return;
+                }
+                deliver(key, b);
+            } finally {
+                inflight.remove(key);
+            }
+            if (retry) scheduleRetry(view, entry, playCache, null, true, key, attempt + 1);
         });
     }
 
-    private void requestExtract(ImageView view, BrowserEntry entry, String playUrlOrNull) {
+    private void trackTarget(String key, ImageView view) {
+        targets.put(key, new WeakReference<>(view));
+    }
+
+    /** Cache and paint whichever cell currently shows this key. */
+    private void deliver(String key, Bitmap b) {
+        memory.put(key, b);
+        saveDisk(key, b);
+        main.post(() -> {
+            WeakReference<ImageView> ref = targets.get(key);
+            ImageView v = ref != null ? ref.get() : null;
+            if (v != null && key.equals(v.getTag())) v.setImageBitmap(b);
+        });
+    }
+
+    private void requestExtract(ImageView view, BrowserEntry entry, String playUrlOrNull, int attempt) {
         if (entry.isDir()) return;
-        if (paused.get()) return;
         final String key = cacheKey(entry);
         final String localPath = !entry.smb ? entry.path : null;
         final String httpUrl = entry.smb ? playUrlOrNull : null;
         if (localPath == null && (httpUrl == null || httpUrl.isEmpty())) return;
+        trackTarget(key, view);
+        if (paused.get()) {
+            enqueuePending(view, entry, null, playUrlOrNull, false, key, attempt);
+            return;
+        }
+        if (!inflight.add(key)) return;
         final int gen = pauseGen.get();
         pool.execute(() -> {
-            if (!thumbWorkAllowed(gen)) return;
-            Bitmap b = localPath != null ? extractFile(localPath) : extractHttp(httpUrl);
-            if (!thumbWorkAllowed(gen)) return;
-            if (b == null || !isUsefulFrame(b)) return;
-            memory.put(key, b);
-            saveDisk(key, b);
-            main.post(() -> {
-                if (key.equals(view.getTag())) view.setImageBitmap(b);
-            });
+            boolean retry = false;
+            try {
+                if (!thumbWorkAllowed(gen)) {
+                    enqueuePending(view, entry, null, playUrlOrNull, false, key, attempt);
+                    return;
+                }
+                Bitmap b = null;
+                try {
+                    b = localPath != null ? extractFile(localPath) : extractHttp(httpUrl);
+                } catch (Throwable e) {
+                    Log.w(TAG, "extract: " + e.getMessage());
+                }
+                if (!thumbWorkAllowed(gen)) {
+                    enqueuePending(view, entry, null, playUrlOrNull, false, key, attempt);
+                    return;
+                }
+                if (b == null) {
+                    retry = true;
+                    return;
+                }
+                deliver(key, b);
+            } finally {
+                inflight.remove(key);
+            }
+            if (retry) scheduleRetry(view, entry, null, playUrlOrNull, false, key, attempt + 1);
         });
     }
 
@@ -292,6 +441,21 @@ public final class ThumbnailCache {
         }
     }
 
+    /** SMB video thumbs: seekable source without ProxyFileDescriptor. */
+    static Bitmap extractMediaDataSource(MediaDataSource ds) {
+        MediaMetadataRetriever r = new MediaMetadataRetriever();
+        try {
+            r.setDataSource(ds);
+            // Skip getEmbeddedPicture — rare on camera VR files and adds costly SMB seeks.
+            return pickFrame(r);
+        } catch (Exception e) {
+            Log.w(TAG, "extract MediaDataSource failed: " + e.getMessage());
+            return null;
+        } finally {
+            releaseQuiet(r);
+        }
+    }
+
     private static Bitmap extractHttp(String httpUrl) {
         MediaMetadataRetriever r = new MediaMetadataRetriever();
         try {
@@ -305,29 +469,53 @@ public final class ThumbnailCache {
         }
     }
 
+    /** Fractions of duration. Nearest keyframe; at most three seeks. */
+    private static final float[] THUMB_FRACTIONS = {0.30f, 0.50f, 0.80f};
+
     private static Bitmap pickFrame(MediaMetadataRetriever r) {
-        long[] candidates = new long[]{
-                1_000_000L,
-                3_000_000L,
-                0L,
-                5_000_000L,
-                10_000_000L
-        };
-        for (long t : candidates) {
-            Bitmap frame = null;
-            try {
-                frame = r.getFrameAtTime(t, MediaMetadataRetriever.OPTION_CLOSEST_SYNC);
-                if (frame == null) {
-                    frame = r.getFrameAtTime(t, MediaMetadataRetriever.OPTION_CLOSEST);
-                }
-            } catch (Exception ignored) {
+        long durUs = durationUs(r);
+        if (durUs <= 0) {
+            Log.w(TAG, "thumb skip: no duration");
+            return null;
+        }
+        for (int i = 0; i < THUMB_FRACTIONS.length; i++) {
+            long t = (long) (durUs * THUMB_FRACTIONS[i]);
+            if (t >= durUs) t = durUs - 1;
+            Bitmap frame = frameAt(r, t);
+            if (frame == null) continue;
+            boolean last = i == THUMB_FRACTIONS.length - 1;
+            if (!last && !isUsefulFrame(frame)) {
+                frame.recycle();
+                continue;
             }
-            if (frame != null && isUsefulFrame(frame)) {
-                return processFrame(frame);
-            }
-            if (frame != null) frame.recycle();
+            return processFrame(frame);
         }
         return null;
+    }
+
+    /** Container duration in microseconds. METADATA_KEY_DURATION is milliseconds. */
+    private static long durationUs(MediaMetadataRetriever r) {
+        try {
+            String dur = r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION);
+            if (dur == null) return 0L;
+            long ms = Long.parseLong(dur.trim());
+            return ms > 0 ? ms * 1000L : 0L;
+        } catch (Exception e) {
+            return 0L;
+        }
+    }
+
+    private static Bitmap frameAt(MediaMetadataRetriever r, long timeUs) {
+        try {
+            if (Build.VERSION.SDK_INT >= 27) {
+                Bitmap scaled = r.getScaledFrameAtTime(
+                        timeUs, MediaMetadataRetriever.OPTION_CLOSEST_SYNC, DECODE_EDGE, DECODE_EDGE);
+                if (scaled != null) return scaled;
+            }
+            return r.getFrameAtTime(timeUs, MediaMetadataRetriever.OPTION_CLOSEST_SYNC);
+        } catch (Exception e) {
+            return null;
+        }
     }
 
     /** Reject solid black / near-empty decode failures. */
@@ -344,14 +532,15 @@ public final class ThumbnailCache {
                 int c = b.getPixel(x, y);
                 int l = (Color.red(c) * 3 + Color.green(c) * 6 + Color.blue(c)) / 10;
                 lumSum += l;
-                if (l > 18) nonBlack++;
+                if (l > 14) nonBlack++;
                 samples++;
             }
         }
         if (samples < 4) return false;
         double avg = lumSum / (double) samples;
         double ratio = nonBlack / (double) samples;
-        return avg > 12.0 && ratio > 0.08;
+        // Slightly looser than before — dark fisheye intros were rejected too often.
+        return avg > 8.0 && ratio > 0.05;
     }
 
     /** Dark corners + brighter center ≈ circular fisheye in a rectangular frame. */
@@ -453,7 +642,7 @@ public final class ThumbnailCache {
     private void saveDisk(String key, Bitmap b) {
         synchronized (diskMu) {
             try (FileOutputStream fos = new FileOutputStream(diskFile(key))) {
-                b.compress(Bitmap.CompressFormat.JPEG, 85, fos);
+                b.compress(Bitmap.CompressFormat.JPEG, 92, fos);
             } catch (Exception e) {
                 Log.w(TAG, "save thumb: " + e.getMessage());
                 return;
