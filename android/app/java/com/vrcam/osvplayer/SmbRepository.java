@@ -54,8 +54,10 @@ public final class SmbRepository {
     }
 
     private final Object lock = new Object();
+    /** Directory / share RPCs. Not the lock {@link #isConnected()} used to take. */
+    private final Object browseIo = new Object();
     private SMBClient client;
-    private Connection connection;
+    private volatile Connection connection;
     private Session session;
     /** Separate fat-pipe session for media reads. Browse stays on 1MB so SRVSVC works. */
     private SMBClient playClient;
@@ -191,9 +193,14 @@ public final class SmbRepository {
         playClient = null;
     }
 
+    /** Lock-free so the UI thread is not stuck behind an in-flight directory listing. */
     public boolean isConnected() {
-        synchronized (lock) {
-            return session != null && connection != null && connection.isConnected();
+        Connection c = connection;
+        if (c == null) return false;
+        try {
+            return c.isConnected();
+        } catch (Exception e) {
+            return false;
         }
     }
 
@@ -213,12 +220,16 @@ public final class SmbRepository {
     private void closeSocketsLocked() {
         closePlayLocked();
         playPipeConfig = null;
-        try {
-            if (openShare != null) openShare.close();
-        } catch (Exception ignored) {
+        // Wait out an in-flight list() so the share is not closed under its RPC.
+        // Callers on the UI thread must not invoke disconnect() directly.
+        synchronized (browseIo) {
+            try {
+                if (openShare != null) openShare.close();
+            } catch (Exception ignored) {
+            }
+            openShare = null;
+            openShareName = null;
         }
-        openShare = null;
-        openShareName = null;
         try {
             if (session != null) session.close();
         } catch (Exception ignored) {
@@ -326,7 +337,7 @@ public final class SmbRepository {
         String dir = normalizeDir(path);
         List<BrowserEntry> out = new ArrayList<>();
         List<FileIdBothDirectoryInformation> files;
-        synchronized (lock) {
+        synchronized (browseIo) {
             files = new ArrayList<>(share.list(dir));
         }
         for (FileIdBothDirectoryInformation f : files) {

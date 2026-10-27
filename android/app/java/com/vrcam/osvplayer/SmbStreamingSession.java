@@ -27,9 +27,9 @@ import java.util.concurrent.atomic.AtomicLong;
 /**
  * Instant SMB play via {@link StorageManager#openProxyFileDescriptor}.
  * Prefetch is measured in media seconds (file size / duration):
- * keep filling while fewer than 10s remain ahead of the demuxer, up to 20s.
+ * keep filling while fewer than 5s remain ahead of the demuxer, up to 20s.
  * Startup and seek still show the current frame as soon as that picture's
- * bytes are in; further reads wait until 10s is buffered so playback does not
+ * bytes are in; further reads wait until 5s is buffered so playback does not
  * hitch on the next keyframe. Already-decoded frames keep moving until then.
  */
 public final class SmbStreamingSession {
@@ -37,11 +37,11 @@ public final class SmbStreamingSession {
     /**
      * Blocks to have contiguous at the playhead before handing the FD over.
      * One block is enough to open; the player shows the first picture from the
-     * keyframe read while the 10s cushion keeps filling.
+     * keyframe read while the 5s cushion keeps filling.
      */
     private static final int INITIAL_BUFFER_BLOCKS = 1;
     /** Do not read further until this much media is cached ahead of the demuxer. */
-    private static final double RESUME_AHEAD_SEC = 10.0;
+    private static final double RESUME_AHEAD_SEC = 5.0;
     /** Keep prefetching until this much media is cached ahead of the demuxer. */
     private static final double TARGET_AHEAD_SEC = 20.0;
     /** Used only until the player reports duration (~40 Mbps). */
@@ -77,7 +77,7 @@ public final class SmbStreamingSession {
     private final AtomicBoolean fillingToTarget = new AtomicBoolean(true);
     /** True while the picture is held (startup cushion or playback reached cache end). */
     private final AtomicBoolean rebufferHold = new AtomicBoolean(true);
-    /** False until the first 10s are buffered, so playback does not start into a hole. */
+    /** False until the first 5s are buffered, so playback does not start into a hole. */
     private final AtomicBoolean playbackPrimed = new AtomicBoolean(false);
     /**
      * {@code size * time / duration} is not the keyframe. After a seek the decoder's
@@ -207,7 +207,7 @@ public final class SmbStreamingSession {
 
     /**
      * How hard OSV IMU side-reads may push.
-     * 0 = the 20s cushion is full (prefetch is idle). 1 = at least 10s ahead, read slowly.
+     * 0 = the 20s cushion is full (prefetch is idle). 1 = at least 5s ahead, read slowly.
      * 2 = pause so the picture can fill.
      */
     public static int sideIoPace() {
@@ -422,7 +422,7 @@ public final class SmbStreamingSession {
 
     /**
      * Block open only until the first playhead block is in, so the player can
-     * decode the current picture. The 10s cushion keeps filling in the background
+     * decode the current picture. The 5s cushion keeps filling in the background
      * and still gates continuous playback. HUD stays on buffering until then.
      */
     private void awaitInitialBuffer(int blocks) {
@@ -671,8 +671,8 @@ public final class SmbStreamingSession {
             }
             return true;
         }
-        // Ahead of the demuxer: under 10s, stop reads so workers (not the decoder
-        // thread) refill. At/above 10s, play, while prefetch keeps going to 20s.
+        // Ahead of the demuxer: under 5s, stop reads so workers (not the decoder
+        // thread) refill. At/above 5s, play, while prefetch keeps going to 20s.
         if (restCached || aheadSatisfiedFrom(head, RESUME_AHEAD_SEC)) {
             if (rebufferHold.get()) {
                 rebufferHold.set(false);

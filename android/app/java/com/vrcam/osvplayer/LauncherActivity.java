@@ -1245,11 +1245,17 @@ public class LauncherActivity extends Activity {
             return;
         }
         if (mSmbPath == null || mSmbPath.isEmpty()) {
-            // leave host → back to scan list
-            SmbRepository.get().disconnect();
+            // leave host → back to scan list. Disconnect on the IO thread so a
+            // folder-mosaic listing cannot freeze Back on the UI thread.
             mSmbHost = null;
             mAddHostBtn.setVisibility(View.VISIBLE);
             saveBrowseState();
+            mIo.execute(() -> {
+                try {
+                    SmbRepository.get().disconnect();
+                } catch (Exception ignored) {
+                }
+            });
             reload();
             return;
         }
@@ -1313,10 +1319,12 @@ public class LauncherActivity extends Activity {
             SmbStreamingSession.releaseCurrent();
         } catch (Exception ignored) {
         }
-        try {
-            SmbRepository.get().disconnect();
-        } catch (Exception ignored) {
-        }
+        mIo.execute(() -> {
+            try {
+                SmbRepository.get().disconnect();
+            } catch (Exception ignored) {
+            }
+        });
         try {
             if (mSmbCache != null) mSmbCache.clearAll();
         } catch (Exception ignored) {
