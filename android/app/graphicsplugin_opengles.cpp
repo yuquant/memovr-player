@@ -3605,10 +3605,6 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
             m_limitedExpand = !m_limitedExpand;
             LogColorState();
         }
-        if (input.yPressed) {
-            m_showModePatch = !m_showModePatch;
-            Log::Write(Log::Level::Error, Fmt("color patch %s", m_showModePatch ? "on" : "off"));
-        }
 
         // ==========================
         // 摇杆控制逻辑 (连续快进/快退 & 图像调整)
@@ -3890,7 +3886,7 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
     float m_saturation{1.08f};
 #endif
     bool m_limitedExpand{false};
-    bool m_showModePatch{true};
+    bool m_showModePatch{false};  // debug corner swatch; keep off (Equirect2 maps it into a left-eye wedge)
     float m_exposure{1.0f};
     float m_gamma{1.0f};
 

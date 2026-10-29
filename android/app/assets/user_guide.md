@@ -39,5 +39,6 @@
 
 ## 作者信息
 
-- 作者：yuyoujiutian
-- 邮箱：569721942@qq.com
+- 作者：memovr
+- 邮箱：memovr180@gmail.com
+

@@ -93,6 +93,8 @@ public class LauncherActivity extends Activity {
     private static final String FAV_PATH_PHOTOS = "__fav__/photos";
     /** Per-directory sort. Default is creation time, newest first. */
     private static final String SORT_DEFAULT = "ctime:desc";
+    /** Last {@code versionCode} for which About was auto-opened (first install / upgrade). */
+    private static final String PREF_LAST_SEEN_VERSION = "last_seen_version_code";
 
     /** Removable / secondary volume shown as a left-nav entry. */
     private static final class ExtVolume {
@@ -1211,7 +1213,37 @@ public class LauncherActivity extends Activity {
             return;
         }
         restoreBrowseState();
-        reload();
+        if (consumeShowAboutAfterUpdate()) {
+            setMode(MODE_ABOUT);
+        } else {
+            reload();
+        }
+    }
+
+    private int currentVersionCode() {
+        try {
+            if (Build.VERSION.SDK_INT >= 28) {
+                return (int) getPackageManager()
+                        .getPackageInfo(getPackageName(), 0).getLongVersionCode();
+            }
+            //noinspection deprecation
+            return getPackageManager().getPackageInfo(getPackageName(), 0).versionCode;
+        } catch (Exception e) {
+            return 0;
+        }
+    }
+
+    /**
+     * True once per app versionCode (fresh install or upgrade). Marks the version as
+     * seen so later launches restore the last browse location instead.
+     */
+    private boolean consumeShowAboutAfterUpdate() {
+        int ver = currentVersionCode();
+        if (ver <= 0) return false;
+        SharedPreferences sp = getPrefs();
+        if (sp.getInt(PREF_LAST_SEEN_VERSION, 0) == ver) return false;
+        sp.edit().putInt(PREF_LAST_SEEN_VERSION, ver).apply();
+        return true;
     }
 
     private void goUp() {

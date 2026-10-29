@@ -18,10 +18,13 @@ powershell -ExecutionPolicy Bypass -File .\install.ps1
 ```
 
 ## TODO
+- 增加shorts功能，按住一个键记录精华部分
+- 建议收集
 - 支持pico
 - 增加360视频支持
 - 增加校准支持
 - 设置osv格式相机类型、qoocam 3 ultra相机类型
+- 功能路线图
 
 ## 其他可能功能
 - VR格式自动识别
@@ -31,6 +34,9 @@ powershell -ExecutionPolicy Bypass -File .\install.ps1
 
 
 ## 版本更新记录
+- 1.28.10
+关闭 SBS ERP 调试色块（消除左眼下方红三角）；去掉 Y 键开关；首次安装或升级后自动打开关于页；同步作者联系信息。
+
 - 1.28.9
 SMB 返回上一级不再被文件夹封面的目录查询堵住（避免无响应闪退）；开播预读从 10 秒改为 5 秒。
 
