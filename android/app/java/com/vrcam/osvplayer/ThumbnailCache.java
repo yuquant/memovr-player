@@ -95,11 +95,13 @@ public final class ThumbnailCache {
     public void pauseForPlayback() {
         paused.set(true);
         pauseGen.incrementAndGet();
+        DurationCache.pauseForPlayback();
         Log.i(TAG, "paused for playback");
     }
 
     public void resumeAfterPlayback() {
         paused.set(false);
+        DurationCache.resumeAfterPlayback();
         Log.i(TAG, "resumed after playback");
         flushPending();
     }
@@ -292,9 +294,12 @@ public final class ThumbnailCache {
                 }
                 Bitmap b = null;
                 try {
+                    DurationCache.beginNote(entry.prefsKey());
                     b = SmbThumbFetcher.fetch(appCtx, entry, playCache);
                 } catch (Throwable e) {
                     Log.w(TAG, "smb thumb: " + e.getMessage());
+                } finally {
+                    DurationCache.endNote();
                 }
                 if (!thumbWorkAllowed(gen)) {
                     enqueuePending(view, entry, playCache, null, true, key, attempt);
@@ -340,6 +345,7 @@ public final class ThumbnailCache {
         }
         if (!inflight.add(key)) return;
         final int gen = pauseGen.get();
+        final String prefsKey = entry.prefsKey();
         pool.execute(() -> {
             boolean retry = false;
             try {
@@ -349,9 +355,12 @@ public final class ThumbnailCache {
                 }
                 Bitmap b = null;
                 try {
+                    DurationCache.beginNote(prefsKey);
                     b = localPath != null ? extractFile(localPath) : extractHttp(httpUrl);
                 } catch (Throwable e) {
                     Log.w(TAG, "extract: " + e.getMessage());
+                } finally {
+                    DurationCache.endNote();
                 }
                 if (!thumbWorkAllowed(gen)) {
                     enqueuePending(view, entry, null, playUrlOrNull, false, key, attempt);
@@ -375,9 +384,16 @@ public final class ThumbnailCache {
         String key = cacheKey(entry);
         if (memory.get(key) != null || diskFile(key).exists()) return;
         final int gen = pauseGen.get();
+        final String prefsKey = entry.prefsKey();
         pool.execute(() -> {
             if (!thumbWorkAllowed(gen)) return;
-            Bitmap b = extractFile(entry.path);
+            Bitmap b;
+            DurationCache.beginNote(prefsKey);
+            try {
+                b = extractFile(entry.path);
+            } finally {
+                DurationCache.endNote();
+            }
             if (!thumbWorkAllowed(gen)) return;
             if (b == null || !isUsefulFrame(b)) return;
             memory.put(key, b);
@@ -474,6 +490,7 @@ public final class ThumbnailCache {
 
     private static Bitmap pickFrame(MediaMetadataRetriever r) {
         long durUs = durationUs(r);
+        DurationCache.noteDurationUs(durUs);
         if (durUs <= 0) {
             Log.w(TAG, "thumb skip: no duration");
             return null;

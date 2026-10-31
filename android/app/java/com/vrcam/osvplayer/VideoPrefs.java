@@ -310,6 +310,9 @@ public final class VideoPrefs {
                 o.put("lim", prev.limitedExpand);
             }
             sp(ctx).edit().putString(key, o.toString()).apply();
+            if (state.durationUs > 0L) {
+                DurationCache.put(ctx, key, state.durationUs);
+            }
         } catch (Exception ignored) {
         }
     }

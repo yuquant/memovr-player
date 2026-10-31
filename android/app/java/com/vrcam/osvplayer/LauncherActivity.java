@@ -626,7 +626,7 @@ public class LauncherActivity extends Activity {
         } catch (Exception ignored) {
         }
         mPathView.setText(L.aboutTitle());
-        mStatus.setText("MemoVR  v" + ver);
+        mStatus.setText("MemoVR Player  v" + ver);
         mFileList.removeAllViews();
         if (md == null || md.trim().isEmpty()) {
             TextView err = guideTextView(L.guideLoadFailed(), 13, false);
@@ -641,7 +641,7 @@ public class LauncherActivity extends Activity {
     /** Settings pane: language row with label + dropdown. */
     private void showSettings() {
         mPathView.setText(L.settingsTitle());
-        mStatus.setText("MemoVR");
+        mStatus.setText("MemoVR Player");
         mFileList.removeAllViews();
 
         LinearLayout card = new LinearLayout(this);
@@ -2522,12 +2522,19 @@ public class LauncherActivity extends Activity {
         } else if (entry.isDir()) {
             meta.setText(L.folder());
         } else {
-            String sizeStr = String.format(Locale.CHINA, "%.1f MB", entry.size / (1024f * 1024f));
-            float frac = VideoPrefs.progressFraction(this, entry.prefsKey());
-            if (frac >= 0.f && VideoPrefs.isPlayed(this, entry.prefsKey())) {
-                meta.setText(String.format(Locale.CHINA, "%s · %d%%", sizeStr, Math.round(frac * 100f)));
-            } else {
-                meta.setText(sizeStr);
+            final String prefsKey = entry.prefsKey();
+            meta.setTag(prefsKey);
+            final String sizeStr = String.format(Locale.CHINA, "%.1f MB", entry.size / (1024f * 1024f));
+            final float frac = VideoPrefs.progressFraction(this, prefsKey);
+            final boolean showPct = frac >= 0.f && VideoPrefs.isPlayed(this, prefsKey);
+            long durUs = entry.isVideo() ? DurationCache.get(this, entry) : 0L;
+            meta.setText(formatBrowseMeta(sizeStr, durUs, showPct, frac));
+            if (entry.isVideo() && durUs <= 0L) {
+                boolean thumbCached = mThumbs != null && mThumbs.hasCached(entry);
+                DurationCache.request(this, entry, mSmbCache, thumbCached, us -> {
+                    if (!prefsKey.equals(meta.getTag())) return;
+                    meta.setText(formatBrowseMeta(sizeStr, us, showPct, frac));
+                });
             }
         }
         meta.setTextColor(0xFF9AA0A6);
@@ -2602,6 +2609,20 @@ public class LauncherActivity extends Activity {
             }
         });
         return cell;
+    }
+
+    /** Size · duration · optional watched % for browse cells. */
+    private static String formatBrowseMeta(String sizeStr, long durationUs,
+                                           boolean showPct, float frac) {
+        String dur = DurationCache.formatUs(durationUs);
+        StringBuilder sb = new StringBuilder(sizeStr);
+        if (dur != null && !dur.isEmpty()) {
+            sb.append(" · ").append(dur);
+        }
+        if (showPct) {
+            sb.append(String.format(Locale.CHINA, " · %d%%", Math.round(frac * 100f)));
+        }
+        return sb.toString();
     }
 
     /** Outline / filled heart on media thumbs; same path size for both states. */

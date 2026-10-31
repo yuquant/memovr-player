@@ -24,6 +24,7 @@ powershell -ExecutionPolicy Bypass -File .\install.ps1
 - 增加360视频支持
 - 增加校准支持
 - 设置osv格式相机类型、qoocam 3 ultra相机类型
+- 打赏
 - 功能路线图
 
 ## 其他可能功能
@@ -34,6 +35,9 @@ powershell -ExecutionPolicy Bypass -File .\install.ps1
 
 
 ## 版本更新记录
+- 1.28.11
+浏览格子在文件大小旁显示视频时长（如 `12.3 MB · 4:05`）；时长来自播放记录、缩略图元数据或异步探测并缓存。
+
 - 1.28.10
 关闭 SBS ERP 调试色块（消除左眼下方红三角）；去掉 Y 键开关；首次安装或升级后自动打开关于页；同步作者联系信息。
 
