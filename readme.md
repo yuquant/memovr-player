@@ -18,7 +18,6 @@ powershell -ExecutionPolicy Bypass -File .\install.ps1
 ```
 
 ## TODO
-- 播放视频的过程中删除视频会卡住，且无法正常删除，无法播放下一个视频
 - 增加shorts功能，按住一个键记录精华部分
 - 建议收集
 - 支持pico
@@ -36,6 +35,9 @@ powershell -ExecutionPolicy Bypass -File .\install.ps1
 
 
 ## 版本更新记录
+- 1.28.13
+修复播放中删除视频卡住：HUD 删除不再在 GL 线程上对仍被解码器/SMB 占用的文件执行 unlink，而是先退出 VR，由 Launcher 等待 native 播放器完全停止并关闭文件后再删除，然后播放下一项；SMB 退出时先异步释放流以解开阻塞中的读，删除失败会提示并保留文件。
+
 - 1.28.12
 修复 QooCam 3 Ultra 8K 播放卡顿：解码帧不再用未来渲染时间占住输出缓冲（此前约每 5 秒触发 Stall 回跳），立即交给 SurfaceTexture；刷新率优先选整数倍最低档（30fps→90Hz），鱼眼模式上限 90Hz。修复 Q3U 4 声道空间音频无声：按 SA3D 声道映射（W/X/Y/Z）下混为立体声输出，不再打开 4 声道 AudioTrack。卡顿恢复不再向后 seek 并重置计数。
 

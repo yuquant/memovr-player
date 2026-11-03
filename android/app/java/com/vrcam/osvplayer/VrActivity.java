@@ -66,6 +66,12 @@ public class VrActivity extends NativeActivity {
     public static final AtomicBoolean pendingBrowseReload = new AtomicBoolean(false);
     /** Path removed by HUD delete — launcher drops it from folder playlists before next play. */
     public static volatile String pendingDeletedPath = null;
+    /**
+     * Video entry queued by HUD delete. Launcher unlinks it only after the native
+     * loop has stopped and released the decoder/SMB handle; deleting on the GL
+     * thread while the file is still open is what used to freeze playback.
+     */
+    public static volatile BrowserEntry pendingDeleteEntry = null;
 
     /** {@link #deleteCurrentMedia()} results for native HUD. */
     public static final int DELETE_OK_STAY = 0;
@@ -169,6 +175,24 @@ public class VrActivity extends NativeActivity {
             }, "osv-smb-rel").start();
         }
         super.onDestroy();
+    }
+
+    /**
+     * Called from the native render thread before it joins the decoder worker.
+     * Releasing the SMB proxy/source off-thread unblocks a read that is stuck in
+     * download, so player stop cannot freeze the VR frame loop.
+     */
+    public void releaseSmbForExit() {
+        final SmbStreamingSession owned = mOwnedSmbSession;
+        mOwnedSmbSession = null;
+        if (owned == null) return;
+        new Thread(() -> {
+            try {
+                SmbStreamingSession.releaseOwned(owned);
+            } catch (Exception e) {
+                Log.w(TAG, "release on exit: " + e.getMessage());
+            }
+        }, "osv-smb-exit").start();
     }
 
     public String getVideoPath() {
@@ -525,6 +549,36 @@ public class VrActivity extends NativeActivity {
             return DELETE_NONE;
         }
 
+        // Video: the decoder still owns an open fd (local) or SMB proxy. Unlinking
+        // here runs on the GL thread and can block on that handle — sometimes for
+        // so long that the native loop never exits and the next video cannot start.
+        // Queue it for Launcher; it waits for this loop to stop, then deletes.
+        if (!photoMode) {
+            final int removedAt = playQueueIndex;
+            BrowserEntry nextEntry = null;
+            if (removedAt + 1 < playQueue.size()) {
+                nextEntry = playQueue.get(removedAt + 1);
+            } else if (removedAt > 0) {
+                nextEntry = playQueue.get(removedAt - 1);
+            }
+            playQueue.remove(removedAt);
+            pendingDeleteEntry = entry;
+            pendingBrowseReload.set(true);
+            if (nextEntry == null || playQueue.isEmpty()) {
+                playQueueIndex = -1;
+                pendingPlayCurrent.set(false);
+            } else {
+                int nextIdx = playQueue.indexOf(nextEntry);
+                if (nextIdx < 0) nextIdx = Math.min(removedAt, playQueue.size() - 1);
+                playQueueIndex = nextIdx;
+                pendingPlayCurrent.set(true);
+            }
+            Log.i(TAG, "queued delete " + entry.name + " queue now " + playQueue.size()
+                    + " next=" + (nextEntry != null ? nextEntry.name : "none"));
+            showHudToast(AppLang.of(this).deleting());
+            return DELETE_OK_EXIT;
+        }
+
         // Release SMB play session before unlink (file may still be open for read).
         if (entry.smb) {
             final SmbStreamingSession owned = mOwnedSmbSession;
@@ -593,19 +647,7 @@ public class VrActivity extends NativeActivity {
             showHudToast("已删除");
             return DELETE_OK_STAY;
         }
-
-        // Video: leave VR; launcher plays the next entry if any remain.
-        if (nextEntry == null || playQueue.isEmpty()) {
-            playQueueIndex = -1;
-            pendingPlayCurrent.set(false);
-        } else {
-            int nextIdx = playQueue.indexOf(nextEntry);
-            if (nextIdx < 0) nextIdx = Math.min(removedAt, playQueue.size() - 1);
-            playQueueIndex = nextIdx;
-            pendingPlayCurrent.set(true);
-        }
-        showHudToast("已删除");
-        return DELETE_OK_EXIT;
+        return DELETE_NONE;
     }
 
     /**

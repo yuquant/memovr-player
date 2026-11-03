@@ -158,6 +158,8 @@ public class LauncherActivity extends Activity {
     /** Current folder listing (for multi-select delete). */
     private final List<BrowserEntry> mVisibleEntries = new ArrayList<>();
     private boolean mSelecting;
+    /** A HUD-queued delete is running; do not consume play/adjacent flags yet. */
+    private boolean mDeferredDelete;
     private final Set<String> mSelectedPaths = new LinkedHashSet<>();
     private Collator mNameCollator = Collator.getInstance(Locale.US);
 
@@ -1185,6 +1187,8 @@ public class LauncherActivity extends Activity {
         super.onResume();
         if (mThumbs != null) mThumbs.resumeAfterPlayback();
         refreshUsbSideNav();
+        if (mDeferredDelete) return;
+        if (consumePendingVrDelete()) return;
         final boolean reloadBrowse = VrActivity.pendingBrowseReload.getAndSet(false);
         if (consumePendingAdjacentPlay() || consumePendingPlayCurrent()) {
             return;
@@ -3333,6 +3337,97 @@ public class LauncherActivity extends Activity {
         }
     }
 
+    /**
+     * HUD delete of a video is queued, not performed in VR: the decoder still
+     * owns the file (local fd / SMB proxy) and unlinking it on the GL thread
+     * used to freeze teardown, so the next video could never start. Wait for the
+     * native loop to release the player, delete, then optionally play the next.
+     */
+    private boolean consumePendingVrDelete() {
+        final BrowserEntry entry = VrActivity.pendingDeleteEntry;
+        if (entry == null) return false;
+        VrActivity.pendingDeleteEntry = null;
+        mDeferredDelete = true;
+        mStatus.setText(L.deleting());
+        mIo.execute(() -> {
+            // Native loop closes the player fd only after it finishes tearing down.
+            if (!VrActivity.awaitNativeLoopIdle(5000)) {
+                android.util.Log.w("OsvLauncher", "deferred delete: native loop still busy");
+            }
+            if (entry.smb) {
+                // The activity may not have reached onDestroy yet; drop the old
+                // stream before the server-side unlink so the handle is closed.
+                SmbStreamingSession.releaseCurrent();
+                // PlayPipe.close() closes sockets on helper threads; give them a
+                // moment so the server does not see an open handle during delete.
+                try {
+                    Thread.sleep(300);
+                } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                }
+            }
+            boolean ok = false;
+            boolean denied = false;
+            String err = null;
+            try {
+                if (entry.smb) {
+                    SmbRepository.get().delete(entry.path, false);
+                } else {
+                    File f = new File(entry.path);
+                    if (f.exists() && !f.delete()) {
+                        throw new IOException(L.cannotDelete(entry.name));
+                    }
+                }
+                ok = true;
+            } catch (Exception ex) {
+                err = ex.getMessage();
+                denied = entry.smb && SmbRepository.isAccessDenied(ex);
+                android.util.Log.w("OsvLauncher", "deferred HUD delete failed: " + entry.path, ex);
+            }
+            final boolean okF = ok;
+            final boolean deniedF = denied;
+            final String errF = err;
+            runOnUiThread(() -> {
+                mDeferredDelete = false;
+                if (okF) {
+                    VrActivity.pendingDeletedPath = entry.path;
+                    removePendingDeletedFromPlaylists();
+                    Toast.makeText(this, L.deletedOk(1), Toast.LENGTH_SHORT).show();
+                    if (VrActivity.pendingPlayCurrent.getAndSet(false)) {
+                        int idx = VrActivity.playQueueIndex;
+                        if (idx >= 0 && idx < VrActivity.playQueue.size()) {
+                            BrowserEntry next = VrActivity.playQueue.get(idx);
+                            mStatus.setText(L.nextItem(next.name));
+                            // Keep pendingBrowseReload for when the next video exits.
+                            playEntry(next);
+                            return;
+                        }
+                    }
+                    VrActivity.pendingBrowseReload.set(false);
+                    reload();
+                } else {
+                    VrActivity.pendingPlayCurrent.set(false);
+                    VrActivity.pendingBrowseReload.set(false);
+                    if (deniedF) {
+                        mStatus.setText(L.smbNoWritePermissionTitle());
+                        new android.app.AlertDialog.Builder(this)
+                                .setTitle(L.smbNoWritePermissionTitle())
+                                .setMessage(L.smbNoWritePermission())
+                                .setPositiveButton(L.ok(), null)
+                                .show();
+                    } else {
+                        String extra = errF != null
+                                ? (L.isZh() ? ("（" + errF + "）") : (" (" + errF + ")"))
+                                : "";
+                        Toast.makeText(this, L.deleteDone(0, 1, extra), Toast.LENGTH_LONG).show();
+                    }
+                    reload();
+                }
+            });
+        });
+        return true;
+    }
+
     /** After HUD delete of a video: play the entry now at playQueueIndex, if any. */
     private boolean consumePendingPlayCurrent() {
         if (!VrActivity.pendingPlayCurrent.getAndSet(false)) return false;
@@ -3354,6 +3449,8 @@ public class LauncherActivity extends Activity {
         setIntent(intent);
         // Do NOT release SMB here — VrActivity.onStop owns teardown. Releasing
         // early races with the still-stopping decoder and can wedge the next open.
+        if (mDeferredDelete) return;
+        if (consumePendingVrDelete()) return;
         final boolean reloadBrowse = VrActivity.pendingBrowseReload.getAndSet(false);
         if (consumePendingAdjacentPlay() || consumePendingPlayCurrent()) {
             return;

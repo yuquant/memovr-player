@@ -938,7 +938,8 @@ public final class SmbStreamingSession {
         }
     }
 
-    private void release() {
+    private synchronized void release() {
+        if (closed) return;
         closed = true;
         prefetchRunning.set(false);
         rebufferHold.set(false);
@@ -947,17 +948,20 @@ public final class SmbStreamingSession {
                 g.notifyAll();
             }
         }
-        // 1) Stop ProxyFD callbacks first so onRead/rebuffer cannot keep the session alive
+        // 1) Tear down SMB sockets first. The decoder may be blocked in readAt;
+        //    closing proxyPfd first can wait for that callback to return, which
+        //    wedges player stop()/join and keeps the VR loop alive. Closing the
+        //    source unblocks the read, then the proxy can be closed.
+        try {
+            source.close();
+        } catch (Exception ignored) {
+        }
+        // 2) Stop ProxyFD callbacks; closed=true means no new read can start.
         try {
             if (proxyPfd != null) proxyPfd.close();
         } catch (Exception ignored) {
         }
         proxyPfd = null;
-        // 2) Tear down SMB sockets next — unblocks workers stuck in readAt
-        try {
-            source.close();
-        } catch (Exception ignored) {
-        }
         // 3) Prefetch pool: brief wait only (never block UI/open for seconds)
         try {
             prefetchPool.shutdownNow();

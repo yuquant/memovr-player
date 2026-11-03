@@ -106,6 +106,7 @@ struct OpenXrProgram : IOpenXrProgram {
         OsvStabStop();
         SavePlaybackPrefs();
         m_graphicsPlugin->EndVideoFrame();
+        ReleaseSmbForExit();
         if (m_player) {
             m_player->stop();
             delete m_player;
@@ -2087,12 +2088,32 @@ struct OpenXrProgram : IOpenXrProgram {
         return true;
     }
 
+    /**
+     * Kick off SMB stream teardown on a Java worker thread before joining the
+     * decoder. A read stuck in the SMB proxy would otherwise keep the render
+     * thread inside m_player->stop() and the next video would never start.
+     */
+    void ReleaseSmbForExit() {
+        JNIEnv* env = GetJniEnv();
+        if (!env || !m_options.Activity) return;
+        jclass cls = env->GetObjectClass(m_options.Activity);
+        if (!cls) return;
+        jmethodID mid = env->GetMethodID(cls, "releaseSmbForExit", "()V");
+        if (mid) {
+            env->CallVoidMethod(m_options.Activity, mid);
+            if (env->ExceptionCheck()) env->ExceptionClear();
+        }
+        env->DeleteLocalRef(cls);
+    }
+
     void RequestExitPlayback() override {
         if (m_requestExit) {
             return;  // idempotent — B + session EXITING both call this
         }
         // Persist progress/color while decoder is still alive.
         SavePlaybackPrefs();
+        // Unblock SMB reads before joining the decoder worker.
+        ReleaseSmbForExit();
         // Unblock decoder, stop codecs, drop heavy layers + surfaces ASAP so the
         // launcher process does not ANR under GPU memory pressure.
         m_graphicsPlugin->EndVideoFrame();
