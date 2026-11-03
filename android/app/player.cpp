@@ -80,6 +80,68 @@ static int64_t NowUs() {
         .count();
 }
 
+// Android audio HALs (Quest included) only guarantee a stereo mix bus. A 4ch
+// AudioTrack opens without error but is silent, which is what QooCam 3 Ultra
+// 4-channel clips hit. Downmix everything to 2ch in the app.
+//
+// Q3U writes an MP4 SA3D box with ambisonic_order=1, ACN/SN3D and channel_map
+// 0,2,3,1, which stores the AAC channels as W,X,Y,Z. Some 4ch files are plain
+// quad instead, so honour the container channel mask.
+static constexpr int32_t kChannelOutQuad = 0xCC;  // FL|FR|BL|BR
+
+static inline int16_t ToS16(float v) {
+    if (v > 32767.f) return 32767;
+    if (v < -32768.f) return -32768;
+    return (int16_t)(v >= 0.f ? v + 0.5f : v - 0.5f);
+}
+
+static void DownmixToStereo(const int16_t* src, int frames, int ch, int32_t channelMask,
+                            std::vector<int16_t>& out) {
+    if (!src || frames <= 0 || ch <= 0) {
+        out.clear();
+        return;
+    }
+    out.resize((size_t)frames * 2);
+    constexpr float kH = 0.70710678f;
+    for (int i = 0; i < frames; i++) {
+        const int16_t* s = src + (size_t)i * (size_t)ch;
+        float l = 0.f, r = 0.f;
+        if (ch == 1) {
+            l = r = (float)s[0];
+        } else if (ch == 2) {
+            l = (float)s[0];
+            r = (float)s[1];
+        } else if (ch == 4 && channelMask == kChannelOutQuad) {
+            // FL FR BL BR.
+            l = kH * ((float)s[0] + kH * (float)s[2]);
+            r = kH * ((float)s[1] + kH * (float)s[3]);
+        } else if (ch == 4) {
+            // Q3U writes SA3D with ambisonic_order=1 and channel_map 0,2,3,1,
+            // i.e. the AAC channels are stored as W,X,Y,Z (ACN/SN3D), while the
+            // ambisonic components are W,Y,Z,X. Decode the horizontal W/X/Y
+            // triad to a front-facing cardioid pair; Z (height) is dropped.
+            const float w = (float)s[0], x = (float)s[1], y = (float)s[2];
+            l = kH * w + 0.5f * x + 0.5f * y;
+            r = kH * w + 0.5f * x - 0.5f * y;
+        } else if (ch == 6) {
+            // 5.1: FL FR FC LFE BL BR.
+            l = (float)s[0] + kH * (float)s[2] + kH * (float)s[4] + 0.5f * (float)s[3];
+            r = (float)s[1] + kH * (float)s[2] + kH * (float)s[5] + 0.5f * (float)s[3];
+        } else if (ch == 8) {
+            // 7.1: FL FR FC LFE BL BR SL SR.
+            l = (float)s[0] + kH * (float)s[2] + kH * (float)s[4] + kH * (float)s[6] + 0.5f * (float)s[3];
+            r = (float)s[1] + kH * (float)s[2] + kH * (float)s[5] + kH * (float)s[7] + 0.5f * (float)s[3];
+        } else {
+            // Unknown layout: fold to mono rather than stay silent.
+            float m = 0.f;
+            for (int c = 0; c < ch; c++) m += (float)s[c];
+            l = r = m / (float)ch;
+        }
+        out[(size_t)i * 2] = ToS16(l);
+        out[(size_t)i * 2 + 1] = ToS16(r);
+    }
+}
+
 CPlayer::CPlayer()
     : mProbeExtractor(nullptr),
       mFd(-1),
@@ -412,20 +474,25 @@ void CPlayer::runStereo(ANativeWindow* leftWin, ANativeWindow* rightWin) {
 
     AMediaCodec* audioCodec = nullptr;
     std::shared_ptr<oboe::AudioStream> audioStream;
-    int32_t audioCh = 0, audioRate = 0;
+    // Decoder-side PCM layout. Output is always stereo (see DownmixToStereo).
+    int32_t audioCh = 0, audioRate = 0, audioMask = 0;
     if (mAudioTrack >= 0) {
         AMediaExtractor_selectTrack(ex, mAudioTrack);
         AMediaFormat* af = AMediaExtractor_getTrackFormat(ex, mAudioTrack);
-        const char* amime = nullptr;
-        AMediaFormat_getString(af, AMEDIAFORMAT_KEY_MIME, &amime);
+        const char* amimeRaw = nullptr;
+        AMediaFormat_getString(af, AMEDIAFORMAT_KEY_MIME, &amimeRaw);
+        const std::string amime = amimeRaw ? amimeRaw : "";
         AMediaFormat_getInt32(af, AMEDIAFORMAT_KEY_CHANNEL_COUNT, &audioCh);
         AMediaFormat_getInt32(af, AMEDIAFORMAT_KEY_SAMPLE_RATE, &audioRate);
+        AMediaFormat_getInt32(af, "channel-mask", &audioMask);
+        const char* afText = AMediaFormat_toString(af);
+        Log::Write(Log::Level::Error, Fmt("audio track format: %s", afText ? afText : "?"));
         // Some containers omit these until first decode — Oboe rejects 0.
         if (audioCh <= 0) audioCh = 2;
         if (audioRate <= 0) audioRate = 48000;
-        audioCodec = AMediaCodec_createDecoderByType(amime ? amime : "audio/mp4a-latm");
+        audioCodec = AMediaCodec_createDecoderByType(amime.empty() ? "audio/mp4a-latm" : amime.c_str());
         if (!audioCodec) {
-            Log::Write(Log::Level::Error, Fmt("audio decoder create failed mime=%s", amime ? amime : "?"));
+            Log::Write(Log::Level::Error, Fmt("audio decoder create failed mime=%s", amime.c_str()));
             AMediaFormat_delete(af);
         } else {
             AMediaFormat_setInt32(af, AMEDIAFORMAT_KEY_PRIORITY, 0);
@@ -444,7 +511,9 @@ void CPlayer::runStereo(ANativeWindow* leftWin, ANativeWindow* rightWin) {
                 b.setPerformanceMode(oboe::PerformanceMode::LowLatency);
                 b.setSharingMode(oboe::SharingMode::Shared);
                 b.setFormat(oboe::AudioFormat::I16);
-                b.setChannelCount(audioCh);
+                // Never open a >2ch track: Quest silently drops quad/ambisonic
+                // output. The decoder side is downmixed into these two channels.
+                b.setChannelCount(2);
                 b.setSampleRate(audioRate);
                 oboe::Result ar = b.openStream(audioStream);
                 if (ar != oboe::Result::OK) {
@@ -458,11 +527,11 @@ void CPlayer::runStereo(ANativeWindow* leftWin, ANativeWindow* rightWin) {
                     mActiveAudioStream.store(audioStream.get());
                     audioStream->start();
                     Log::Write(Log::Level::Error,
-                               Fmt("audio ready track=%d ch=%d rate=%d mime=%s",
-                                   mAudioTrack, audioCh, audioRate, amime ? amime : "?"));
+                               Fmt("audio ready track=%d inCh=%d mask=0x%x rate=%d outCh=2 mime=%s",
+                                   mAudioTrack, audioCh, audioMask, audioRate, amime.c_str()));
                 } else {
                     Log::Write(Log::Level::Error,
-                               Fmt("oboe open failed (%s) — silent. track=%d ch=%d rate=%d",
+                               Fmt("oboe open failed (%s) — silent. track=%d inCh=%d rate=%d",
                                    oboe::convertToText(ar), mAudioTrack, audioCh, audioRate));
                     audioStream.reset();
                 }
@@ -532,6 +601,9 @@ void CPlayer::runStereo(ANativeWindow* leftWin, ANativeWindow* rightWin) {
 
     ssize_t pendingIdx[2] = {-1, -1};
     int64_t pendingPts[2] = {0, 0};
+    int diagPresented = 0;
+    int diagPulled = 0;
+    int64_t diagSinceUs = NowUs();
     // 50fps frame is 20ms; 20ms slack can pair frame N with N+1.
     constexpr int64_t kPairSlackUs = 4000;
 
@@ -568,6 +640,7 @@ void CPlayer::runStereo(ANativeWindow* leftWin, ANativeWindow* rightWin) {
             }
             pendingIdx[eye] = outIdx;
             pendingPts[eye] = info.presentationTimeUs;
+            diagPulled++;
             break;
         }
     };
@@ -587,20 +660,6 @@ void CPlayer::runStereo(ANativeWindow* leftWin, ANativeWindow* rightWin) {
     };
     auto mediaNowUs = [&]() -> int64_t {
         return (int64_t)((double)(NowUs() - mClockT0Us.load()) * rateSafe());
-    };
-    // Schedule the buffer onto the surface at its PTS so a 60fps frame is not
-    // latched a refresh early (that is the 90Hz 3:2 judder).
-    auto releaseTimed = [&](int eye, int64_t pts) {
-        const int64_t renderAtUs = mClockT0Us.load() + (int64_t)((double)pts / rateSafe());
-        const int64_t deltaUs = renderAtUs - NowUs();
-        struct timespec ts{};
-        clock_gettime(CLOCK_MONOTONIC, &ts);
-        int64_t renderNs = (int64_t)ts.tv_sec * 1000000000LL + (int64_t)ts.tv_nsec + deltaUs * 1000LL;
-        if (renderNs < 0) renderNs = 0;
-        media_status_t st = AMediaCodec_releaseOutputBufferAtTime(codecs[eye], (size_t)pendingIdx[eye], renderNs);
-        if (st != AMEDIA_OK) {
-            AMediaCodec_releaseOutputBuffer(codecs[eye], (size_t)pendingIdx[eye], true);
-        }
     };
     // One release per frame period. A late burst would hand the compositor several
     // buffers in one refresh, and it keeps only the newest — those are dropped frames.
@@ -629,14 +688,12 @@ void CPlayer::runStereo(ANativeWindow* leftWin, ANativeWindow* rightWin) {
         lastShowPts = pts;
         lastShowWallUs = NowUs();
     };
-    auto releaseShown = [&](int eye, int64_t pts, bool force) {
-        // Compositor timestamps come from the codec PTS. A custom AtTime clock
-        // makes Quest skip buffers it thinks are already expired.
-        if (force || mCompositorPaced.load()) {
-            AMediaCodec_releaseOutputBuffer(codecs[eye], (size_t)pendingIdx[eye], true);
-        } else {
-            releaseTimed(eye, pts);
-        }
+    auto releaseShown = [&](int eye, int64_t pts, bool) {
+        // Surface output is latched by the app in UpdateVideoTextures. Handing the
+        // codec a future AtTime only keeps that output buffer busy, which starved
+        // the 8K decoder (queueOutputs: Allocation failed, ~3fps). Release now and
+        // let decidePresent() pace presentation.
+        AMediaCodec_releaseOutputBuffer(codecs[eye], (size_t)pendingIdx[eye], true);
         noteShown(pts);
     };
     enum class PresentAct { Wait, Drop, Show };
@@ -776,6 +833,7 @@ void CPlayer::runStereo(ANativeWindow* leftWin, ANativeWindow* rightWin) {
     int durSamples = 0;
     int64_t durSum = 0;
     int stallRecoverCount = 0;
+    int64_t lastStallPos = 0;
     // Not static: a previous clip must not leave this thread believing it is still held.
     int64_t lastPollUs = 0;
     bool bufferHold = false;
@@ -793,6 +851,8 @@ void CPlayer::runStereo(ANativeWindow* leftWin, ANativeWindow* rightWin) {
     std::atomic<int> audioGen{0};
     ssize_t pendingAudioIdx = -1;
     AMediaCodecBufferInfo pendingAudioInfo{};
+    std::vector<int16_t> downmixBuf;
+    int audioStatChunks = 4;
     const int32_t audioQueueCap = std::max(audioRate / 5, 8000);
     auto clearAudioQueue = [&]() {
         audioGen.fetch_add(1);
@@ -805,7 +865,7 @@ void CPlayer::runStereo(ANativeWindow* leftWin, ANativeWindow* rightWin) {
     };
     std::thread audioThread;
 
-    auto applySeek = [&](int64_t targetUs) {
+    auto applySeek = [&](int64_t targetUs, bool userSeek = false) {
         dropPending(0);
         dropPending(1);
         if (pendingAudioIdx >= 0 && audioCodec) {
@@ -827,7 +887,10 @@ void CPlayer::runStereo(ANativeWindow* leftWin, ANativeWindow* rightWin) {
         lastShowPts = -1;
         fedSample = false;
         eosSinceUs = 0;
-        stallRecoverCount = 0; // reset stall counter
+        // A recovery seek used to reset this to 0, so the 5s stall watchdog
+        // re-seeked forever. Only a user/EOF seek starts a fresh budget.
+        if (userSeek) stallRecoverCount = 0;
+        if (userSeek) lastStallPos = 0;
         lastPollUs = NowUs();
         holdReportUs = targetUs;
         // Startup calls seek(0) while the resume position is already queued.
@@ -859,7 +922,7 @@ void CPlayer::runStereo(ANativeWindow* leftWin, ANativeWindow* rightWin) {
         pendingIdx[1] = -1;
     };
 
-    applySeek(0);
+    applySeek(0, true);
     // Don't redefine fedSample here, it is set inside applySeek
 
     if (audioStream && audioCodec) {
@@ -906,7 +969,7 @@ void CPlayer::runStereo(ANativeWindow* leftWin, ANativeWindow* rightWin) {
     while (!mStop) {
         const int64_t seekTarget = mSeekTargetUs.exchange(-1);
         if (seekTarget >= 0) {
-            applySeek(seekTarget);
+            applySeek(seekTarget, true);
             // Paused scrub: still decode+present one frame so the picture follows the bar.
             scrubPreview = mPaused.load();
             scrubPreviewSinceUs = scrubPreview ? NowUs() : 0;
@@ -967,6 +1030,21 @@ void CPlayer::runStereo(ANativeWindow* leftWin, ANativeWindow* rightWin) {
 
         const bool forcePreview = previewPending || scrubPreview;
         const bool presented = presentPaired(forcePreview);
+        if (presented) diagPresented++;
+        {
+            const int64_t nowUs = NowUs();
+            if (nowUs - diagSinceUs >= 2000000) {
+                const double sec = (double)(nowUs - diagSinceUs) / 1000000.0;
+                const int64_t pos = mPositionUs.load();
+                const int64_t behind = mClockOn.load() ? mediaNowUs() - pos : 0;
+                Log::Write(Log::Level::Info,
+                           Fmt("play fps=%.1f pulled=%d pos=%lld behind=%lldms stall=%d", (double)diagPresented / sec,
+                               diagPulled, (long long)pos, (long long)(behind / 1000), stallRecoverCount));
+                diagPresented = 0;
+                diagPulled = 0;
+                diagSinceUs = nowUs;
+            }
+        }
         if (presented && mFrameRate.load() < 1.f) {
             const int64_t pts = mPositionUs.load();
             if (lastLearnPts >= 0) {
@@ -1030,7 +1108,7 @@ void CPlayer::runStereo(ANativeWindow* leftWin, ANativeWindow* rightWin) {
             continue;
         }
 
-        if (!mPaused.load() && mClockOn.load() && mPositionUs.load() > 0 && fedSample && stallRecoverCount < 5) {
+        if (!mPaused.load() && mClockOn.load() && mPositionUs.load() > 0 && fedSample) {
             const int64_t diff = mediaNowUs() - mPositionUs.load();
             if (diff > 5000000) {
                 // SMB underrun: freeze clock and let the cushion refill — a re-seek
@@ -1041,11 +1119,45 @@ void CPlayer::runStereo(ANativeWindow* leftWin, ANativeWindow* rightWin) {
                     std::this_thread::sleep_for(std::chrono::milliseconds(15));
                     continue;
                 }
-                // Local / non-SMB: force a re-seek to unstick MediaCodec.
-                Log::Write(Log::Level::Info, Fmt("Stall detected, auto recover %d. pos=%lld diff=%lld", stallRecoverCount, (long long)mPositionUs.load(), (long long)diff));
-                stallRecoverCount++;
-                applySeek(mPositionUs.load());
+                const int64_t pos = mPositionUs.load();
+                lastStallPos = pos;
+                // The old recovery seeked to `pos`, which is already ~5s behind
+                // the clock: it replayed the same seconds forever on slow 8K
+                // decodes and reset its own counter in applySeek(). Never seek
+                // backwards; the first attempts skip to where playback should
+                // be, later ones let the clock follow the decoder instead.
+                if (stallRecoverCount < 2) {
+                    int64_t target = mediaNowUs();
+                    const int64_t dur = mDurationUs.load();
+                    if (target < pos) target = pos;
+                    if (dur > 1'000'000 && target > dur - 1'000'000) target = pos;
+                    stallRecoverCount++;
+                    Log::Write(Log::Level::Info,
+                               Fmt("Stall detected (%d). pos=%lld diff=%lld -> forward seek %lld", stallRecoverCount,
+                                   (long long)pos, (long long)diff, (long long)target));
+                    applySeek(target, false);
+                    // The seek itself jumps position; do not let that look like
+                    // successful playback and refill the recovery budget.
+                    lastStallPos = target;
+                } else {
+                    // Repeated stalls with no forward progress: stop seeking,
+                    // resync the clock and drop the backlog so playback advances
+                    // at decode speed instead of looping.
+                    stallRecoverCount++;
+                    Log::Write(Log::Level::Info,
+                               Fmt("Stall detected (%d). pos=%lld diff=%lld -> clock resync", stallRecoverCount,
+                                   (long long)pos, (long long)diff));
+                    mClockT0Us.store(clockT0ForPts(pos));
+                    dropPending(0);
+                    dropPending(1);
+                }
                 continue;
+            }
+            // Recovery only counts as successful once position really moved on.
+            if (stallRecoverCount > 0 && lastStallPos > 0 &&
+                mPositionUs.load() - lastStallPos > 2'000'000) {
+                stallRecoverCount = 0;
+                lastStallPos = 0;
             }
         }
 
@@ -1062,20 +1174,51 @@ void CPlayer::runStereo(ANativeWindow* leftWin, ANativeWindow* rightWin) {
             auto pushAudio = [&](ssize_t aout, const AMediaCodecBufferInfo& ainfo) -> bool {
                 uint8_t* data = AMediaCodec_getOutputBuffer(audioCodec, (size_t)aout, nullptr);
                 const int ch = audioCh > 0 ? audioCh : 2;
-                const uint32_t samples = (ainfo.size > 0 && data) ? (uint32_t)(ainfo.size / (ch * 2)) : 0;
-                if (!playAudio || samples == 0 || !data) {
+                const int32_t frames = (ainfo.size > 0 && data) ? (int32_t)(ainfo.size / (ch * 2)) : 0;
+                if (!playAudio || frames <= 0 || !data) {
                     AMediaCodec_releaseOutputBuffer(audioCodec, (size_t)aout, false);
                     return true;
                 }
+                const int16_t* src = reinterpret_cast<const int16_t*>(data);
+                DownmixToStereo(src, frames, ch, audioMask, downmixBuf);
+                if (downmixBuf.empty()) {
+                    AMediaCodec_releaseOutputBuffer(audioCodec, (size_t)aout, false);
+                    return true;
+                }
+                if (audioStatChunks > 0) {
+                    // One-shot proof that decoded PCM is non-silent and a hint at
+                    // the channel order (ambi: W much louder than X/Y/Z).
+                    double sq[8] = {};
+                    const int nc = std::min(ch, 8);
+                    for (int i = 0; i < frames; i++) {
+                        for (int c = 0; c < nc; c++) {
+                            const double v = src[(size_t)i * ch + c];
+                            sq[c] += v * v;
+                        }
+                    }
+                    double ls = 0.0, rs = 0.0;
+                    for (int i = 0; i < frames; i++) {
+                        ls += (double)downmixBuf[(size_t)i * 2] * downmixBuf[(size_t)i * 2];
+                        rs += (double)downmixBuf[(size_t)i * 2 + 1] * downmixBuf[(size_t)i * 2 + 1];
+                    }
+                    std::string per;
+                    for (int c = 0; c < nc; c++) {
+                        per += Fmt("%s%.0f", c ? "," : "", std::sqrt(sq[c] / std::max(1, frames)));
+                    }
+                    Log::Write(Log::Level::Info,
+                               Fmt("audio pcm ch=%d mask=0x%x frames=%d rms ch=[%s] L=%.0f R=%.0f", ch, audioMask, frames,
+                                   per.c_str(), std::sqrt(ls / std::max(1, frames)),
+                                   std::sqrt(rs / std::max(1, frames))));
+                    audioStatChunks--;
+                }
                 {
                     std::lock_guard<std::mutex> lock(audioMu);
-                    if (audioQueuedFrames + (int64_t)samples > audioQueueCap) return false;
+                    if (audioQueuedFrames + (int64_t)frames > audioQueueCap) return false;
                     AudioChunk chunk;
-                    chunk.frames = (int32_t)samples;
-                    chunk.channels = ch;
+                    chunk.frames = frames;
+                    chunk.channels = 2;
                     chunk.gen = audioGen.load();
-                    const int16_t* src = reinterpret_cast<const int16_t*>(data);
-                    chunk.pcm.assign(src, src + (size_t)samples * (size_t)ch);
+                    chunk.pcm = downmixBuf;
                     audioQueuedFrames += chunk.frames;
                     audioQ.push_back(std::move(chunk));
                 }
@@ -1093,14 +1236,22 @@ void CPlayer::runStereo(ANativeWindow* leftWin, ANativeWindow* rightWin) {
                 ssize_t aout = AMediaCodec_dequeueOutputBuffer(audioCodec, &ainfo, 0);
                 if (aout == AMEDIACODEC_INFO_OUTPUT_FORMAT_CHANGED) {
                     AMediaFormat* of = AMediaCodec_getOutputFormat(audioCodec);
-                    int32_t ch = 0, rate = 0;
+                    int32_t ch = 0, rate = 0, mask = 0;
                     if (of) {
                         AMediaFormat_getInt32(of, AMEDIAFORMAT_KEY_CHANNEL_COUNT, &ch);
                         AMediaFormat_getInt32(of, AMEDIAFORMAT_KEY_SAMPLE_RATE, &rate);
+                        AMediaFormat_getInt32(of, "channel-mask", &mask);
                         AMediaFormat_delete(of);
                         if (ch > 0) audioCh = ch;
+                        if (mask != 0) audioMask = mask;
+                        if (rate > 0 && rate != audioRate) {
+                            Log::Write(Log::Level::Warning,
+                                       Fmt("audio out rate %d differs from stream %d — pitch may drift", rate, audioRate));
+                        }
                         if (rate > 0) audioRate = rate;
-                        Log::Write(Log::Level::Error, Fmt("audio out format ch=%d rate=%d", audioCh, audioRate));
+                        Log::Write(Log::Level::Error,
+                                   Fmt("audio out format ch=%d mask=0x%x rate=%d -> out stereo", audioCh, audioMask,
+                                       audioRate));
                     }
                     continue;
                 }
@@ -1143,7 +1294,7 @@ void CPlayer::runStereo(ANativeWindow* leftWin, ANativeWindow* rightWin) {
                                Fmt("extractor idle mid-file, recover at pos=%lld dur=%lld idleMs=%lld",
                                    (long long)pos, (long long)dur, (long long)(idleUs / 1000)));
                     stallRecoverCount++;
-                    applySeek(pos);
+                    applySeek(pos, false);
                     continue;
                 }
                 std::this_thread::sleep_for(std::chrono::milliseconds(30));
@@ -1156,7 +1307,7 @@ void CPlayer::runStereo(ANativeWindow* leftWin, ANativeWindow* rightWin) {
             }
             Log::Write(Log::Level::Info, Fmt("EOS near end, loop to 0. pos=%lld dur=%lld",
                                              (long long)pos, (long long)dur));
-            applySeek(0);
+            applySeek(0, true);
             if (scrubPreview) scrubPreviewSinceUs = NowUs();
             continue;
         }

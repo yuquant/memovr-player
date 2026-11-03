@@ -1306,6 +1306,18 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
             UpdateOneEyeTexture(0, env);
             m_singlePlaneTexLatched = true;
         }
+        const int64_t nowNs = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                  std::chrono::steady_clock::now().time_since_epoch())
+                                  .count();
+        if (m_vtLogNs == 0) m_vtLogNs = nowNs;
+        if (++m_vtFrames >= 30 && nowNs - m_vtLogNs >= 1000000000LL) {
+            const double sec = (double)(nowNs - m_vtLogNs) / 1e9;
+            Log::Write(Log::Level::Info,
+                       Fmt("render video-texture fps=%.1f singlePlane=%d", (double)m_vtFrames / sec,
+                           m_singlePlaneTexLatched ? 1 : 0));
+            m_vtFrames = 0;
+            m_vtLogNs = nowNs;
+        }
     }
 
     void EndVideoFrame() override {
@@ -3916,6 +3928,8 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
     bool m_videoReady{false};
     /** Single-plane modes: SurfaceTexture latched once before L/R draws. */
     bool m_singlePlaneTexLatched{false};
+    int64_t m_vtLogNs{0};
+    int m_vtFrames{0};
     VideoSurfaceSync m_sync;
 
     XrPosef m_pose = Translation({0.f, 0.f, -3.0f});

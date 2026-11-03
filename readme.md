@@ -18,6 +18,7 @@ powershell -ExecutionPolicy Bypass -File .\install.ps1
 ```
 
 ## TODO
+- 播放视频的过程中删除视频会卡住，且无法正常删除，无法播放下一个视频
 - 增加shorts功能，按住一个键记录精华部分
 - 建议收集
 - 支持pico
@@ -35,6 +36,9 @@ powershell -ExecutionPolicy Bypass -File .\install.ps1
 
 
 ## 版本更新记录
+- 1.28.12
+修复 QooCam 3 Ultra 8K 播放卡顿：解码帧不再用未来渲染时间占住输出缓冲（此前约每 5 秒触发 Stall 回跳），立即交给 SurfaceTexture；刷新率优先选整数倍最低档（30fps→90Hz），鱼眼模式上限 90Hz。修复 Q3U 4 声道空间音频无声：按 SA3D 声道映射（W/X/Y/Z）下混为立体声输出，不再打开 4 声道 AudioTrack。卡顿恢复不再向后 seek 并重置计数。
+
 - 1.28.11
 浏览格子在文件大小旁显示视频时长（如 `12.3 MB · 4:05`）；时长来自播放记录、缩略图元数据或异步探测并缓存。
 

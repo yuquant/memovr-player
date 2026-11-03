@@ -1,4 +1,4 @@
-# MemoVR · Meta Quest / Horizon Store 上架待办
+# MemoVR Player · Meta Quest / Horizon Store 上架待办
 
 对照 [Meta Quest VRC](https://developers.meta.com/horizon/resources/publish-quest-req/) 与当前仓库状态整理。  
 目标：功能尽量不变的前提下，达到可上传、可过审。
@@ -102,11 +102,11 @@ apksigner verify --verbose 你的-quest-release.apk
 
 ---
 
-### 5. [x] OpenXR `applicationName` 从 `HelloXR` 改为 `MemoVR`
+### 5. [x] OpenXR `applicationName` 从 `HelloXR` 改为 `MemoVR Player`
 
 **要做什么**
 
-修改 `android/app/openxr_program.cpp` 里 `createInfo.applicationInfo.applicationName`（当前为 `"HelloXR"`），改为与产品一致的名称（如 `MemoVR`）。
+修改 `android/app/openxr_program.cpp` 里 `createInfo.applicationInfo.applicationName`（当前为 `"HelloXR"`），改为与产品一致的名称（如 `MemoVR Player`）。
 
 **作用**
 

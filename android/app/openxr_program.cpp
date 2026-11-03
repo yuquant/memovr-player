@@ -254,7 +254,7 @@ struct OpenXrProgram : IOpenXrProgram {
         createInfo.enabledExtensionCount = (uint32_t)extensions.size();
         createInfo.enabledExtensionNames = extensions.data();
         
-        strcpy(createInfo.applicationInfo.applicationName, "MemoVR");
+        strcpy(createInfo.applicationInfo.applicationName, "MemoVR Player");
         createInfo.applicationInfo.apiVersion = XR_CURRENT_API_VERSION;
 
         CHECK_XRCMD(xrCreateInstance(&createInfo, &m_instance));
@@ -716,29 +716,53 @@ struct OpenXrProgram : IOpenXrProgram {
 #endif
     }
 
-    // Integer multiple of the video rate removes 3:2 judder (60fps on 90Hz).
-    // 50fps has no integer match on Quest, so the highest rate is used instead.
+    // Prefer the lowest refresh rate that is an integer multiple of the video
+    // rate: 30fps -> 90Hz (3:1), 24fps -> 72Hz (3:1). 120Hz starved the 8K
+    // Q3U decode and added no smoothness. Heavy fisheye modes cap at 90.
     float ChooseRefreshHz(const std::vector<float>& rates, float contentFps) const {
-        float maxR = rates[0];
-        for (float r : rates) {
-            if (r > maxR) maxR = r;
-        }
+        const bool heavyFisheye = m_options.VideoMode == "200-FISHEYE-TB" ||
+                                  m_options.VideoMode == "190-FISHEYE";
+        const float cap = heavyFisheye ? 90.f : 120.f;
         if (contentFps < 10.f) {
             for (float r : rates) {
-                if (r >= 89.f && r <= 91.f) return r;
+                if (r >= 89.f && r <= 91.f && r <= cap) return r;
             }
-            return maxR;
+            for (float r : rates) {
+                if (r >= 71.f && r <= 73.f) return r;
+            }
+            float maxR = 0.f;
+            for (float r : rates) {
+                if (r >= 60.f && r <= cap && r > maxR) maxR = r;
+            }
+            return maxR > 0.f ? maxR : rates[0];
         }
         float best = 0.f;
+        float bestErr = 1e9f;
         for (float r : rates) {
-            if (r < 60.f) continue;
+            if (r < 60.f || r > cap) continue;
             const float ratio = r / contentFps;
             const float nearest = std::round(ratio);
             if (nearest < 1.f || nearest > 6.f) continue;
             const float err = std::fabs(ratio - nearest) / nearest;
-            if (err <= 0.012f && r > best) best = r;
+            // Exact multiples win; tie-break on the lower rate.
+            if (err < bestErr - 1e-4f || (std::fabs(err - bestErr) <= 1e-4f && (best <= 0.f || r < best))) {
+                bestErr = err;
+                best = r;
+            }
         }
-        return best > 0.f ? best : maxR;
+        if (best > 0.f) return best;
+        // No integer match (25/50fps): use the lowest rate at least 2x content
+        // instead of jumping to 120.
+        float lowest2x = 0.f;
+        for (float r : rates) {
+            if (r >= 60.f && r <= cap && r >= contentFps * 1.9f && (lowest2x <= 0.f || r < lowest2x)) lowest2x = r;
+        }
+        if (lowest2x > 0.f) return lowest2x;
+        float maxR = 0.f;
+        for (float r : rates) {
+            if (r >= 60.f && r <= cap && r > maxR) maxR = r;
+        }
+        return maxR > 0.f ? maxR : rates[0];
     }
 
     void RequestDisplayRefresh(float contentFps) {
@@ -764,10 +788,10 @@ struct OpenXrProgram : IOpenXrProgram {
         const XrResult wr = m_pfnSetAndroidThread(m_session, type, tid);
         if (XR_SUCCEEDED(wr)) {
             slot = tid;
-            Log::Write(Log::Level::Info, Fmt("%s thread tid=%u result=%d", name, tid, wr));
+            Log::Write(Log::Level::Info, Fmt("%s thread tid=%u type=%d result=%d", name, tid, (int)type, wr));
         } else if ((m_threadRegisterLogs++ % 120) == 0) {
             // Failed before FOCUSED. Do not store the tid, or the decoder never gets a retry.
-            Log::Write(Log::Level::Info, Fmt("%s thread tid=%u result=%d", name, tid, wr));
+            Log::Write(Log::Level::Info, Fmt("%s thread tid=%u type=%d result=%d", name, tid, (int)type, wr));
         }
 #else
         (void)type;
@@ -783,8 +807,39 @@ struct OpenXrProgram : IOpenXrProgram {
             RegisterAndroidThread(XR_ANDROID_THREAD_TYPE_RENDERER_MAIN_KHR, (uint32_t)gettid(),
                                   m_registeredRenderTid, "render");
             if (m_player) {
-                RegisterAndroidThread(XR_ANDROID_THREAD_TYPE_RENDERER_WORKER_KHR, m_player->getWorkerTid(),
-                                      m_registeredDecoderTid, "decoder");
+                const uint32_t decTid = m_player->getWorkerTid();
+                if (decTid != 0 && decTid != m_registeredDecoderTid) {
+                    if (decTid != m_boostTriedTid) {
+                        m_boostTriedTid = decTid;
+                        m_boostAttempts = 0;
+                    }
+                    // The runtime rejects both worker classes on current Quest
+                    // builds. Retry about once a second for the first few
+                    // seconds (session may still be syncing), then stop calling.
+                    const int attempt = m_boostAttempts++;
+                    if (attempt < 600 && (attempt % 60) == 0) {
+                        // RENDERER_WORKER often fails on Quest once RENDERER_MAIN is taken
+                        // (XR_ERROR_ANDROID_THREAD_SETTINGS_FAILURE_KHR). Fall back to
+                        // APPLICATION_WORKER so the 8K decode thread still gets a boost.
+                        XrResult wr = m_pfnSetAndroidThread(m_session, XR_ANDROID_THREAD_TYPE_RENDERER_WORKER_KHR, decTid);
+                        if (XR_SUCCEEDED(wr)) {
+                            m_registeredDecoderTid = decTid;
+                            Log::Write(Log::Level::Info, Fmt("decoder thread tid=%u type=RENDERER_WORKER result=%d", decTid, wr));
+                        } else {
+                            wr = m_pfnSetAndroidThread(m_session, XR_ANDROID_THREAD_TYPE_APPLICATION_WORKER_KHR, decTid);
+                            if (XR_SUCCEEDED(wr)) {
+                                m_registeredDecoderTid = decTid;
+                                Log::Write(Log::Level::Info,
+                                           Fmt("decoder thread tid=%u type=APPLICATION_WORKER result=%d", decTid, wr));
+                            } else if (attempt == 0) {
+                                Log::Write(Log::Level::Info, Fmt("decoder thread tid=%u boost failed %d", decTid, wr));
+                            }
+                        }
+                    } else if (attempt == 600) {
+                        Log::Write(Log::Level::Warning,
+                                   Fmt("decoder thread tid=%u boost unsupported by runtime; using normal priority", decTid));
+                    }
+                }
             }
         }
 #endif
@@ -2111,6 +2166,8 @@ struct OpenXrProgram : IOpenXrProgram {
     float m_refreshMatchedFps{0.f};
     uint32_t m_registeredRenderTid{0};
     uint32_t m_registeredDecoderTid{0};
+    uint32_t m_boostTriedTid{0};
+    int m_boostAttempts{0};
     int m_threadRegisterLogs{0};
     PFN_xrPerfSettingsSetPerformanceLevelEXT m_pfnPerfSettings{nullptr};
     PFN_xrEnumerateDisplayRefreshRatesFB m_pfnEnumRefreshRates{nullptr};

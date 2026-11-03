@@ -1,4 +1,4 @@
-# MemoVR 软件使用说明
+# MemoVR Player使用说明
 
 **让VR更简单的记录生活**
 

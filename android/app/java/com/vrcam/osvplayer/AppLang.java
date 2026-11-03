@@ -168,7 +168,7 @@ public final class AppLang {
     }
 
     public String exitMessage() {
-        return zh ? "确定要退出 MemoVR 吗？" : "Exit MemoVR?";
+        return zh ? "确定要退出 MemoVR Player 吗？" : "Exit MemoVR Player?";
     }
 
     public String yes() {

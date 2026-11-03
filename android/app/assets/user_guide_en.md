@@ -1,4 +1,4 @@
-# MemoVR User Guide
+# MemoVR Player User Guide
 
 **Make VR a simpler way to record life**
 
