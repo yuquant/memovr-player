@@ -13,6 +13,7 @@
 - [x] 存储权限收敛：保留 `MANAGE_EXTERNAL_STORAGE`，去掉多余 `READ_MEDIA_VIDEO`；旧 API 用 `maxSdkVersion` 限制 READ/WRITE
 - [x] 版本 **1.28.1**（`versionCode` 1281）及变更记录
 - [x] 冷启动进收藏打开 SMB 文件：进入收藏即绑定 Wi‑Fi
+- [x] 屏幕方向：`LauncherActivity` 补 `android:screenOrientation="landscape"`（上传校验报「APK 屏幕方向不是横向」）
 
 ---
 
@@ -99,6 +100,39 @@ apksigner verify --verbose 你的-quest-release.apk
 **作用**
 
 符合 [Release Manifest](https://developers.meta.com/horizon/resources/publish-mobile-manifest/) 对沉浸式应用的推荐写法，降低 Packaging.1 被挑的风险。
+
+---
+
+### 4b. [x] 主 Activity（`LauncherActivity`）声明 landscape 屏幕方向
+
+**问题**
+
+上传 Dashboard 报「APK 屏幕方向不是横向 (android:screenOrientation in AndroidManifest.xml)」。校验看的是带 `MAIN` / `LAUNCHER` 的 `LauncherActivity`：它此前完全没有 `android:screenOrientation`，即 unspecified，被判为「非横向」；只有 `VrActivity` 写了 `landscape`。
+
+**改法**
+
+`android/app/AndroidManifest.xml` 的 `LauncherActivity` 加 `android:screenOrientation="landscape"`（与 `VrActivity` 一致）。保留 `android:resizeableActivity="true"` 与 `layout` 尺寸，2D 面板仍按 Horizon OS 自由窗口缩放（自由窗口下系统忽略方向请求，不会影响面板拉伸）。
+
+**本机校验**
+
+```bat
+aapt2 dump xmltree 你的-quest-release.apk --file AndroidManifest.xml | findstr screenOrientation
+```
+
+两个 activity 都应出现 `screenOrientation(0x0101001e)=0`（0 = landscape）。
+
+**本机状态（2026-11-04）**
+
+- 已改并重打 `assembleQuestRelease`（`-x lintVitalQuestRelease`）；`versionCode` 已 bump 到 1294 / `1.28.14`（上次 1293 上传在校验阶段即被拒，未占用版本号）。
+- 权限收敛：显式剥离 `READ_MEDIA_AUDIO`、`ACCESS_MEDIA_LOCATION`、`READ_MEDIA_VISUAL_USER_SELECTED`；合并器告警确认依赖图中本无这三条声明，最终 APK 只声明存储与网络权限。
+- **1.28.15 / 1295 进一步收敛**：Quest 跑 Android 14，`READ/WRITE_EXTERNAL_STORAGE`（maxSdk 32/29）在设备上本就不会被请求，已从主清单移到 `manifests/pico`（Pico 仍需），Quest 清单加 `tools:node="remove"` 兜底。最终 Quest APK 只声明：网络 3 条 + `MANAGE_EXTERNAL_STORAGE` + OpenXR 2 条，提审时敏感权限只剩 all-files access。
+- 版本号以 `android/build.gradle` 的 `defaultConfig` 为准（会覆盖清单里的 `android:versionCode`），改版本时两处都要同步。
+- 校验结果：`LauncherActivity` / `VrActivity` 均为 `screenOrientation=0`；v2 签名通过，仅 `arm64-v8a`，`targetSdk 34`。
+- 注意：`assembleQuestRelease` 会先跑 `lintVitalQuestRelease`，当前会因 `defaultConfig` 里给 Pico 用的 `targetSdkVersion 29` 报 `ExpiredTargetSdkVersion`（fatal）。只打 Quest 包时用 `.\gradlew.bat assembleQuestRelease -x lintVitalQuestRelease` 跳过；不要为此把 Pico 的 targetSdk 提到 34。
+
+**作用**
+
+满足上传校验对沉浸式应用「横向」的要求，避免卡在第一步无法进入审核队列。
 
 ---
 

@@ -1,8 +1,9 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools"
     package="com.vrcam.osvplayer"
-    android:versionCode="1293"
-    android:versionName="1.28.13"
+    android:versionCode="1295"
+    android:versionName="1.28.15"
     android:installLocation="auto">
 
     <uses-feature android:glEsVersion="0x00030002" android:required="true" />
@@ -15,15 +16,24 @@
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
-    <!-- API ≤32 only; Android 11+ local browse/play/delete uses MANAGE_EXTERNAL_STORAGE. -->
-    <uses-permission
-        android:name="android.permission.READ_EXTERNAL_STORAGE"
-        android:maxSdkVersion="32" />
-    <!-- API ≤29 only; obsolete for shared storage once MANAGE_EXTERNAL_STORAGE applies. -->
-    <uses-permission
-        android:name="android.permission.WRITE_EXTERNAL_STORAGE"
-        android:maxSdkVersion="29" />
+    <!-- Legacy shared-storage permissions live in manifests/pico only: the Pico flavor
+         targets API 29 and still needs the runtime grant. Quest targets API 34, so both
+         are inert there (maxSdkVersion caps them below the OS level) and local access
+         goes through MANAGE_EXTERNAL_STORAGE. -->
     <uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE" />
+    <!-- 播放器不需要媒体库/照片位置权限。按 Meta 官方清单收敛做法
+         (https://developers.meta.com/vr/resources/permissions-remove/)：
+         tools:node="remove" 只作用于优先级更低的清单（依赖库/AAR）；
+         这三条目前在任何清单中都不存在，保留声明仅作依赖升级时的兜底。 -->
+    <uses-permission
+        android:name="android.permission.READ_MEDIA_AUDIO"
+        tools:node="remove" />
+    <uses-permission
+        android:name="android.permission.ACCESS_MEDIA_LOCATION"
+        tools:node="remove" />
+    <uses-permission
+        android:name="android.permission.READ_MEDIA_VISUAL_USER_SELECTED"
+        tools:node="remove" />
 
     <application
         android:allowBackup="false"
@@ -39,6 +49,7 @@
             android:name="com.vrcam.osvplayer.LauncherActivity"
             android:exported="true"
             android:launchMode="singleTask"
+            android:screenOrientation="landscape"
             android:theme="@android:style/Theme.Black.NoTitleBar"
             android:configChanges="screenSize|screenLayout|orientation|keyboardHidden|keyboard|navigation|uiMode|density"
             android:resizeableActivity="true">

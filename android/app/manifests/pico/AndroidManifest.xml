@@ -1,5 +1,14 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <!-- Pico runs Android 10 (API 29) and has no all-files access path: legacy runtime
+         storage permissions are required for local browse/play/delete. -->
+    <uses-permission
+        android:name="android.permission.READ_EXTERNAL_STORAGE"
+        android:maxSdkVersion="32" />
+    <uses-permission
+        android:name="android.permission.WRITE_EXTERNAL_STORAGE"
+        android:maxSdkVersion="29" />
+
     <application>
         <activity android:name="com.vrcam.osvplayer.VrActivity">
             <meta-data android:name="pvr.app.type" android:value="vr" />

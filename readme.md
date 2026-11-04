@@ -35,8 +35,14 @@ powershell -ExecutionPolicy Bypass -File .\install.ps1
 
 
 ## 版本更新记录
+- 1.28.15
+Quest 权限收敛到实际所需：`READ_EXTERNAL_STORAGE` / `WRITE_EXTERNAL_STORAGE` 移到 `manifests/pico`（Pico 仍跑 Android 10，需要运行时授权），Quest 清单只保留 `MANAGE_EXTERNAL_STORAGE` 并加 `tools:node="remove"` 兜底。Quest 包最终只声明网络、所有文件访问与 OpenXR 权限，提审时敏感权限只剩 all-files access。版本号 1295。
+
+- 1.28.14
+权限清单收敛：显式剥离 `READ_MEDIA_AUDIO`、`ACCESS_MEDIA_LOCATION`、`READ_MEDIA_VISUAL_USER_SELECTED`（`tools:node="remove"`，三条权限本就不在依赖图中声明），商店提审的权限列表仅剩存储与网络。版本号提升至 `versionCode 1294` 便于重新上传。
+
 - 1.28.13
-修复播放中删除视频卡住：HUD 删除不再在 GL 线程上对仍被解码器/SMB 占用的文件执行 unlink，而是先退出 VR，由 Launcher 等待 native 播放器完全停止并关闭文件后再删除，然后播放下一项；SMB 退出时先异步释放流以解开阻塞中的读，删除失败会提示并保留文件。
+修复播放中删除视频卡住：HUD 删除不再在 GL 线程上对仍被解码器/SMB 占用的文件执行 unlink，而是先退出 VR，由 Launcher 等待 native 播放器完全停止并关闭文件后再删除，然后播放下一项；SMB 退出时先异步释放流以解开阻塞中的读，删除失败会提示并保留文件。上架校验：`LauncherActivity` 补 `android:screenOrientation="landscape"`（此前只有 `VrActivity` 声明，Meta 上传校验报「APK 屏幕方向不是横向」）。
 
 - 1.28.12
 修复 QooCam 3 Ultra 8K 播放卡顿：解码帧不再用未来渲染时间占住输出缓冲（此前约每 5 秒触发 Stall 回跳），立即交给 SurfaceTexture；刷新率优先选整数倍最低档（30fps→90Hz），鱼眼模式上限 90Hz。修复 Q3U 4 声道空间音频无声：按 SA3D 声道映射（W/X/Y/Z）下混为立体声输出，不再打开 4 声道 AudioTrack。卡顿恢复不再向后 seek 并重置计数。
