@@ -1,0 +1,52 @@
+name: build
+
+# Both platforms are built on every push/PR so one cannot silently break while the
+# other keeps shipping (that is exactly how the Pico flavor broke before 1.29).
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # One variant per job: PicoDebug, QuestDebug, PicoRelease, QuestRelease.
+        variant: [PicoDebug, QuestDebug, PicoRelease, QuestRelease]
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install SDK / NDK / CMake packages
+        run: |
+          yes | sdkmanager --licenses > /dev/null || true
+          sdkmanager "platforms;android-34" "build-tools;34.0.0" "ndk;25.2.9519653" "cmake;3.22.1"
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v3
+
+      - name: Build ${{ matrix.variant }}
+        working-directory: android
+        run: |
+          chmod +x gradlew
+          ./gradlew assemble${{ matrix.variant }} --no-daemon --console=plain
+
+      - name: Upload APK
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: MemoVR-${{ matrix.variant }}
+          path: android/build/outputs/apk/**/*.apk
+          if-no-files-found: error

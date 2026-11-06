@@ -75,6 +75,17 @@ struct IGraphicsPlugin {
     virtual void GetColorKnobs(int& mode, float& exposure, float& contrast, float& gamma, float& saturation,
                                bool& limitedExpand) const {}
 
+    /**
+     * Called once the runtime's color swapchain format is known (before any frame).
+     * The grade that looks right depends on how the compositor decodes the buffer,
+     * not on the product flavor: an sRGB swapchain is display-referred, a plain
+     * RGBA8 one is treated as linear. Pick defaults from this, not from #ifdef.
+     */
+    virtual void ConfigureColorPipeline(int64_t colorSwapchainFormat, bool colorSpaceExtension) {
+        (void)colorSwapchainFormat;
+        (void)colorSpaceExtension;
+    }
+
     // Head/view used for HUD hit-test (call once per frame before draw).
     virtual void UpdateHudInteraction(const XrPosef& viewPose, const XrFovf& fov,
                                       const XrPosef* aimPose, const bool* aimValid, int aimCount) {}

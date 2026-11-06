@@ -1,6 +1,6 @@
 def OBOE_SDK_ROOT = file("${buildDir}/Oboe")
 
-// Release signing: copy keystore.properties.example → keystore.properties (gitignored).
+// Release signing: copy keystore.properties.example 鈫?keystore.properties (gitignored).
 def keystorePropertiesFile = rootProject.file("keystore.properties")
 def keystoreProperties = new Properties()
 if (keystorePropertiesFile.exists()) {
@@ -34,12 +34,28 @@ android {
     compileSdkVersion 34
     ndkVersion "25.2.9519653"
 
+    // Single source of truth for the app version. Bump only this line when cutting a
+    // release; versionCode is derived so the two can never drift.
+    //   versionCode = major*10000 + minor*100 + patch   (1.29.0 -> 12900)
+    // Both flavors share it; Quest appends "-quest3" via versionNameSuffix below.
+    def appVersionName = "1.28.15"
+    def appVersionParts = appVersionName.tokenize('.')
+    if (appVersionParts.size() != 3) {
+        throw new GradleException("versionName must be MAJOR.MINOR.PATCH, got '${appVersionName}'")
+    }
+    def appVersionCode = (appVersionParts[0] as int) * 10000 +
+                         (appVersionParts[1] as int) * 100 +
+                         (appVersionParts[2] as int)
+
     defaultConfig {
         applicationId "com.vrcam.osvplayer"
         minSdkVersion 26
-        targetSdkVersion 29
-        versionCode 1295
-        versionName "1.28.15"
+        // Keep the highest targetSdk here: lint's ExpiredTargetSdkVersion check reads
+        // defaultConfig only, so a flavor-only 34 makes lintVitalQuestRelease fail.
+        // Pico overrides this down to 29 in its flavor below.
+        targetSdkVersion 34
+        versionCode appVersionCode
+        versionName appVersionName
 
         shaders {
             glslcArgs.addAll(['-c', '-g'])
@@ -56,6 +72,7 @@ android {
     productFlavors {
         pico {
             dimension "device"
+            targetSdkVersion 29
             externalNativeBuild {
                 cmake {
                     arguments '-DVR_PLATFORM=PICO'
@@ -90,7 +107,7 @@ android {
         release {
             minifyEnabled false
             // Prefer upload keystore; fall back to debug only when properties are absent
-            // (e.g. fresh clone without secrets — not for store upload).
+            // (e.g. fresh clone without secrets 鈥?not for store upload).
             if (keystorePropertiesFile.exists()) {
                 signingConfig signingConfigs.release
             } else {
@@ -136,7 +153,7 @@ android {
         }
         pickFirst 'lib/arm64-v8a/libopenxr_loader.so'
         pickFirst 'lib/arm64-v8a/liboboe.so'
-        // Quest store: 64-bit only. OpenXR AAR also ships 32-bit / desktop ABIs — strip them.
+        // Quest store: 64-bit only. OpenXR AAR also ships 32-bit / desktop ABIs 鈥?strip them.
         exclude 'lib/armeabi/**'
         exclude 'lib/armeabi-v7a/**'
         exclude 'lib/x86/**'

@@ -3,7 +3,7 @@
 
 ## 编译与安装
 
-工程有两个 product flavor：`pico`（默认）与 `quest`（Quest 3 / Meta OpenXR）。
+工程有两个 product flavor：`pico`（默认）与 `quest`（Quest 3 / Meta OpenXR），代码同一套，平台差异只在 flavor 配置和运行时能力探测里。
 
 一键（头显需开启开发者模式与 USB 调试）：
 
@@ -17,10 +17,21 @@ $env:VR_FLAVOR = 'quest'
 powershell -ExecutionPolicy Bypass -File .\install.ps1
 ```
 
+只构建 / 发版：
+
+```powershell
+# 四个变体一起构建、验签，产物按版本号暂存到 dist\
+powershell -ExecutionPolicy Bypass -File .\scripts\build-all.ps1 -Type Both
+
+# 一键发版：改版本号 → 构建两个平台 → 打 tag → gh release
+powershell -ExecutionPolicy Bypass -File .\scripts\release.ps1 -Version 1.29.0 -NotesFile 发布说明.md
+```
+
+版本号只有一个来源（`android/build.gradle` 的 `def appVersionName`），`versionCode` 自动推导；两个平台共用同一个版本号。流程细节见 `开发环境.md` 与 `git相关命令.md`。
+
 ## TODO
 - 增加shorts功能，按住一个键记录精华部分
 - 建议收集
-- 支持pico
 - 增加360视频支持
 - 增加校准支持
 - 设置osv格式相机类型、qoocam 3 ultra相机类型
@@ -35,6 +46,9 @@ powershell -ExecutionPolicy Bypass -File .\install.ps1
 
 
 ## 版本更新记录
+- 1.29.0
+新增 Pico 4 支持并修复其画面发白：`pico` / `quest` 共用同一套代码，Pico 打包仓库内 OpenXR loader、Quest 使用 Khronos loader，清单与 SDK 级别各自独立；修复 Pico 侧三处构建阻塞（`AMEDIAFORMAT_KEY_*` 需 API 28、CMake `link_directories` 写在 `add_library` 之后失效、release 的 `ExpiredTargetSdkVersion`）。Pico 4 运行时不再提供 `XR_FB_color_space`，眼缓冲改为两个平台统一优先 `GL_SRGB8_ALPHA8`，默认调色按实际缓冲格式选择（D-Log=2，Q3U/SBS/2D 直出=0，仅线性缓冲回退 1），QooCam 3 Ultra 等 Rec.709 片源不再被二次编码发白。版本号收敛为单一来源（`build.gradle` 的 `appVersionName`，`versionCode` 自动推导，1.29.0→12900），新增 `scripts/build-all.ps1`（四变体构建+验签+暂存 `dist/`）、`scripts/release.ps1`（改版本→构建→tag→gh release）与 pico/quest × debug/release 的 GitHub Actions 矩阵。
+
 - 1.28.15
 Quest 权限收敛到实际所需：`READ_EXTERNAL_STORAGE` / `WRITE_EXTERNAL_STORAGE` 移到 `manifests/pico`（Pico 仍跑 Android 10，需要运行时授权），Quest 清单只保留 `MANAGE_EXTERNAL_STORAGE` 并加 `tools:node="remove"` 兜底。Quest 包最终只声明网络、所有文件访问与 OpenXR 权限，提审时敏感权限只剩 all-files access。版本号 1295。
 

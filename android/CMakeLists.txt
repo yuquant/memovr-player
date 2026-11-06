@@ -25,10 +25,25 @@ list(FILTER LOCAL_SOURCE EXCLUDE REGEX ".*d3d_common.*")
 list(FILTER LOCAL_SOURCE EXCLUDE REGEX ".*platformplugin_win32.*")
 list(FILTER LOCAL_SOURCE EXCLUDE REGEX ".*platformplugin_xlib.*")
 
-# Local OpenXR extras (gfxwrapper, pico stub headers). Quest also uses Khronos prefab headers via the imported target.
+# Vendored OpenXR SDK headers (Pico 1.0.24). This include is first, so *both*
+# flavors compile against it; the Khronos prefab package only contributes the
+# loader binary for Quest. Keep it that way unless the code is audited for
+# newer extensions.
 include_directories(openxr_loader/include)
 LINK_DIRECTORIES(build/Oboe/prefab/modules/oboe/libs/android.${ANDROID_ABI})
 include_directories(build/Oboe/prefab/modules/oboe/include)
+
+# Resolve the OpenXR loader *before* add_library(): link_directories() only
+# applies to targets created after the call, and find_package(OpenXR) must run
+# before the imported target is linked.
+if(VR_PLATFORM STREQUAL "QUEST")
+    find_package(OpenXR REQUIRED CONFIG)
+    set(OPENXR_LIB OpenXR::openxr_loader)
+else()
+    # Pico ships a prebuilt loader in the repo; link the exact .so instead of
+    # relying on link_directories() so the path can't silently drop out.
+    set(OPENXR_LIB ${CMAKE_CURRENT_SOURCE_DIR}/openxr_loader/${ANDROID_ABI}/libopenxr_loader.so)
+endif()
 
 add_library(
         player
@@ -47,13 +62,9 @@ target_compile_options(player PRIVATE
         $<$<COMPILE_LANGUAGE:C>:-O2>)
 
 if(VR_PLATFORM STREQUAL "QUEST")
-    find_package(OpenXR REQUIRED CONFIG)
     target_compile_definitions(player PRIVATE VR_PLATFORM_QUEST=1)
-    set(OPENXR_LIB OpenXR::openxr_loader)
 else()
-    LINK_DIRECTORIES(openxr_loader/${ANDROID_ABI})
     target_compile_definitions(player PRIVATE VR_PLATFORM_PICO=1)
-    set(OPENXR_LIB openxr_loader)
 endif()
 
 target_link_libraries(

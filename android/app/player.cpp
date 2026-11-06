@@ -3,6 +3,7 @@
 #include "common.h"
 #include "osv_stab.h"
 #include <jni.h>
+#include <android/api-level.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #include <fcntl.h>
@@ -78,6 +79,19 @@ static int64_t NowUs() {
     return std::chrono::duration_cast<std::chrono::microseconds>(
                std::chrono::steady_clock::now().time_since_epoch())
         .count();
+}
+
+// "priority" / "operating-rate" are AMEDIAFORMAT_KEY_* NDK symbols that only exist
+// from API 28 (Android 9). The Pico flavor keeps minSdk 26, so the symbols are
+// unavailable at compile time there. Pass the literal key names instead and skip
+// them on older devices, where MediaCodec ignores them anyway.
+static void ApplyCodecTuning(AMediaFormat* format, float frameRate) {
+    static const int sApiLevel = android_get_device_api_level();
+    if (sApiLevel < 28) return;
+    AMediaFormat_setInt32(format, "priority", 0);
+    if (frameRate >= 10.f) {
+        AMediaFormat_setFloat(format, "operating-rate", frameRate);
+    }
 }
 
 // Android audio HALs (Quest included) only guarantee a stereo mix bus. A 4ch
@@ -495,7 +509,7 @@ void CPlayer::runStereo(ANativeWindow* leftWin, ANativeWindow* rightWin) {
             Log::Write(Log::Level::Error, Fmt("audio decoder create failed mime=%s", amime.c_str()));
             AMediaFormat_delete(af);
         } else {
-            AMediaFormat_setInt32(af, AMEDIAFORMAT_KEY_PRIORITY, 0);
+            ApplyCodecTuning(af, 0.f);
             media_status_t acfg = AMediaCodec_configure(audioCodec, af, nullptr, nullptr, 0);
             AMediaFormat_delete(af);
             if (acfg != AMEDIA_OK) {
@@ -554,10 +568,7 @@ void CPlayer::runStereo(ANativeWindow* leftWin, ANativeWindow* rightWin) {
             AMediaFormat_delete(vf);
             continue;
         }
-        AMediaFormat_setInt32(vf, AMEDIAFORMAT_KEY_PRIORITY, 0);
-        if (mFrameRate.load() >= 10.f) {
-            AMediaFormat_setFloat(vf, AMEDIAFORMAT_KEY_OPERATING_RATE, mFrameRate.load());
-        }
+        ApplyCodecTuning(vf, mFrameRate.load());
         media_status_t st = AMediaCodec_configure(codec, vf, w, nullptr, 0);
         AMediaFormat_delete(vf);
         if (st != AMEDIA_OK) {
@@ -583,10 +594,7 @@ void CPlayer::runStereo(ANativeWindow* leftWin, ANativeWindow* rightWin) {
             AMediaFormat_delete(vf);
             continue;
         }
-        AMediaFormat_setInt32(vf, AMEDIAFORMAT_KEY_PRIORITY, 0);
-        if (mFrameRate.load() >= 10.f) {
-            AMediaFormat_setFloat(vf, AMEDIAFORMAT_KEY_OPERATING_RATE, mFrameRate.load());
-        }
+        ApplyCodecTuning(vf, mFrameRate.load());
         media_status_t st = AMediaCodec_configure(codec, vf, w, nullptr, 0);
         AMediaFormat_delete(vf);
         if (st != AMEDIA_OK) {

@@ -1084,9 +1084,7 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
         glEnableVertexAttribArray(m_apos);
         glEnableVertexAttribArray(m_atex);
 
-        if (m_options && (m_options->VideoMode == "SBS-ERP-VR180"
-                          || m_options->VideoMode == "200-FISHEYE-TB"
-                          || m_options->VideoMode == "2D")) {
+        if (UsesCameraRec709Grade()) {
             // Rec.709 camera MP4 (incl. Q3U / flat): skip the D-Log grade used for Osmo .osv.
             m_colorMode = 0;
             m_contrast = 1.f;
@@ -1410,20 +1408,16 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
     }
 
     int64_t SelectColorSwapchainFormat(const std::vector<int64_t>& runtimeFormats) const override {
-        // Quest: prefer sRGB swapchain + write display-encoded Rec.709 (disable FRAMEBUFFER_SRGB).
-        // Pico: keep linear RGBA8 + dlogm-linear (mode 1) as documented for XR_FB_color_space Rec.709.
-#if defined(VR_PLATFORM_QUEST)
+        // Prefer a display-referred (sRGB) buffer on every runtime: the compositor then
+        // decodes exactly what the shader encodes, so Rec.709 camera footage needs no
+        // extra grade and the D-Log path can write the Rec.709 OETF. Pico 4 exposes
+        // sRGB layers too (its own compositor layers use GL_SRGB8_ALPHA8); RGBA8 remains
+        // the fallback for runtimes that only offer linear buffers.
         constexpr int64_t SupportedColorSwapchainFormats[] = {
             GL_SRGB8_ALPHA8,
             GL_RGBA8,
             GL_RGBA8_SNORM,
         };
-#else
-        constexpr int64_t SupportedColorSwapchainFormats[] = {
-            GL_RGBA8,
-            GL_RGBA8_SNORM,
-        };
-#endif
 
         auto swapchainFormatIt =
             std::find_first_of(runtimeFormats.begin(), runtimeFormats.end(), std::begin(SupportedColorSwapchainFormats),
@@ -1436,8 +1430,43 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
         return *swapchainFormatIt;
     }
 
+    /** Camera Rec.709 MP4 (SBS ERP / Q3U TB / flat 2D): no D-Log grade. */
+    bool UsesCameraRec709Grade() const {
+        return m_options && (m_options->VideoMode == "SBS-ERP-VR180" ||
+                             m_options->VideoMode == "200-FISHEYE-TB" ||
+                             m_options->VideoMode == "2D");
+    }
+
+    void ConfigureColorPipeline(int64_t colorSwapchainFormat, bool colorSpaceExtension) override {
+        m_displayReferredBuffer =
+            (colorSwapchainFormat == GL_SRGB8_ALPHA8 || colorSwapchainFormat == GL_SRGB8);
+        // Modes printing the camera's own Rec.709 signal (mode 0) stay as set at init:
+        // pass-through is correct once the buffer is display-referred.
+        if (UsesCameraRec709Grade()) {
+            Log::Write(Log::Level::Info,
+                       Fmt("color pipeline: format=0x%llx sRGB=%d colorSpaceExt=%d mode=0 (camera Rec.709)",
+                           (long long)colorSwapchainFormat, m_displayReferredBuffer ? 1 : 0,
+                           colorSpaceExtension ? 1 : 0));
+            return;
+        }
+        if (m_displayReferredBuffer) {
+            // The compositor decodes sRGB, so write display-encoded Rec.709 from D-Log.
+            m_colorMode = 2;
+            m_contrast = 1.05f;
+            m_saturation = 1.02f;
+        } else {
+            // Linear buffer (no sRGB layer): keep linear light, as XR_FB_color_space Rec.709 expects.
+            m_colorMode = 1;
+            m_contrast = 1.15f;
+            m_saturation = 1.08f;
+        }
+        Log::Write(Log::Level::Info,
+                   Fmt("color pipeline: format=0x%llx sRGB=%d colorSpaceExt=%d mode=%d", (long long)colorSwapchainFormat,
+                       m_displayReferredBuffer ? 1 : 0, colorSpaceExtension ? 1 : 0, m_colorMode));
+    }
+
     void PrepareSwapchainFramebuffer(int64_t swapchainFormat) {
-        // Quest sRGB path: store gamma-encoded values without GL converting again.
+        // sRGB path: store display-encoded values without GL converting them again.
 #ifndef GL_FRAMEBUFFER_SRGB
 #define GL_FRAMEBUFFER_SRGB 0x8DB9
 #endif
@@ -3887,16 +3916,12 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
     int m_histGrade{-1};
     float m_lastSubmittedT{-1.f};
 
-    // Quest: Rec.709 OETF into sRGB swapchain. Pico: linear into RGBA8 (+ color space).
-#if defined(VR_PLATFORM_QUEST)
+    // Real defaults come from ConfigureColorPipeline(), which inspects the color
+    // swapchain format the runtime picked (sRGB vs linear RGBA8).
     int m_colorMode{2};
     float m_contrast{1.05f};
     float m_saturation{1.02f};
-#else
-    int m_colorMode{1};
-    float m_contrast{1.15f};
-    float m_saturation{1.08f};
-#endif
+    bool m_displayReferredBuffer{true};
     bool m_limitedExpand{false};
     bool m_showModePatch{false};  // debug corner swatch; keep off (Equirect2 maps it into a left-eye wedge)
     float m_exposure{1.0f};

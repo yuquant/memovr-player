@@ -918,6 +918,9 @@ struct OpenXrProgram : IOpenXrProgram {
             CHECK_XRCMD(xrEnumerateSwapchainFormats(m_session, (uint32_t)swapchainFormats.size(), &swapchainFormatCount, swapchainFormats.data()));
             CHECK(swapchainFormatCount == swapchainFormats.size());
             m_colorSwapchainFormat = m_graphicsPlugin->SelectColorSwapchainFormat(swapchainFormats);
+            // Tell the plugin how the compositor will decode the buffer (sRGB vs linear);
+            // the default grade must follow the format, not the product flavor.
+            m_graphicsPlugin->ConfigureColorPipeline(m_colorSwapchainFormat, m_hasColorSpaceExt);
 
             // Print swapchain formats and the selected one.
             {
@@ -933,7 +936,7 @@ struct OpenXrProgram : IOpenXrProgram {
                         swapchainFormatsString += "]";
                     }
                 }
-                Log::Write(Log::Level::Verbose, Fmt("Swapchain Formats: %s", swapchainFormatsString.c_str()));
+                Log::Write(Log::Level::Info, Fmt("Swapchain Formats: %s", swapchainFormatsString.c_str()));
             }
 
             // Sphere modes share one eye-buffer size so the scrub hint and HUD match.

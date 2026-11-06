@@ -4,6 +4,7 @@
 
 # APK releases
 releases/
+dist/
 *.apk
 
 # Extracted APK / scratch
