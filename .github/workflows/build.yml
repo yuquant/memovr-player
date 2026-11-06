@@ -28,6 +28,11 @@ jobs:
 
       - name: Set up Android SDK
         uses: android-actions/setup-android@v3
+        with:
+          # Newer sdkmanager repositories no longer carry the legacy "tools" package,
+          # which this action installs by default (fails with "Failed to find package
+          # 'tools'"). Only take platform-tools here; the next step installs the rest.
+          packages: 'platform-tools'
 
       - name: Install SDK / NDK / CMake packages
         run: |
