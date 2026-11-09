@@ -30,3 +30,6 @@ android/keystore/
 # OS junk
 Thumbs.db
 .DS_Store
+
+# Local logcat / memory captures (adb dumps, bugreports)
+logs/

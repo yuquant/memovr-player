@@ -1112,6 +1112,7 @@ struct OpenXrProgram : IOpenXrProgram {
                     if (m_player) m_player->stop();
                     DestroyAndroidVideoSurface();
                 }
+                LogPipelineMemory("stop");
                 CHECK_XRCMD(xrEndSession(m_session))
                 break;
             }
@@ -1925,7 +1926,7 @@ struct OpenXrProgram : IOpenXrProgram {
         m_suspendedPlayback = false;
         ANativeWindow* leftWin = nullptr;
         ANativeWindow* rightWin = nullptr;
-        const bool preferGlBlitForInterp = m_options.VideoMode == "SBS-ERP-VR180";
+        const bool preferGlBlitForInterp = PreferGlBlitInterp();
         if (!preferGlBlitForInterp && m_suspendAndroidSurface &&
             CreateAndroidVideoSurface(m_videoWidth, m_videoHeight)) {
             m_useVideoEquirect = true;
@@ -1954,6 +1955,7 @@ struct OpenXrProgram : IOpenXrProgram {
         const int64_t pos = m_suspendPosUs;
         if (pos > 0) m_player->seekToUs(pos);
         m_player->start(leftWin, rightWin, m_graphicsPlugin->GetVideoSync());
+        LogPipelineMemory("resume");
         if (pos > 0) m_player->seekToUs(pos);
         m_equirectLayerReady = false;
         Log::Write(Log::Level::Info, Fmt("resumed playback at %lld us", (long long)pos));
@@ -2043,15 +2045,23 @@ struct OpenXrProgram : IOpenXrProgram {
         m_graphicsPlugin->SetVideoWidthHeight(m_videoWidth, m_videoHeight);
         ANativeWindow* leftWin = nullptr;
         ANativeWindow* rightWin = nullptr;
-        // SBS ERP needs the GL blit path so slow-mo frame interpolation can rewrite
-        // the equirect image between decoded frames. Android surface skips that blit.
-        // OSV / Q3U already use the projection GL path (android surface is SBS-only).
-        const bool preferGlBlitForInterp = m_options.VideoMode == "SBS-ERP-VR180";
+        // SBS ERP wants the GL blit path for slow-mo interpolation when memory
+        // allows it; PreferGlBlitInterp() decides per video (size + MemAvailable)
+        // and otherwise lets the compositor sample the decoder surface directly.
+        const bool preferGlBlitForInterp = PreferGlBlitInterp();
         if (!preferGlBlitForInterp && CreateAndroidVideoSurface(m_videoWidth, m_videoHeight)) {
             m_useVideoEquirect = true;
             leftWin = m_androidWindow;
             m_player->setCompositorPaced(true);
+            Log::Write(Log::Level::Info,
+                       Fmt("video path: compositor-direct %dx%d (no GL copy, slow-mo interp off)",
+                           m_videoWidth, m_videoHeight));
         } else {
+            if (m_options.VideoMode == "SBS-ERP-VR180" && !preferGlBlitForInterp) {
+                Log::Write(Log::Level::Warning,
+                           Fmt("compositor-direct unavailable for %dx%d — falling back to GL blit; "
+                               "memory use will be high", m_videoWidth, m_videoHeight));
+            }
             m_player->setCompositorPaced(false);
             if (!m_graphicsPlugin->CreateVideoSurfaces(m_videoWidth, m_videoHeight)) {
                 Log::Write(Log::Level::Error, "CreateVideoSurfaces failed");
@@ -2064,11 +2074,15 @@ struct OpenXrProgram : IOpenXrProgram {
             }
             leftWin = m_graphicsPlugin->GetVideoWindow(0);
             rightWin = m_graphicsPlugin->GetVideoWindow(1);
+            Log::Write(Log::Level::Info,
+                       Fmt("video path: GL %s %dx%d%s", m_useVideoEquirect ? "blit" : "projection", m_videoWidth,
+                           m_videoHeight, preferGlBlitForInterp ? " (slow-mo interp)" : ""));
         }
         m_graphicsPlugin->SetPlayer(m_player);
         m_prefsSaved = false;
         ApplyResumePrefs();  // color before first frame; seek queued for worker
         m_player->start(leftWin, rightWin, m_graphicsPlugin->GetVideoSync());
+        LogPipelineMemory("open");
         // Seek again after start so the worker loop picks it up (race with applySeek(0)).
         {
             JNIEnv* env = GetJniEnv();
@@ -2126,6 +2140,7 @@ struct OpenXrProgram : IOpenXrProgram {
         DestroyVideoEquirectSwapchains();
         DestroyAndroidVideoSurface();
         m_graphicsPlugin->ReleaseVideoSurfaces();
+        LogPipelineMemory("close");
         m_suspendedPlayback = false;
         m_requestExit = true;
         if (m_session != XR_NULL_HANDLE && m_sessionRunning) {
@@ -2137,6 +2152,72 @@ struct OpenXrProgram : IOpenXrProgram {
     bool IsUserExitRequested() const override { return m_requestExit; }
 
    private:
+    /**
+     * SBS ERP wants the GL blit path so slow-mo frame interpolation can rewrite
+     * the equirect image between decoded frames: the interpolator blends two
+     * decoded frames into an app-owned image every refresh, while the
+     * compositor-direct path has no such image (the decoder owns it and it can
+     * only be submitted when a new frame arrives).
+     *
+     * That extra full-size image is expensive at 8K, so 8K only takes the blit
+     * path while the device has headroom; without it, fall back to
+     * compositor-direct (8K still plays, slow-mo interpolation is off).
+     */
+    static constexpr int64_t kMaxGlBlitPixels = 16LL * 1024 * 1024;   // 4K SBS and below
+    static constexpr int64_t kMinMemFor8KBlitKb = 3584LL * 1024;      // 3.5GB MemAvailable for 8K
+
+    bool PreferGlBlitInterp() const {
+        if (m_options.VideoMode != "SBS-ERP-VR180") return false;
+        const int64_t pixels = (int64_t)m_videoWidth * (int64_t)m_videoHeight;
+        if (pixels > 0 && pixels <= kMaxGlBlitPixels) return true;
+        const int64_t availKb = MemAvailableKb();
+        if (availKb > 0 && availKb < kMinMemFor8KBlitKb) {
+            Log::Write(Log::Level::Warning,
+                       Fmt("8K blit needs headroom: MemAvailable=%lldMB < %lldMB — compositor-direct (slow-mo off)",
+                           (long long)(availKb / 1024), (long long)(kMinMemFor8KBlitKb / 1024)));
+            return false;
+        }
+        Log::Write(Log::Level::Info,
+                   Fmt("8K blit path (slow-mo on): MemAvailable=%lldMB", (long long)(availKb / 1024)));
+        return true;
+    }
+
+    static int64_t MemAvailableKb() {
+        int64_t kb = 0;
+        if (FILE* f = fopen("/proc/meminfo", "r")) {
+            char line[256];
+            while (fgets(line, sizeof(line), f)) {
+                if (strncmp(line, "MemAvailable:", 13) == 0) {
+                    long v = 0;
+                    if (sscanf(line + 13, "%ld", &v) == 1) kb = v;
+                    break;
+                }
+            }
+            fclose(f);
+        }
+        return kb;
+    }
+
+    /** Log process RSS + which video pipeline is live, so leaks show up in logcat. */
+    void LogPipelineMemory(const char* tag) const {
+        long rssKb = 0;
+        long hwmKb = 0;
+        if (FILE* f = fopen("/proc/self/status", "r")) {
+            char line[256];
+            while (fgets(line, sizeof(line), f)) {
+                if (strncmp(line, "VmRSS:", 6) == 0) sscanf(line + 6, "%ld", &rssKb);
+                else if (strncmp(line, "VmHWM:", 6) == 0) sscanf(line + 6, "%ld", &hwmKb);
+            }
+            fclose(f);
+        }
+        const char* src = m_useAndroidVideoSurface ? "compositor"
+                          : (m_useVideoEquirect ? "glblit" : "projection");
+        Log::Write(Log::Level::Info,
+                   Fmt("mem[%s] rss=%ldkB hwm=%ldkB video=%dx%d src=%s equirectSc=%u androidSurface=%d",
+                       tag, rssKb, hwmKb, m_videoWidth, m_videoHeight, src,
+                       (unsigned)m_videoEquirectSwapchains.size(), m_useAndroidVideoSurface ? 1 : 0));
+    }
+
     Options m_options;
     std::shared_ptr<IPlatformPlugin> m_platformPlugin;
     std::shared_ptr<IGraphicsPlugin> m_graphicsPlugin;

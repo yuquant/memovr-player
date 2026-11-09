@@ -875,6 +875,24 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
         }
         m_colorToDepthMap.clear();
         m_swapchainImageBuffers.clear();
+
+        // The EGL context and surfaces from ksGpuWindow_Create belong to this
+        // plugin instance. Leaving them alive keeps every texture the runtime
+        // created on that context allocated — measured ~110MB per opened video
+        // (2 eyes x 2100x2200 x 4B x 3 images), which grew GL memory to 3.8GB
+        // after ~35 opens and froze the headset.
+        // eglTerminate is deliberately skipped: the launcher's HWUI shares this
+        // process-wide EGL display. The thread detach is required, though —
+        // leaving a native thread attached aborts on exit.
+        if (window.context.context != EGL_NO_CONTEXT) {
+            ksGpuContext_Destroy(&window.context);
+            ksGpuDevice_Destroy(&window.device);
+            window.display = 0;
+        }
+        if (window.java.vm != nullptr) {
+            window.java.vm->DetachCurrentThread();
+            window.java.vm = nullptr;
+        }
     }
 
     std::vector<std::string> GetInstanceExtensions() const override { return {XR_KHR_OPENGL_ES_ENABLE_EXTENSION_NAME}; }
@@ -1125,6 +1143,12 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
             return false;
         }
 
+        // A previous session or a resume may still own a SurfaceTexture pair.
+        // Creating a second set without dropping the first leaks a full-size
+        // buffer queue (an 8K pair is ~100MB+) and can block the next MediaCodec
+        // open, so always tear the old set down first (idempotent).
+        ReleaseVideoSurfaces();
+
         glGenTextures(2, m_oesTex);
         GLfloat maxAniso = 1.0f;
         glGetFloatv(GL_MAX_TEXTURE_MAX_ANISOTROPY_EXT, &maxAniso);
@@ -1172,7 +1196,8 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
             m_videoWin[i] = ANativeWindow_fromSurface(env, m_sfObj[i]);
             env->DeleteLocalRef(st);
             env->DeleteLocalRef(sf);
-            Log::Write(Log::Level::Info, Fmt("video surface eye=%d tex=%u win=%p", i, m_oesTex[i], m_videoWin[i]));
+            Log::Write(Log::Level::Info, Fmt("video surface eye=%d tex=%u win=%p %dx%d", i, m_oesTex[i], m_videoWin[i],
+                                             width, height));
         }
         m_videoReady = m_videoWin[0] && m_videoWin[1];
         m_sync.queued[0] = 0;
