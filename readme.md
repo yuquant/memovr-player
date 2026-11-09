@@ -30,6 +30,10 @@ powershell -ExecutionPolicy Bypass -File .\scripts\release.ps1 -Version 1.29.0 -
 版本号只有一个来源（`android/build.gradle` 的 `def appVersionName`），`versionCode` 自动推导；两个平台共用同一个版本号。流程细节见 `开发环境.md` 与 `git相关命令.md`。
 
 ## TODO
+- HUD显示设置半透明灰色背景
+- 交叉叠化插帧分辨率好像会变低，锯齿感明显
+- pico版本退出调用官方的退出按钮
+- 最后一个视频或者图片的提示
 - 增加shorts功能，按住一个键记录精华部分
 - 建议收集
 - 增加360视频支持
@@ -46,6 +50,14 @@ powershell -ExecutionPolicy Bypass -File .\scripts\release.ps1 -Version 1.29.0 -
 
 
 ## 版本更新记录
+- 1.29.2
+
+  修复HUD停留时间不固定：呼唤HUD的那次扳机按压不再被误判成「点击空白处」，HUD 不会在出现后一帧就被关掉；松手后固定重新计时 4s，停留时间不再随按压快慢、按住时长变化；点空白处关闭 HUD 现在立即生效。
+
+- 1.29.1
+
+  修复内存泄漏的bug
+
 - 1.29.0
 新增 Pico 4 支持并修复其画面发白：`pico` / `quest` 共用同一套代码，Pico 打包仓库内 OpenXR loader、Quest 使用 Khronos loader，清单与 SDK 级别各自独立；修复 Pico 侧三处构建阻塞（`AMEDIAFORMAT_KEY_*` 需 API 28、CMake `link_directories` 写在 `add_library` 之后失效、release 的 `ExpiredTargetSdkVersion`）。Pico 4 运行时不再提供 `XR_FB_color_space`，眼缓冲改为两个平台统一优先 `GL_SRGB8_ALPHA8`，默认调色按实际缓冲格式选择（D-Log=2，Q3U/SBS/2D 直出=0，仅线性缓冲回退 1），QooCam 3 Ultra 等 Rec.709 片源不再被二次编码发白。版本号收敛为单一来源（`build.gradle` 的 `appVersionName`，`versionCode` 自动推导，1.29.0→12900），新增 `scripts/build-all.ps1`（四变体构建+验签+暂存 `dist/`）、`scripts/release.ps1`（改版本→构建→tag→gh release）与 pico/quest × debug/release 的 GitHub Actions 矩阵。
 

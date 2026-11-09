@@ -2368,7 +2368,8 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
     }
 
     bool IsPlaybackHudVisible() const {
-        if (m_triggerHeld) return true;
+        // A squeeze holds the HUD up for aiming, unless that squeeze already clicked it away.
+        if (m_triggerHeld && !m_hudClosedByClick) return true;
         if (IsFavoriteToastVisible()) return true;
         return std::chrono::steady_clock::now() < m_hudVisibleUntil;
     }
@@ -3591,6 +3592,7 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
                 ShowPlaybackHud();
             } else {
                 HidePlaybackHud();
+                m_hudClosedByClick = true;
             }
         }
         // Drop photo scrub preview when the trigger leaves the bar.
@@ -3613,14 +3615,41 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
         
         // Video player OR still-photo browse: trigger shows transport HUD; double-trigger favorites.
         if (m_player || m_photoMode) {
+            const auto now = std::chrono::steady_clock::now();
             // Favorite toast keeps HUD visible; ignore it for "was HUD up" click semantics.
-            const bool hudWasVisible = std::chrono::steady_clock::now() < m_hudVisibleUntil || m_triggerHeld;
+            const bool hudUpBeforeSqueeze = now < m_hudVisibleUntil || m_triggerHeld;
+            // One squeeze = one gesture. Remember whether the HUD was already on screen when
+            // the squeeze began: the analog trigger can cross the 0.55 aim-preview threshold
+            // one frame before the 0.7 press edge, and the preview puts the HUD up for 0.4s.
+            // Judging click semantics per frame then made the summoning press look like an
+            // "empty space click" in UpdateHudInteraction, which hid the HUD on the very
+            // frame it appeared — the visible time varied with frame timing / pull speed.
             if (input.triggerValue > 0.55f) {
+                if (!m_squeezeActive[hand]) {
+                    m_squeezeActive[hand] = true;
+                    m_squeezeHudUpAtSqueeze[hand] = hudUpBeforeSqueeze;
+                    m_squeezeHadPress[hand] = false;
+                    m_hudClosedByClick = false;
+                }
                 m_triggerHeldThisFrame = true;
-                ShowPlaybackHud(0.4f);
+                // Do not re-show a HUD this squeeze already dismissed via an empty-space click.
+                if (!m_hudClosedByClick) ShowPlaybackHud(0.4f);
+            } else if (input.triggerValue < 0.45f) {
+                if (m_squeezeActive[hand]) {
+                    m_squeezeActive[hand] = false;
+                    // Restart the full window on release, so the time the HUD stays up no
+                    // longer depends on how long the trigger happened to be held. A click on
+                    // empty space that closed the HUD keeps it closed.
+                    if (m_squeezeHadPress[hand] && !m_hudClosedByClick) {
+                        ShowPlaybackHud();
+                    }
+                    m_squeezeHadPress[hand] = false;
+                }
             }
+            // Only a squeeze that started while the HUD was already up may click (and so close) it.
+            const bool hudWasVisible = m_squeezeActive[hand] ? m_squeezeHudUpAtSqueeze[hand] : hudUpBeforeSqueeze;
             if (input.triggerPressed) {
-                auto now = std::chrono::steady_clock::now();
+                m_squeezeHadPress[hand] = true;
                 const float sinceLast = m_lastTriggerClickValid
                     ? std::chrono::duration<float>(now - m_lastTriggerClick).count()
                     : 1.f;
@@ -3786,6 +3815,13 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
     bool m_triggerPressedPending{false};
     bool m_triggerHeld{false};
     bool m_triggerHeldThisFrame{false};
+    // Per-hand squeeze gesture state: true while trigger > 0.55 (aim preview), plus whether
+    // the HUD was already on screen when that squeeze began (decides click semantics).
+    bool m_squeezeActive[2]{false, false};
+    bool m_squeezeHudUpAtSqueeze[2]{false, false};
+    bool m_squeezeHadPress[2]{false, false};
+    // Empty-space click closed the HUD during the current squeeze; do not revive it on release.
+    bool m_hudClosedByClick{false};
     bool m_lastTriggerClickValid{false};
     std::chrono::steady_clock::time_point m_lastTriggerClick{};
     bool m_favToastOn{false};
