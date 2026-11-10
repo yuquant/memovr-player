@@ -829,6 +829,12 @@ XrPosef Translation(const XrVector3f& translation) {
     return t;
 }
 
+// Slow-mo crossfade history scale for the SBS ERP blit path. 1.0 = 1:1 with the
+// coded 8K frame (as sharp as 1x). That pass touches 354MB per redraw at 90Hz
+// (~32GB/s), which is heavy for Pico 4's bus; drop to 0.5 there if slow-mo on 8K
+// SBS starts dropping frames (it goes back to a 2x upsample, i.e. softer edges).
+constexpr float kSbsInterpHistScale = 1.0f;
+
 struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
     OpenGLESGraphicsPlugin(const std::shared_ptr<Options>& options, const std::shared_ptr<IPlatformPlugin> /*unused*/&) {
         m_options = options;
@@ -1855,18 +1861,32 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
         m_lastSubmittedT = -1.f;
     }
 
-    /** Hist size for fisheye slow-mo: near coded size, long edge capped for VRAM. */
+    /** 2 = one shared plane pair (SBS ERP / Q3U TB keep both eyes in one decoded
+     *  frame), 4 = prev+curr per eye (OSV dual track). */
+    int InterpHistSlots() const { return IsSinglePlaneVideoMode() ? 2 : 4; }
+
+    /**
+     * History planes are what the crossfade actually samples, so they must be 1:1
+     * with the decoded frame. The old 2048 (TB 4096) long-edge cap was ~2x under
+     * the eye buffer, which is exactly what made slow-mo look soft with hard
+     * stairs; 8K SBS used to blend at half resolution and upscale 2x. 1:1 costs
+     * 236MB (4 x 3840^2 RGBA8), so only sources that would blow the budget shrink.
+     */
+    void ClampInterpHistSize(int& w, int& h) const {
+        static constexpr int64_t kBudgetBytes = 256LL << 20;
+        const int slots = std::max(1, InterpHistSlots());
+        const int64_t bytes = (int64_t)w * (int64_t)h * 4 * slots;
+        if (bytes <= kBudgetBytes) return;
+        const double shrink = std::sqrt((double)kBudgetBytes / (double)bytes);
+        w = std::max(1, (int)((double)w * shrink));
+        h = std::max(1, (int)((double)h * shrink));
+    }
+
+    /** 1:1 history size for the fisheye path (OSV 190 / Q3U TB). */
     void FisheyeInterpHistSize(bool tbFish, int& outW, int& outH) const {
         int w = m_videoWidth > 0 ? m_videoWidth : (tbFish ? 1920 : 2880);
         int h = m_videoHeight > 0 ? m_videoHeight : (tbFish ? 3840 : 2880);
-        const int longEdge = std::max(w, h);
-        // TB (Q3U ~3840×7680) needs a higher cap or the blend looks soft;
-        // square OSV ~2880 is fine near 2048.
-        const int kMaxLong = tbFish ? 4096 : 2048;
-        if (longEdge > kMaxLong) {
-            w = std::max(1, (w * kMaxLong + longEdge / 2) / longEdge);
-            h = std::max(1, (h * kMaxLong + longEdge / 2) / longEdge);
-        }
+        ClampInterpHistSize(w, h);
         outW = w;
         outH = h;
     }
@@ -1885,11 +1905,13 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
 
     void EnsureInterpTargets(int w, int h) {
         if (w <= 0 || h <= 0) return;
-        if (m_histTex[0][0] != 0 && m_histW == w && m_histH == h) return;
+        ClampInterpHistSize(w, h);
+        const int slots = std::max(1, InterpHistSlots());
+        if (m_histTex[0][0] != 0 && m_histW == w && m_histH == h && m_histSlots == slots) return;
         if (m_histTex[0][0] != 0) glDeleteTextures(4, &m_histTex[0][0]);
         memset(m_histTex, 0, sizeof(m_histTex));
-        glGenTextures(4, &m_histTex[0][0]);
-        for (int i = 0; i < 4; i++) {
+        glGenTextures(slots, &m_histTex[0][0]);
+        for (int i = 0; i < slots; i++) {
             GLuint tex = (&m_histTex[0][0])[i];
             glBindTexture(GL_TEXTURE_2D, tex);
             glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
@@ -1901,8 +1923,11 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
         glBindTexture(GL_TEXTURE_2D, 0);
         m_histW = w;
         m_histH = h;
+        m_histSlots = slots;
         ResetInterpHistory();
-        Log::Write(Log::Level::Info, Fmt("slow-mo frame interp history %dx%d", w, h));
+        Log::Write(Log::Level::Info,
+                   Fmt("slow-mo frame interp history %dx%d x%d (%.1f MB)", w, h, slots,
+                       (double)w * (double)h * 4.0 * slots / (1024.0 * 1024.0)));
     }
 
     void CaptureInterpEye(int eye, int eyeIndex, bool sbsErp, bool fullFrame) {
@@ -2080,7 +2105,10 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
         if (m_interpWasOn && !wantInterp) ResetInterpHistory();
         m_interpWasOn = wantInterp;
         if (wantInterp && histEye >= 0) {
-            EnsureInterpTargets(std::max(1, width / 2), std::max(1, height / 2));
+            // Full coded frame, 1:1: the compositor crops each SBS half from this
+            // one image, so a half-size history here was a 2x upscale (soft + stairs).
+            EnsureInterpTargets(std::max(1, (int)((float)width * kSbsInterpHistScale)),
+                                std::max(1, (int)((float)height * kSbsInterpHistScale)));
             CaptureInterpEye(histEye, eyeIndex, sbsErp, fullFrame);
         }
 
@@ -4001,6 +4029,7 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
     GLuint m_histTex[2][2]{};
     int m_histW{0};
     int m_histH{0};
+    int m_histSlots{0};
     int m_histSlot[2]{0, 0};
     int m_histCount[2]{0, 0};
     int64_t m_histTs[2][2]{};

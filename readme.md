@@ -9,6 +9,7 @@
 
 ```powershell
 # Pico（默认）
+cd C:\Users\56972\Documents\projects\vr-player
 powershell -ExecutionPolicy Bypass -File .\install.ps1
 
 # Quest 3
@@ -31,7 +32,6 @@ powershell -ExecutionPolicy Bypass -File .\scripts\release.ps1 -Version 1.29.0 -
 
 ## TODO
 - 播放osv的时候，画面有时候会出现雪花一样的伪影，并且感觉有时候左右眼局部不同步
-- 交叉叠化插帧分辨率好像会变低，锯齿感明显
 - pico版本退出调用官方的退出按钮
 - 最后一个视频或者图片的提示
 - 增加shorts功能，按住一个键记录精华部分
@@ -50,6 +50,10 @@ powershell -ExecutionPolicy Bypass -File .\scripts\release.ps1 -Version 1.29.0 -
 
 
 ## 版本更新记录
+- 1.29.4
+
+  慢放叠化插帧不再降分辨率：历史帧改为按解码帧 1:1 分配（OSV 每眼 4×3840²，QooCam 3 Ultra TB / 8K SBS 各 2 张全帧）。此前鱼眼路径长边被压到 2048、8K SBS 只留半帧再放大 2×，慢放因此比 1× 软、边缘锯齿明显；单平面模式现在只分配实际用到的 2 张纹理，整套显存仍约 236MB，只有会让总量超预算的超大片源才按比例回退。想在去掉混叠上再进一步，可以给历史纹理加 mipmap + 各向异性。
+
 - 1.29.3
 
   HUD 增加半透明灰色底板提升对比度：视频停在白底画面（雪地、天空、白墙、文档）时，HUD 的白色数字与图标几乎看不见，现在整条操作栏（进度条、左右时间、上一/下一、播放暂停、慢放、音量、⋮）都压在一块深灰圆角板上（`RGB(0.14,0.14,0.16)`、alpha 0.62），既恢复可读性又仍能透出画面。底板宽度按整条 HUD 取（两端时间码也在内），音量滑条或删除菜单展开时自动加高，浮层不会露在板外；图片浏览的 HUD 同步生效。
