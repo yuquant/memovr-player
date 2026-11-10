@@ -551,6 +551,13 @@ public final class AppLang {
                 : ("Delete \"" + name + "\"? This cannot be undone.");
     }
 
+    /** Delete confirmation when the current item has no display name. */
+    public String confirmDeleteCurrent() {
+        return zh
+                ? "确定删除此文件？此操作不可恢复。"
+                : "Delete this file? This cannot be undone.";
+    }
+
     public String selectFirst() {
         return zh ? "请先选择要删除的项" : "Select items to delete first";
     }

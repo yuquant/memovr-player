@@ -9,6 +9,10 @@ import android.graphics.Paint;
 import android.graphics.Typeface;
 import android.os.Bundle;
 import android.os.ParcelFileDescriptor;
+import android.text.Layout;
+import android.text.StaticLayout;
+import android.text.TextPaint;
+import android.text.TextUtils;
 import android.util.Log;
 import android.widget.Toast;
 
@@ -470,6 +474,30 @@ public class VrActivity extends NativeActivity {
         return AppLang.of(this).delete();
     }
 
+    /** Localized cancel label for the in-VR HUD delete prompt. */
+    public String getHudCancelLabel() {
+        return AppLang.of(this).cancel();
+    }
+
+    /**
+     * Confirmation copy for the in-VR HUD delete prompt — the same wording the
+     * browser's delete dialog uses. Empty when the current queue entry cannot be
+     * deleted (no entry / folder), so native falls back to
+     * {@link #deleteCurrentMedia()}'s own error toast.
+     */
+    public String getHudDeleteConfirmText() {
+        final BrowserEntry entry = currentQueueEntry();
+        if (entry == null || entry.path == null || entry.path.isEmpty() || entry.isDir()) return "";
+        String name = entry.name;
+        if (name == null || name.isEmpty()) {
+            name = new File(entry.path).getName();
+        }
+        AppLang lang = AppLang.of(this);
+        return (name == null || name.isEmpty())
+                ? lang.confirmDeleteCurrent()
+                : lang.confirmDeleteFile(name);
+    }
+
     /**
      * Rasterize white text for the VR HUD (e.g. Delete / 删除).
      * @param textPx approximate pixel height of the glyphs
@@ -533,6 +561,53 @@ public class VrActivity extends NativeActivity {
         try {
             Canvas canvas = new Canvas(bmp);
             canvas.drawText(text, pad, pad - fm.ascent, paint);
+            ByteBuffer buf = ByteBuffer.allocateDirect(w * h * 4);
+            bmp.copyPixelsToBuffer(buf);
+            buf.rewind();
+            whOut[0] = w;
+            whOut[1] = h;
+            return buf;
+        } finally {
+            bmp.recycle();
+        }
+    }
+
+    /**
+     * Rasterize a wrapped, centered text block for the in-VR delete prompt.
+     *
+     * <p>Wrapping happens here (Android line breaking handles CJK and words)
+     * because native only has a single-line label rasterizer; the returned
+     * bitmap is exactly {@code maxWidthPx} wide, so native can map 1 texel to
+     * 1 eye-buffer pixel like the other HUD font textures. Overlong file names
+     * are ellipsized at {@code maxLines}.
+     *
+     * @param textPx font size in pixels
+     * @param maxWidthPx line box width in pixels
+     * @param maxLines hard line cap; the last line is ellipsized
+     * @param whOut length-2; filled with width, height
+     */
+    public ByteBuffer makeHudDialogTextRgba(String text, int textPx, int maxWidthPx, int maxLines, int[] whOut) {
+        if (text == null || text.isEmpty() || whOut == null || whOut.length < 2) return null;
+        final int px = Math.max(12, Math.min(textPx, 192));
+        final int maxW = Math.max(48, Math.min(maxWidthPx, 2048));
+        final int lines = Math.max(1, Math.min(maxLines, 8));
+        TextPaint paint = new TextPaint(Paint.ANTI_ALIAS_FLAG);
+        paint.setColor(0xFFFFFFFF);
+        paint.setTextSize(px);
+        paint.setTypeface(Typeface.DEFAULT_BOLD);
+        StaticLayout layout = StaticLayout.Builder
+                .obtain(text, 0, text.length(), paint, maxW)
+                .setAlignment(Layout.Alignment.ALIGN_CENTER)
+                .setIncludePad(false)
+                .setMaxLines(lines)
+                .setEllipsize(TextUtils.TruncateAt.END)
+                .build();
+        int w = Math.max(1, maxW);
+        int h = Math.max(1, layout.getHeight());
+        Bitmap bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
+        try {
+            Canvas canvas = new Canvas(bmp);
+            layout.draw(canvas);
             ByteBuffer buf = ByteBuffer.allocateDirect(w * h * 4);
             bmp.copyPixelsToBuffer(buf);
             buf.rewind();

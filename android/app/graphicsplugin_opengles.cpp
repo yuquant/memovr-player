@@ -65,6 +65,43 @@ constexpr float kHudBackdropGrayG = 0.14f;
 constexpr float kHudBackdropGrayB = 0.16f;
 constexpr float kHudBackdropAlpha = 0.62f;
 
+// In-VR delete confirmation. HUD overflow → Delete used to unlink immediately (and,
+// for videos, leave VR before the user could change their mind). It now opens this
+// modal panel with the same wording as the browser's delete dialog: a title, the
+// wrapped "Delete <name>? This cannot be undone." message and Cancel / Delete buttons.
+// The panel floats above the transport strip, which stays visible behind a scrim.
+//
+// All dialog geometry and font sizes below are authored at the original design size and
+// multiplied by kHudDialogScale, so the whole popup (panel, buttons, text) can be sized
+// with one number. 0.5 = half the original size.
+constexpr float kHudDialogScale = 0.5f;
+constexpr float kHudDialogL = -0.46f * kHudDialogScale;
+constexpr float kHudDialogR = 0.46f * kHudDialogScale;
+constexpr float kHudDialogB = -0.30f * kHudDialogScale;
+constexpr float kHudDialogT = 0.24f * kHudDialogScale;
+constexpr float kHudDialogBtnB = -0.25f * kHudDialogScale;
+constexpr float kHudDialogBtnH = 0.085f * kHudDialogScale;
+constexpr float kHudDialogCancelL = -0.315f * kHudDialogScale;
+constexpr float kHudDialogCancelR = -0.035f * kHudDialogScale;
+constexpr float kHudDialogDeleteL = 0.035f * kHudDialogScale;
+constexpr float kHudDialogDeleteR = 0.315f * kHudDialogScale;
+// Message block: between the title rule and the buttons, centered on both axes.
+constexpr float kHudDialogMsgT = 0.128f * kHudDialogScale;
+constexpr float kHudDialogMsgPadX = 0.04f * kHudDialogScale;
+constexpr float kHudDialogMsgGlyphH = 0.032f * kHudDialogScale;
+constexpr int kHudDialogMsgMaxLines = 4;
+// Font sizes / internal spacing also follow kHudDialogScale.
+constexpr float kHudDialogTitleGlyphH = 0.050f * kHudDialogScale;
+constexpr float kHudDialogBtnGlyphH = 0.034f * kHudDialogScale;
+constexpr float kHudDialogRuleInset = 0.03f * kHudDialogScale;
+constexpr float kHudDialogRuleGap = 0.006f * kHudDialogScale;
+constexpr float kHudDialogRuleThick = 0.003f * kHudDialogScale;
+constexpr float kHudDialogTitleDy = 0.058f * kHudDialogScale;
+constexpr float kHudDialogMsgBottomGap = 0.020f * kHudDialogScale;
+constexpr float kHudDialogBtnHoverPad = 0.008f * kHudDialogScale;
+constexpr float kHudDialogHitPad = 0.010f * kHudDialogScale;
+constexpr float kHudDialogPanelHitPad = 0.020f * kHudDialogScale;
+
 XrVector3f QuatRotate(const XrQuaternionf& q, const XrVector3f& v) {
     const XrVector3f u{q.x, q.y, q.z};
     const float s = q.w;
@@ -2244,6 +2281,8 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
         m_volumeSliderOpen = false;
         m_moreMenuOpen = false;
         m_pendingPhotoSeekIndex = -1;
+        // A modal confirmation must not leave the HUD half-dismissed.
+        if (m_deleteConfirmOpen) CloseDeleteConfirmDialog();
     }
 
     void MoreButtonRect(float& outL, float& outR) const {
@@ -2344,6 +2383,152 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
         m_deleteLabelW = wh[0];
         m_deleteLabelH = wh[1];
         env->DeleteLocalRef(jbuf);
+    }
+
+    std::string FetchHudString(const char* method, const char* signature, jmethodID& cached) {
+        if (!m_options || !m_options->Activity) return std::string();
+        JNIEnv* env = GetJniEnv();
+        if (!env) return std::string();
+        jclass cls = env->GetObjectClass(m_options->Activity);
+        if (!cls) return std::string();
+        if (!cached) cached = env->GetMethodID(cls, method, signature);
+        if (!cached) {
+            env->DeleteLocalRef(cls);
+            return std::string();
+        }
+        jstring value = (jstring)env->CallObjectMethod(m_options->Activity, cached);
+        if (env->ExceptionCheck()) {
+            env->ExceptionClear();
+            env->DeleteLocalRef(cls);
+            return std::string();
+        }
+        std::string out;
+        if (value) {
+            const char* utf = env->GetStringUTFChars(value, nullptr);
+            if (utf) {
+                out.assign(utf);
+                env->ReleaseStringUTFChars(value, utf);
+            }
+            env->DeleteLocalRef(value);
+        }
+        env->DeleteLocalRef(cls);
+        return out;
+    }
+
+    /** Same result handling as the old immediate-delete click (0=photo stayed … 4=none). */
+    void RunDeleteCurrentMedia() {
+        const int rc = DeleteCurrentMediaViaJni();
+        if (rc == 1) {
+            m_wantsExitPlayback = true;
+        } else if (rc == 0) {
+            m_adjacentAvailCached = false;
+            m_swapEyesLoaded = false;
+            EnsureSwapEyesLoaded();
+            RefreshPhotoQueueInfo();
+        }
+    }
+
+    void OpenDeleteConfirmDialog() {
+        std::string msg = FetchHudString("getHudDeleteConfirmText", "()Ljava/lang/String;",
+                                         m_getHudDeleteConfirmTextMid);
+        if (msg.empty()) {
+            // No entry / folder: Java shows the usual "cannot delete" toast.
+            RunDeleteCurrentMedia();
+            return;
+        }
+        m_deleteConfirmText = msg;
+        m_deleteConfirmTitle =
+            FetchHudString("getHudDeleteLabel", "()Ljava/lang/String;", m_getHudDeleteLabelMid);
+        if (m_deleteConfirmTitle.empty()) m_deleteConfirmTitle = "Delete";
+        m_deleteCancelLabel =
+            FetchHudString("getHudCancelLabel", "()Ljava/lang/String;", m_getHudCancelLabelMid);
+        if (m_deleteCancelLabel.empty()) m_deleteCancelLabel = "Cancel";
+        m_deleteConfirmOpen = true;
+        m_moreMenuOpen = false;
+        m_volumeSliderOpen = false;
+        m_hudHoverDelete = false;
+        m_hudHoverDeleteYes = false;
+        m_hudHoverDeleteNo = false;
+        m_deleteConfirmMsgKey.clear();
+        ShowPlaybackHud();
+        Log::Write(Log::Level::Info, Fmt("delete confirm open: %s", m_deleteConfirmText.c_str()));
+    }
+
+    void CloseDeleteConfirmDialog() {
+        m_deleteConfirmOpen = false;
+        m_hudHoverDeleteYes = false;
+        m_hudHoverDeleteNo = false;
+        m_deleteConfirmText.clear();
+        m_deleteConfirmMsgKey.clear();
+        if (m_deleteConfirmMsgTex != 0) {
+            glDeleteTextures(1, &m_deleteConfirmMsgTex);
+            m_deleteConfirmMsgTex = 0;
+        }
+        m_deleteConfirmMsgW = 0;
+        m_deleteConfirmMsgH = 0;
+    }
+
+    /**
+     * Wrapped confirmation message as a RGBA texture. Regenerated only when the
+     * string or the requested pixel size changes; overlong names ellipsize in Java.
+     */
+    void EnsureDeleteConfirmMessageTexture(int px, int maxWidthPx) {
+        if (!m_deleteConfirmOpen || m_deleteConfirmText.empty() || px <= 0 || maxWidthPx <= 0) return;
+        char prefix[64];
+        snprintf(prefix, sizeof(prefix), "%d|%d|%d|", px, maxWidthPx, kHudDialogMsgMaxLines);
+        const std::string key = std::string(prefix) + m_deleteConfirmText;
+        if (m_deleteConfirmMsgTex != 0 && key == m_deleteConfirmMsgKey) return;
+        if (m_deleteConfirmMsgTex != 0) {
+            glDeleteTextures(1, &m_deleteConfirmMsgTex);
+            m_deleteConfirmMsgTex = 0;
+            m_deleteConfirmMsgW = 0;
+            m_deleteConfirmMsgH = 0;
+        }
+        m_deleteConfirmMsgKey.clear();
+        if (!m_options || !m_options->Activity) return;
+        JNIEnv* env = GetJniEnv();
+        if (!env) return;
+        jclass cls = env->GetObjectClass(m_options->Activity);
+        if (!cls) return;
+        if (!m_makeHudDialogTextMid) {
+            m_makeHudDialogTextMid = env->GetMethodID(
+                cls, "makeHudDialogTextRgba", "(Ljava/lang/String;III[I)Ljava/nio/ByteBuffer;");
+        }
+        if (!m_makeHudDialogTextMid) {
+            env->DeleteLocalRef(cls);
+            return;
+        }
+        jstring jtext = env->NewStringUTF(m_deleteConfirmText.c_str());
+        jintArray jwh = env->NewIntArray(2);
+        jobject jbuf = (jtext && jwh) ? env->CallObjectMethod(m_options->Activity, m_makeHudDialogTextMid,
+                                                              jtext, (jint)px, (jint)maxWidthPx,
+                                                              (jint)kHudDialogMsgMaxLines, jwh)
+                                      : nullptr;
+        if (env->ExceptionCheck()) env->ExceptionClear();
+        if (jtext) env->DeleteLocalRef(jtext);
+        jint wh[2] = {0, 0};
+        if (jbuf && jwh) {
+            env->GetIntArrayRegion(jwh, 0, 2, wh);
+            // Upload before dropping the buffer ref: GC could otherwise free the pixels.
+            void* ptr = env->GetDirectBufferAddress(jbuf);
+            const jlong cap = env->GetDirectBufferCapacity(jbuf);
+            if (ptr && wh[0] > 0 && wh[1] > 0 && cap >= (jlong)wh[0] * wh[1] * 4) {
+                glGenTextures(1, &m_deleteConfirmMsgTex);
+                glBindTexture(GL_TEXTURE_2D, m_deleteConfirmMsgTex);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+                glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, wh[0], wh[1], 0, GL_RGBA, GL_UNSIGNED_BYTE, ptr);
+                glBindTexture(GL_TEXTURE_2D, 0);
+                m_deleteConfirmMsgW = wh[0];
+                m_deleteConfirmMsgH = wh[1];
+                m_deleteConfirmMsgKey = key;
+            }
+        }
+        if (jwh) env->DeleteLocalRef(jwh);
+        if (jbuf) env->DeleteLocalRef(jbuf);
+        env->DeleteLocalRef(cls);
     }
 
     // ------------------------------------------------------------------
@@ -2568,6 +2753,64 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
         }
     }
 
+    void DrawDeleteConfirmButton(const XrCompositionLayerProjectionView& layerView, const XrMatrix4x4f& hudMvp,
+                                 float l, float r, bool hover, float cr, float cg, float cb,
+                                 const std::string& label, const HudPixelScale& ps) {
+        const float b = kHudDialogBtnB;
+        const float t = b + kHudDialogBtnH;
+        if (hover) {
+            DrawUIElement(layerView, hudMvp, l - kHudDialogBtnHoverPad, r + kHudDialogBtnHoverPad,
+                          b - kHudDialogBtnHoverPad, t + kHudDialogBtnHoverPad, 1.f, 1.f, 1.f, 0.25f, 0);
+        }
+        DrawUIElement(layerView, hudMvp, l, r, b, t, cr, cg, cb, hover ? 1.0f : 0.92f, 0);
+        // Buttons stay usable when the font stack is unavailable (text simply missing).
+        DrawHudText(layerView, hudMvp, label, ps, (l + r) * 0.5f, (b + t) * 0.5f, kHudDialogBtnGlyphH, 1, 1.f,
+                    1.f, 1.f, 1.f);
+    }
+
+    void DrawDeleteConfirmDialog(const XrCompositionLayerProjectionView& layerView, const XrMatrix4x4f& hudMvp) {
+        if (!m_deleteConfirmOpen) return;
+        const HudPixelScale ps = HudPixelScaleFor(layerView, 1.5f, 1.5f);
+        const float cx = (kHudDialogL + kHudDialogR) * 0.5f;
+
+        // Solid panel only: no scrim behind it, so the transport strip stays as bright as
+        // before (its buttons are still blocked by the modal input handling above).
+        DrawUIElement(layerView, hudMvp, kHudDialogL, kHudDialogR, kHudDialogB, kHudDialogT, 0.06f, 0.06f, 0.09f,
+                      0.96f, 0);
+        // Thin rule under the title.
+        DrawUIElement(layerView, hudMvp, kHudDialogL + kHudDialogRuleInset, kHudDialogR - kHudDialogRuleInset,
+                      kHudDialogMsgT + kHudDialogRuleGap,
+                      kHudDialogMsgT + kHudDialogRuleGap + kHudDialogRuleThick, 1.f, 1.f, 1.f, 0.18f, 0);
+
+        // Title: Delete / 删除.
+        DrawHudText(layerView, hudMvp, m_deleteConfirmTitle, ps, cx, kHudDialogT - kHudDialogTitleDy,
+                    kHudDialogTitleGlyphH, 1, 1.f, 1.f, 1.f, 1.f);
+
+        // Wrapped body, same copy as the browser dialog.
+        const int msgPx = HudTextPixelSize(kHudDialogMsgGlyphH, ps.y);
+        const int msgMaxWidthPx =
+            std::max(64, (int)std::lround((kHudDialogR - kHudDialogL - kHudDialogMsgPadX * 2.f) * ps.x));
+        EnsureDeleteConfirmMessageTexture(msgPx, msgMaxWidthPx);
+        const float msgBottom = kHudDialogBtnB + kHudDialogBtnH + kHudDialogMsgBottomGap;
+        const float msgMidY = (kHudDialogMsgT + msgBottom) * 0.5f;
+        if (m_deleteConfirmMsgTex != 0) {
+            const float quadW = (float)m_deleteConfirmMsgW / ps.x;
+            const float quadH = (float)m_deleteConfirmMsgH / ps.y;
+            DrawUIElement(layerView, hudMvp, cx - quadW * 0.5f, cx + quadW * 0.5f, msgMidY - quadH * 0.5f,
+                          msgMidY + quadH * 0.5f, 1.f, 1.f, 1.f, 0.94f, 12, 0, 0, m_deleteConfirmMsgTex);
+        } else {
+            // Single-line fallback if the wrapped texture could not be built.
+            DrawHudText(layerView, hudMvp, m_deleteConfirmText, ps, cx, msgMidY, kHudDialogMsgGlyphH, 1, 1.f, 1.f,
+                        1.f, 0.94f);
+        }
+
+        // Cancel (neutral) on the left, Delete (red) on the right — same order as the browser dialog.
+        DrawDeleteConfirmButton(layerView, hudMvp, kHudDialogCancelL, kHudDialogCancelR, m_hudHoverDeleteNo, 0.16f,
+                                0.16f, 0.20f, m_deleteCancelLabel, ps);
+        DrawDeleteConfirmButton(layerView, hudMvp, kHudDialogDeleteL, kHudDialogDeleteR, m_hudHoverDeleteYes, 0.62f,
+                                0.16f, 0.14f, m_deleteConfirmTitle, ps);
+    }
+
     void ShowPlaybackHud(float seconds = kHudShowSeconds, bool forceOverride = false) {
         // Also place when matrix is missing: photo favorite toast sets favUntil *before*
         // this call, so IsPlaybackHudVisible() is already true and used to skip placement.
@@ -2592,6 +2835,9 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
     }
 
     bool IsPlaybackHudVisible() const {
+        // The delete prompt is modal: keep the HUD (and the prompt) on screen until
+        // the user picks Delete or Cancel / clicks outside.
+        if (m_deleteConfirmOpen) return true;
         // A squeeze holds the HUD up for aiming, unless that squeeze already clicked it away.
         if (m_triggerHeld && !m_hudClosedByClick) return true;
         if (IsFavoriteToastVisible()) return true;
@@ -2754,7 +3000,12 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
 
         // Favorite toast works in both video and still-photo browse.
         DrawFavoriteToast(layerView, hudMvp);
+        DrawPlaybackHudControls(layerView, hudMvp);
+        // Modal delete prompt goes last so it covers the strip and the overflow menu.
+        DrawDeleteConfirmDialog(layerView, hudMvp);
+    }
 
+    void DrawPlaybackHudControls(const XrCompositionLayerProjectionView& layerView, const XrMatrix4x4f& hudMvp) {
         if (m_photoMode) {
             DrawPhotoPlaybackHud(layerView, hudMvp);
             return;
@@ -3635,6 +3886,8 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
         m_hudHoverVolume = false;
         m_hudHoverMore = false;
         m_hudHoverDelete = false;
+        m_hudHoverDeleteYes = false;
+        m_hudHoverDeleteNo = false;
         m_volumeSliderHot = false;
         if (!IsPlaybackHudVisible()) {
             m_volumeSliderOpen = false;
@@ -3670,6 +3923,41 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
             if (!aimValid[i]) continue;
             float hx = 0.f, hy = 0.f;
             if (!ProjectAimToWorldHud(aimPose[i], hx, hy)) continue;
+
+            // Modal delete prompt: only Cancel / Delete react; everything else is
+            // swallowed while the aim is over the panel. A click outside it cancels.
+            if (m_deleteConfirmOpen) {
+                const float dlgBtnB = kHudDialogBtnB;
+                const float dlgBtnT = dlgBtnB + kHudDialogBtnH;
+                const bool hitCancel = hx >= kHudDialogCancelL - kHudDialogHitPad &&
+                                       hx <= kHudDialogCancelR + kHudDialogHitPad &&
+                                       hy >= dlgBtnB - kHudDialogHitPad && hy <= dlgBtnT + kHudDialogHitPad;
+                const bool hitDelete = hx >= kHudDialogDeleteL - kHudDialogHitPad &&
+                                       hx <= kHudDialogDeleteR + kHudDialogHitPad &&
+                                       hy >= dlgBtnB - kHudDialogHitPad && hy <= dlgBtnT + kHudDialogHitPad;
+                const bool inPanel = hx >= kHudDialogL - kHudDialogPanelHitPad &&
+                                     hx <= kHudDialogR + kHudDialogPanelHitPad &&
+                                     hy >= kHudDialogB - kHudDialogPanelHitPad &&
+                                     hy <= kHudDialogT + kHudDialogPanelHitPad;
+                if (inPanel) anyHit = true;
+                if (hitCancel) {
+                    m_hudHoverDeleteNo = true;
+                    if (pressed) {
+                        CloseDeleteConfirmDialog();
+                        ShowPlaybackHud();
+                        pressed = false;
+                    }
+                } else if (hitDelete) {
+                    m_hudHoverDeleteYes = true;
+                    if (pressed) {
+                        CloseDeleteConfirmDialog();
+                        RunDeleteCurrentMedia();
+                        ShowPlaybackHud();
+                        pressed = false;
+                    }
+                }
+                continue;
+            }
 
             const float pB = -0.37f + kHudTransportDy;
             const float pT = -0.35f + kHudTransportDy;
@@ -3787,18 +4075,9 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
                 anyHit = true;
                 m_hudHoverDelete = true;
                 if (pressed) {
-                    const int rc = DeleteCurrentMediaViaJni();
-                    m_moreMenuOpen = false;
+                    // Do not delete yet: show the same confirmation the browser uses.
+                    OpenDeleteConfirmDialog();
                     ShowPlaybackHud();
-                    // 0=photo stayed, 1=exit VR, 2=SMB denied, 3=fail, 4=none
-                    if (rc == 1) {
-                        m_wantsExitPlayback = true;
-                    } else if (rc == 0) {
-                        m_adjacentAvailCached = false;
-                        m_swapEyesLoaded = false;
-                        EnsureSwapEyesLoaded();
-                        RefreshPhotoQueueInfo();
-                    }
                     pressed = false;
                 }
             }
@@ -3870,9 +4149,12 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
             }
         }
 
-        // Outside click: dismiss more menu first; second click hides HUD.
+        // Outside click: cancel the delete prompt first, then dismiss the more menu; last click hides HUD.
         if (pressed && !anyHit) {
-            if (m_moreMenuOpen) {
+            if (m_deleteConfirmOpen) {
+                CloseDeleteConfirmDialog();
+                ShowPlaybackHud();
+            } else if (m_moreMenuOpen) {
                 m_moreMenuOpen = false;
                 ShowPlaybackHud();
             } else {
@@ -3902,7 +4184,9 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
         if (m_player || m_photoMode) {
             const auto now = std::chrono::steady_clock::now();
             // Favorite toast keeps HUD visible; ignore it for "was HUD up" click semantics.
-            const bool hudUpBeforeSqueeze = now < m_hudVisibleUntil || m_triggerHeld;
+            // Modal delete prompt is always on screen, so the squeeze that aims at it
+            // must be able to click even when the normal 4 s HUD window has lapsed.
+            const bool hudUpBeforeSqueeze = m_deleteConfirmOpen || now < m_hudVisibleUntil || m_triggerHeld;
             // One squeeze = one gesture. Remember whether the HUD was already on screen when
             // the squeeze began: the analog trigger can cross the 0.55 aim-preview threshold
             // one frame before the 0.7 press edge, and the preview puts the HUD up for 0.4s.
@@ -3938,7 +4222,7 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
                 const float sinceLast = m_lastTriggerClickValid
                     ? std::chrono::duration<float>(now - m_lastTriggerClick).count()
                     : 1.f;
-                if (m_lastTriggerClickValid && sinceLast < 0.4f) {
+                if (!m_deleteConfirmOpen && m_lastTriggerClickValid && sinceLast < 0.4f) {
                     // Double-trigger → toggle favorite (do not treat as HUD click).
                     bool fav = false;
                     if (ToggleFavoriteViaJni(fav)) {
@@ -3997,7 +4281,7 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
 
         // 如果我们在进行快进/快退 (优先权高于其他图像调节)
         if (m_photoMode) {
-            if (fabsf(input.x) > 0.65f) {
+            if (!m_deleteConfirmOpen && fabsf(input.x) > 0.65f) {
                 if (!m_photoStickLatched) {
                     m_photoStickLatched = true;
                     m_photoStickHand = hand;
@@ -4007,7 +4291,8 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
                 m_photoStickLatched = false;
                 m_photoStickHand = -1;
             }
-        } else if (m_player && fabsf(input.x) > kSeekEngage && (m_seekingHand == -1 || m_seekingHand == hand)) {
+        } else if (m_player && !m_deleteConfirmOpen && fabsf(input.x) > kSeekEngage &&
+                   (m_seekingHand == -1 || m_seekingHand == hand)) {
             // 拨一下跳 10 秒；按住超过阈值后才连续快进，速度比以前慢。
             if (m_seekingHand == -1) {
                 m_seekingHand = hand;
@@ -4120,6 +4405,17 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
     bool m_hudHoverMore{false};
     bool m_hudHoverDelete{false};
     bool m_moreMenuOpen{false};
+    // HUD delete confirmation (modal panel with browser-dialog wording).
+    bool m_deleteConfirmOpen{false};
+    bool m_hudHoverDeleteYes{false};
+    bool m_hudHoverDeleteNo{false};
+    std::string m_deleteConfirmText;
+    std::string m_deleteConfirmTitle;
+    std::string m_deleteCancelLabel;
+    GLuint m_deleteConfirmMsgTex{0};
+    int m_deleteConfirmMsgW{0};
+    int m_deleteConfirmMsgH{0};
+    std::string m_deleteConfirmMsgKey;
     bool m_hasPrevVideo{false};
     bool m_hasNextVideo{false};
     bool m_adjacentAvailCached{false};
@@ -4170,6 +4466,9 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
     uint64_t m_hudTextTick{0};
     jmethodID m_makeHudTextMid{nullptr};
     jmethodID m_getHudDeleteLabelMid{nullptr};
+    jmethodID m_getHudDeleteConfirmTextMid{nullptr};
+    jmethodID m_getHudCancelLabelMid{nullptr};
+    jmethodID m_makeHudDialogTextMid{nullptr};
     jmethodID m_deleteCurrentMid{nullptr};
     jmethodID m_bufIsBufferingMid{nullptr};
     jmethodID m_bufSpeedMid{nullptr};

@@ -21,7 +21,7 @@
 | Brightness | Stick up / down |
 | Slow motion | 0.2x |
 | Favorite | Double-tap trigger, or heart in browser |
-| Delete | Browser: ⋮ → Delete, or Select → Delete; playback: HUD ⋮ → Delete |
+| Delete | Browser: ⋮ → Delete, or Select → Delete; playback: HUD ⋮ → Delete, then aim at Delete in the headset prompt to confirm |
 | Exit playback / go up | B button |
 
 ---

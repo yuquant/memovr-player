@@ -31,7 +31,6 @@ powershell -ExecutionPolicy Bypass -File .\scripts\release.ps1 -Version 1.29.0 -
 版本号只有一个来源（`android/build.gradle` 的 `def appVersionName`），`versionCode` 自动推导；两个平台共用同一个版本号。流程细节见 `开发环境.md` 与 `git相关命令.md`。
 
 ## TODO
-- 针对pico4 的分辨率优化，文字显示优化
 - 播放osv的时候，画面有时候会出现雪花一样的伪影，并且感觉有时候左右眼局部不同步
 - 最后一个视频或者图片的提示
 - 增加shorts功能，按住一个键记录精华部分
@@ -50,6 +49,10 @@ powershell -ExecutionPolicy Bypass -File .\scripts\release.ps1 -Version 1.29.0 -
 
 
 ## 版本更新记录
+- 1.29.6
+
+  HUD 删除改为二次确认：播放页 `⋮ → 删除` 不再立即删除（视频还会直接退出 VR），而是先在头显里弹出与浏览页一致的删除提示——标题「删除」、正文「确定删除「文件名」？此操作不可恢复。」、左「取消」右「删除」两个按钮；扳机瞄准「删除」才真正执行，瞄准「取消」或点面板外关闭提示后继续播放，误触不再丢文件。提示面板与文字尺寸为原设计的一半（`kHudDialogScale = 0.5`），不挡画面，并且只保留实体面板、不再给 HUD 操作栏加半透明遮罩；面板沿用 HUD 的字体栅格化并按宽度自动换行、超长文件名省略，中英文跟随界面语言；打开提示期间锁定进度/上下一项等操作，删除完成后仍按原逻辑退出 VR 或留在图片浏览。`VrActivity.getHudDeleteConfirmText()/getHudCancelLabel()/makeHudDialogTextRgba()` 提供文案与换行位图。
+
 - 1.29.5
 
   HUD 文字改为字体渲染：进度条两端的时间、缓冲网速与 `0.2x` 慢放标签不再用片元着色器里的 7 段数码管，改由 Android 字体栈按眼缓冲实际像素高度栅格化后贴图（字号由 `fov` 的 tan 跨度和 `imageRect` 像素算出，1 texel 对应 1 像素），Quest/Pico 换分辨率或超采样倍率不再发虚、发毛；数字用 `tnum` 等宽，摇杆快进的滚动提示条按 `00:00` 模板排版，位数变化不跳动；JNI 或纹理创建失败时自动回退原来的七段绘制。`install.ps1` 遇到 `INSTALL_FAILED_VERSION_DOWNGRADE`（头显残留更高的本地版本）会自动改用 `-d` 重装，应用数据保留。
