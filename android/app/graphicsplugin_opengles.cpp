@@ -52,6 +52,19 @@ constexpr float kHudMoreVideoR = 0.370f;
 constexpr float kHudMorePhotoL = 0.145f;
 constexpr float kHudMorePhotoR = 0.195f;
 
+// Translucent gray plate behind the transport strip. The HUD glyphs are white, so on a
+// bright video frame (snow, sky, white walls, a document) they were nearly invisible.
+// The plate spans the full strip (times at both ends of the progress bar) and stays
+// see-through so the video behind it is still readable.
+constexpr float kHudBackdropL = -0.595f;
+constexpr float kHudBackdropR = 0.595f;
+constexpr float kHudBackdropPadT = 0.045f;
+constexpr float kHudBackdropPadB = 0.035f;
+constexpr float kHudBackdropGrayR = 0.14f;
+constexpr float kHudBackdropGrayG = 0.14f;
+constexpr float kHudBackdropGrayB = 0.16f;
+constexpr float kHudBackdropAlpha = 0.62f;
+
 XrVector3f QuatRotate(const XrQuaternionf& q, const XrVector3f& v) {
     const XrVector3f u{q.x, q.y, q.z};
     const float s = q.w;
@@ -2434,6 +2447,20 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
         }
     }
 
+    // Gray plate behind the whole transport strip (progress bar, times, buttons).
+    // Drawn first so every element in DrawPlaybackHud/DrawPhotoPlaybackHud sits on it.
+    // The plate grows upward while a flyout (volume slider, delete menu) is open so the
+    // flyout keeps the same backing.
+    void DrawHudBackdrop(const XrCompositionLayerProjectionView& layerView, const XrMatrix4x4f& hudMvp,
+                         float progressT, float buttonT) {
+        float top = progressT + kHudBackdropPadT;
+        if (m_volumeSliderOpen) top = std::max(top, buttonT + 0.012f + 0.13f + 0.020f);
+        if (m_moreMenuOpen) top = std::max(top, buttonT + 0.018f + 0.070f + 0.020f);
+        const float bottom = -0.43f + kHudControlsDy - kHudBackdropPadB;
+        DrawUIElement(layerView, hudMvp, kHudBackdropL, kHudBackdropR, bottom, top, kHudBackdropGrayR,
+                      kHudBackdropGrayG, kHudBackdropGrayB, kHudBackdropAlpha, 0);
+    }
+
     void DrawPhotoPlaybackHud(const XrCompositionLayerProjectionView& layerView, const XrMatrix4x4f& hudMvp) {
         RefreshPhotoQueueInfo();
         EnsureAdjacentAvailability();
@@ -2449,6 +2476,9 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
 
         const float pB = -0.37f + kHudTransportDy;
         const float pT = -0.35f + kHudTransportDy;
+        const float btnB = -0.43f + kHudControlsDy, btnT = -0.38f + kHudControlsDy;
+
+        DrawHudBackdrop(layerView, hudMvp, pT, btnT);
 
         DrawUIElement(layerView, hudMvp, kHudProgressL, kHudProgressR, pB, pT, 0.08f, 0.08f, 0.1f, 0.7f, 0);
         const float fillR = kHudProgressL + (kHudProgressR - kHudProgressL) * progress;
@@ -2477,7 +2507,6 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
         // Prev / Next only (no play/pause, slow-mo, or volume).
         const float prevL = -0.115f, prevR = -0.065f;
         const float nextL = 0.065f, nextR = 0.115f;
-        const float btnB = -0.43f + kHudControlsDy, btnT = -0.38f + kHudControlsDy;
         {
             const float a = m_hasPrevVideo ? 1.0f : 0.28f;
             DrawUIElement(layerView, hudMvp, prevL, prevR, btnB, btnT, wR, wG, wB, a, 7);
@@ -2526,6 +2555,10 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
 
         const float pB = -0.37f + kHudTransportDy;
         const float pT = -0.35f + kHudTransportDy;
+        const float btnB = -0.43f + kHudControlsDy, btnT = -0.38f + kHudControlsDy;
+
+        // Translucent plate under the whole strip: keeps white glyphs readable on bright video.
+        DrawHudBackdrop(layerView, hudMvp, pT, btnT);
 
         // Progress track + fill
         DrawUIElement(layerView, hudMvp, kHudProgressL, kHudProgressR, pB, pT, 0.08f, 0.08f, 0.1f, 0.7f, 0);
@@ -2565,7 +2598,6 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
         // Prev | Play/Pause | Next  (slow-mo further right)
         const float prevL = -0.115f, prevR = -0.065f;
         const float nextL = 0.065f, nextR = 0.115f;
-        const float btnB = -0.43f + kHudControlsDy, btnT = -0.38f + kHudControlsDy;
 
         {
             const float a = m_hasPrevVideo ? 1.0f : 0.28f;
