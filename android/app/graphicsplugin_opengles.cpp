@@ -2346,6 +2346,189 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
         env->DeleteLocalRef(jbuf);
     }
 
+    // ------------------------------------------------------------------
+    // Font-based HUD text
+    //
+    // Times, buffer speed and the slow-mo label used to be 7-segment glyphs
+    // evaluated in the fragment shader. Their stroke width was a fixed fraction
+    // of the glyph box, so they only looked right at one eye-buffer resolution
+    // and went thin/ragged as soon as the swapchain size changed. They are now
+    // rasterized by Android's text stack at the pixel height they actually
+    // cover on screen, cached as textures and drawn as textured quads.
+    // ------------------------------------------------------------------
+    struct HudTextTexture {
+        std::string key;
+        GLuint tex{0};
+        int w{0};
+        int h{0};
+        uint64_t lastUse{0};
+    };
+
+    /** Font pixel size whose cap height covers glyphH local units. */
+    static int HudTextPixelSize(float glyphH, float pxY) {
+        // Roboto bold cap height is ~0.71 em.
+        if (pxY <= 1.f || glyphH <= 0.f) return 0;
+        const int px = (int)std::lround(glyphH * pxY / 0.71f);
+        return std::max(12, std::min(px, 192));
+    }
+
+    /**
+     * Pixels covered by one local HUD unit, per axis. A local unit is `scaleM`
+     * metres on the quad plane and the plane sits `distM` in front of the eye, so
+     * tan(angle) = local * scaleM / distM. X and Y are tracked separately: the eye
+     * buffer is not guaranteed to have square pixels (FOV spans rarely match the
+     * swapchain aspect), and sharing one value would stretch the glyphs.
+     */
+    struct HudPixelScale {
+        float x{0.f};
+        float y{0.f};
+    };
+
+    static HudPixelScale HudPixelScaleFor(const XrCompositionLayerProjectionView& layerView, float scaleM, float distM) {
+        HudPixelScale s;
+        if (distM <= 0.001f) return s;
+        const XrFovf& f = layerView.fov;
+        const float spanX = tanf(f.angleRight) - tanf(f.angleLeft);
+        const float spanY = tanf(f.angleUp) - tanf(f.angleDown);
+        if (spanX < 1e-4f || spanY < 1e-4f) return s;
+        const float w = (float)layerView.subImage.imageRect.extent.width;
+        const float h = (float)layerView.subImage.imageRect.extent.height;
+        const float k = scaleM / distM;
+        s.x = (w / spanX) * k;
+        s.y = (h / spanY) * k;
+        return s;
+    }
+
+    /** "12:34" (hms=false) or "1:02:03" (hms=true). */
+    static std::string HudTextClock(int seconds, bool hms) {
+        if (seconds < 0) seconds = 0;
+        char buf[32];
+        if (hms) {
+            snprintf(buf, sizeof(buf), "%d:%02d:%02d", seconds / 3600, (seconds / 60) % 60, seconds % 60);
+        } else {
+            snprintf(buf, sizeof(buf), "%d:%02d", seconds / 60, seconds % 60);
+        }
+        return std::string(buf);
+    }
+
+    /** Cached RGBA texture for `text` rasterized at `px`. 0 when unavailable. */
+    GLuint AcquireHudTextTexture(const std::string& text, int px, int& outW, int& outH) {
+        outW = 0;
+        outH = 0;
+        if (text.empty() || px <= 0) return 0;
+        char prefix[16];
+        snprintf(prefix, sizeof(prefix), "%d|", px);
+        const std::string key = std::string(prefix) + text;
+        const uint64_t tick = ++m_hudTextTick;
+        for (auto& e : m_hudTextCache) {
+            if (e.key == key) {
+                e.lastUse = tick;
+                outW = e.w;
+                outH = e.h;
+                return e.tex;
+            }
+        }
+        if (!m_options || !m_options->Activity) return 0;
+        JNIEnv* env = GetJniEnv();
+        if (!env) return 0;
+        jclass cls = env->GetObjectClass(m_options->Activity);
+        if (!cls) return 0;
+        if (!m_makeHudTextMid) {
+            m_makeHudTextMid =
+                env->GetMethodID(cls, "makeHudTextRgba", "(Ljava/lang/String;I[I)Ljava/nio/ByteBuffer;");
+        }
+        if (!m_makeHudTextMid) {
+            env->DeleteLocalRef(cls);
+            return 0;
+        }
+        jstring jtext = env->NewStringUTF(text.c_str());
+        jintArray jwh = env->NewIntArray(2);
+        jobject jbuf = (jtext && jwh) ? env->CallObjectMethod(m_options->Activity, m_makeHudTextMid, jtext, (jint)px, jwh)
+                                      : nullptr;
+        if (env->ExceptionCheck()) env->ExceptionClear();
+        if (jtext) env->DeleteLocalRef(jtext);
+
+        GLuint tex = 0;
+        jint wh[2] = {0, 0};
+        if (jbuf && jwh) {
+            env->GetIntArrayRegion(jwh, 0, 2, wh);
+            // Upload while the direct buffer is still referenced: deleting the local
+            // ref first would let GC free the pixels before glTexImage2D copies them.
+            void* ptr = env->GetDirectBufferAddress(jbuf);
+            const jlong cap = env->GetDirectBufferCapacity(jbuf);
+            if (ptr && wh[0] > 0 && wh[1] > 0 && cap >= (jlong)wh[0] * wh[1] * 4) {
+                constexpr size_t kMaxHudTextTextures = 24;
+                if (m_hudTextCache.size() >= kMaxHudTextTextures) {
+                    auto oldest = std::min_element(
+                        m_hudTextCache.begin(), m_hudTextCache.end(),
+                        [](const HudTextTexture& a, const HudTextTexture& b) { return a.lastUse < b.lastUse; });
+                    if (oldest != m_hudTextCache.end()) {
+                        if (oldest->tex) glDeleteTextures(1, &oldest->tex);
+                        m_hudTextCache.erase(oldest);
+                    }
+                }
+                glGenTextures(1, &tex);
+                glBindTexture(GL_TEXTURE_2D, tex);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+                glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, wh[0], wh[1], 0, GL_RGBA, GL_UNSIGNED_BYTE, ptr);
+                glBindTexture(GL_TEXTURE_2D, 0);
+                HudTextTexture entry;
+                entry.key = key;
+                entry.tex = tex;
+                entry.w = wh[0];
+                entry.h = wh[1];
+                entry.lastUse = tick;
+                m_hudTextCache.push_back(std::move(entry));
+                outW = wh[0];
+                outH = wh[1];
+            }
+        }
+        if (jwh) env->DeleteLocalRef(jwh);
+        if (jbuf) env->DeleteLocalRef(jbuf);
+        env->DeleteLocalRef(cls);
+        return tex;
+    }
+
+    /** Width in local units of `text` drawn at glyphH. 0 when unavailable. */
+    float MeasureHudTextWidth(const std::string& text, const HudPixelScale& ps, float glyphH) {
+        const int px = HudTextPixelSize(glyphH, ps.y);
+        if (px <= 0 || text.empty() || ps.x <= 0.f) return 0.f;
+        int w = 0, h = 0;
+        if (AcquireHudTextTexture(text, px, w, h) == 0 || w <= 0) return 0.f;
+        return (float)w / ps.x;
+    }
+
+    /**
+     * Draw a font-rasterized string. `anchorX/anchorY` are in the HUD's local units
+     * (the same space the 7-segment modes used). align: 0=left, 1=center, 2=right.
+     * Returns false when the texture could not be built so callers can fall back.
+     */
+    bool DrawHudText(const XrCompositionLayerProjectionView& layerView, const XrMatrix4x4f& mvp,
+                     const std::string& text, const HudPixelScale& ps, float anchorX, float anchorY, float glyphH,
+                     int align, float r, float g, float b, float a = 1.0f) {
+        const int px = HudTextPixelSize(glyphH, ps.y);
+        if (px <= 0 || text.empty() || ps.x <= 0.f || ps.y <= 0.f) return false;
+        int tw = 0, th = 0;
+        const GLuint tex = AcquireHudTextTexture(text, px, tw, th);
+        if (tex == 0 || tw <= 0 || th <= 0) return false;
+        // The quad is sized from the rasterized texture so one texel maps to one
+        // eye-buffer pixel: LINEAR never has to invent or drop detail.
+        const float quadW = (float)tw / ps.x;
+        const float quadH = (float)th / ps.y;
+        float left = anchorX;
+        if (align == 1) {
+            left -= quadW * 0.5f;
+        } else if (align == 2) {
+            left -= quadW;
+        }
+        const float bottom = anchorY - quadH * 0.5f;
+        DrawUIElement(layerView, mvp, left, left + quadW, bottom, bottom + quadH, r, g, b, a, 12, 0, 0, tex);
+        return true;
+    }
+
     void DrawMoreMenu(const XrCompositionLayerProjectionView& layerView, const XrMatrix4x4f& hudMvp,
                       float btnB, float btnT) {
         float moreL = 0.f, moreR = 0.f;
@@ -2529,8 +2712,17 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
         const int cur = (displayIdx >= 0) ? (displayIdx + 1) : 0;
         const int total = std::max(0, count);
         // Left = current index (1-based), right = folder total — same slots as video times.
-        DrawUIElement(layerView, hudMvp, kHudProgressL, kHudProgressL + 0.10f, tB, tT, wR, wG, wB, 1.0f, 3, cur, 2);
-        DrawUIElement(layerView, hudMvp, kHudProgressR - 0.10f, kHudProgressR, tB, tT, wR, wG, wB, 1.0f, 3, total, 2);
+        const HudPixelScale hudPx = HudPixelScaleFor(layerView, 1.5f, 1.5f);
+        const float textMidY = (tB + tT) * 0.5f;
+        const float glyphH = 0.030f;
+        if (!DrawHudText(layerView, hudMvp, std::to_string(cur), hudPx, kHudProgressL, textMidY, glyphH, 0, wR, wG, wB,
+                         1.0f)) {
+            DrawUIElement(layerView, hudMvp, kHudProgressL, kHudProgressL + 0.10f, tB, tT, wR, wG, wB, 1.0f, 3, cur, 2);
+        }
+        if (!DrawHudText(layerView, hudMvp, std::to_string(total), hudPx, kHudProgressR, textMidY, glyphH, 2, wR, wG, wB,
+                         1.0f)) {
+            DrawUIElement(layerView, hudMvp, kHudProgressR - 0.10f, kHudProgressR, tB, tT, wR, wG, wB, 1.0f, 3, total, 2);
+        }
 
         // Prev / Next only (no play/pause, slow-mo, or volume).
         const float prevL = -0.115f, prevR = -0.065f;
@@ -2617,9 +2809,21 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
         // Controls below progress bar: unified white
         const float wR = 1.0f, wG = 1.0f, wB = 1.0f;
 
-        // Left / right time
-        DrawUIElement(layerView, hudMvp, kHudProgressL, kHudProgressL + 0.10f, tB, tT, wR, wG, wB, 1.0f, 3, secPos, timeFmt);
-        DrawUIElement(layerView, hudMvp, kHudProgressR - 0.10f, kHudProgressR, tB, tT, wR, wG, wB, 1.0f, 3, secDur, timeFmt);
+        // Left / right time — real font glyphs, rasterized at this eye buffer's pixel size.
+        const HudPixelScale hudPx = HudPixelScaleFor(layerView, 1.5f, 1.5f);
+        const float textMidY = (tB + tT) * 0.5f;
+        const float glyphH = 0.030f;
+        const bool hms = (timeFmt == 1);
+        if (!DrawHudText(layerView, hudMvp, HudTextClock(secPos, hms), hudPx, kHudProgressL, textMidY, glyphH, 0, wR, wG,
+                         wB, 1.0f)) {
+            DrawUIElement(layerView, hudMvp, kHudProgressL, kHudProgressL + 0.10f, tB, tT, wR, wG, wB, 1.0f, 3, secPos,
+                          timeFmt);
+        }
+        if (!DrawHudText(layerView, hudMvp, HudTextClock(secDur, hms), hudPx, kHudProgressR, textMidY, glyphH, 2, wR, wG,
+                         wB, 1.0f)) {
+            DrawUIElement(layerView, hudMvp, kHudProgressR - 0.10f, kHudProgressR, tB, tT, wR, wG, wB, 1.0f, 3, secDur,
+                          timeFmt);
+        }
 
         EnsureAdjacentAvailability();
 
@@ -2655,11 +2859,16 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
 
         // Slow-mo toggle (0.2x): white; on = full opacity + light backdrop
         const bool slowOn = m_player->isSlowMotion();
+        const float slowMidX = 0.18f;
+        const float slowMidY = -0.405f + kHudControlsDy;
+        const float slowGlyphH = 0.021f;
         if (slowOn) {
             DrawUIElement(layerView, hudMvp, 0.145f, 0.215f, -0.422f + kHudControlsDy, -0.388f + kHudControlsDy, wR, wG, wB, 0.25f, 0);
-            DrawUIElement(layerView, hudMvp, 0.15f, 0.21f, -0.42f + kHudControlsDy, -0.39f + kHudControlsDy, wR, wG, wB, 1.0f, 5);
-        } else {
-            DrawUIElement(layerView, hudMvp, 0.15f, 0.21f, -0.42f + kHudControlsDy, -0.39f + kHudControlsDy, wR, wG, wB, 0.55f, 5);
+        }
+        if (!DrawHudText(layerView, hudMvp, "0.2x", hudPx, slowMidX, slowMidY, slowGlyphH, 1, wR, wG, wB,
+                         slowOn ? 1.0f : 0.55f)) {
+            DrawUIElement(layerView, hudMvp, 0.15f, 0.21f, -0.42f + kHudControlsDy, -0.39f + kHudControlsDy, wR, wG, wB,
+                          slowOn ? 1.0f : 0.55f, 5);
         }
         if (m_hudHoverSlow) {
             DrawUIElement(layerView, hudMvp, 0.14f, 0.22f, -0.425f + kHudControlsDy, -0.385f + kHudControlsDy, wR, wG, wB, 0.2f, 0);
@@ -2736,9 +2945,14 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
         const int secDur = (int)((dur > 0 ? dur : 0) / 1000000);
         const int timeFmt = (secDur >= 3600) ? 1 : 0;
         const int chars = (timeFmt == 1) ? 8 : 5;
-        // Match the 7-segment grid (3 units per glyph, 1 unit gap, 5 units tall).
+        // Glyph height in local units (the 7-segment strip used 5 units of this).
         const float textH = overlay ? 0.088f : 0.078f;
-        const float textW = textH * (float)(chars * 3 + (chars - 1)) / 5.f;
+        const HudPixelScale px = HudPixelScaleFor(layerView, strip, 1.40f);
+        // Lay out from a zero-padded template: tabular digits keep the strip from
+        // jittering as the current time gains or loses a digit.
+        const std::string clockTemplate = (timeFmt == 1) ? "00:00:00" : "00:00";
+        float textW = MeasureHudTextWidth(clockTemplate, px, textH);
+        if (textW <= 0.f) textW = textH * (float)(chars * 3 + (chars - 1)) / 5.f;  // 7-seg fallback
         const float barW = 0.40f;
         const float barH = overlay ? 0.036f : 0.028f;
         const float gap = 0.028f;
@@ -2756,13 +2970,19 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
         const float fillA = (overlay ? 0.82f : 0.78f) * hintAlpha;
         DrawUIElement(layerView, mvp, left - 0.03f, right + textW + 0.03f, textB - 0.012f, textT + 0.012f,
                       0.f, 0.f, 0.f, plateA, 0);
-        DrawUIElement(layerView, mvp, left, left + textW, textB, textT, 1.f, 1.f, 1.f, textA, 3, secPos, timeFmt);
+        if (!DrawHudText(layerView, mvp, HudTextClock(secPos, timeFmt == 1), px, left, 0.f, textH, 0, 1.f, 1.f,
+                         1.f, textA)) {
+            DrawUIElement(layerView, mvp, left, left + textW, textB, textT, 1.f, 1.f, 1.f, textA, 3, secPos, timeFmt);
+        }
         DrawUIElement(layerView, mvp, barL, barR, -barH * 0.5f, barH * 0.5f, 1.f, 1.f, 1.f, trackA, 0);
         const float fillR = barL + barW * progress;
         if (fillR > barL + 0.004f) {
             DrawUIElement(layerView, mvp, barL, fillR, -barH * 0.5f, barH * 0.5f, 1.f, 1.f, 1.f, fillA, 0);
         }
-        DrawUIElement(layerView, mvp, right, right + textW, textB, textT, 1.f, 1.f, 1.f, textA, 3, secDur, timeFmt);
+        if (!DrawHudText(layerView, mvp, HudTextClock(secDur, timeFmt == 1), px, right + textW, 0.f, textH, 2,
+                         1.f, 1.f, 1.f, textA)) {
+            DrawUIElement(layerView, mvp, right, right + textW, textB, textT, 1.f, 1.f, 1.f, textA, 3, secDur, timeFmt);
+        }
     }
 
     bool ToggleFavoriteViaJni(bool& outFavorite) {
@@ -3188,8 +3408,13 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
         int speedX10 = (int)std::lround(std::max(0.f, mbps) * 10.f);
         if (speedX10 > 9999) speedX10 = 9999;
 
-        // No backdrop — text only, ~1/4 previous visual size (scale 1.2→0.3)
-        DrawUIElement(layerView, mvp, -0.26f, 0.26f, -0.045f, 0.045f, 1.0f, 0.85f, 0.25f, 0.95f, 4, speedX10, 2);
+        // No backdrop — text only. Size follows the actual pixel footprint of this quad.
+        char label[32];
+        snprintf(label, sizeof(label), "%.1f MB/s", (float)speedX10 * 0.1f);
+        const HudPixelScale px = HudPixelScaleFor(layerView, 0.3f, 1.40f);
+        if (!DrawHudText(layerView, mvp, label, px, 0.f, 0.f, 0.085f, 1, 1.0f, 0.85f, 0.25f, 0.95f)) {
+            DrawUIElement(layerView, mvp, -0.26f, 0.26f, -0.045f, 0.045f, 1.0f, 0.85f, 0.25f, 0.95f, 4, speedX10, 2);
+        }
     }
 
     //------------------------------------------------------------------
@@ -3940,6 +4165,10 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
     bool m_deleteLabelTried{false};
     std::string m_deleteLabelCached;
     jmethodID m_makeHudLabelMid{nullptr};
+    // Font-rasterized HUD strings (time / buffer speed / slow-mo label).
+    std::vector<HudTextTexture> m_hudTextCache;
+    uint64_t m_hudTextTick{0};
+    jmethodID m_makeHudTextMid{nullptr};
     jmethodID m_getHudDeleteLabelMid{nullptr};
     jmethodID m_deleteCurrentMid{nullptr};
     jmethodID m_bufIsBufferingMid{nullptr};

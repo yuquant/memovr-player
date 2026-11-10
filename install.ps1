@@ -56,6 +56,16 @@ if (-not $ready) {
 }
 
 & $adb install -r $apk
+if ($LASTEXITCODE -ne 0) {
+    # The headset often still carries a locally built debug package with a higher
+    # versionCode (a temporary version bump, an older checkout). adb then refuses with
+    # INSTALL_FAILED_VERSION_DOWNGRADE even though this is only a debug redeploy.
+    # Retry with --downgrade; app data (playback positions, favorites, settings) is kept.
+    Write-Host ''
+    Write-Host 'Install refused (usually INSTALL_FAILED_VERSION_DOWNGRADE: headset has a newer build).'
+    Write-Host 'Retrying with --downgrade; app data is preserved...'
+    & $adb install -r -d $apk
+}
 if ($LASTEXITCODE -ne 0) { throw "adb install failed" }
 Write-Host "Installed. Color debug: adb logcat -s player:E"
 Write-Host "A cycle mode  B reset knobs  X limited  Y hide patch"

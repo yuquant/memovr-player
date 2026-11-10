@@ -38,7 +38,7 @@ android {
     // release; versionCode is derived so the two can never drift.
     //   versionCode = major*10000 + minor*100 + patch   (1.29.0 -> 12900)
     // Both flavors share it; Quest appends "-quest3" via versionNameSuffix below.
-    def appVersionName = "1.29.4"
+    def appVersionName = "1.29.5"
     def appVersionParts = appVersionName.tokenize('.')
     if (appVersionParts.size() != 3) {
         throw new GradleException("versionName must be MAJOR.MINOR.PATCH, got '${appVersionName}'")

@@ -505,6 +505,45 @@ public class VrActivity extends NativeActivity {
         }
     }
 
+    /**
+     * Rasterize a HUD string (time, buffer speed, "0.2x") with the system font.
+     *
+     * <p>The native HUD draws the returned bitmap as a texture at exactly the pixel
+     * height it covers in the eye buffer, so the glyphs stay sharp when the swapchain
+     * resolution changes instead of being a fixed pixel grid stretched to fit.
+     *
+     * @param textPx font size in pixels
+     * @param whOut length-2; filled with width, height
+     */
+    public ByteBuffer makeHudTextRgba(String text, int textPx, int[] whOut) {
+        if (text == null || text.isEmpty() || whOut == null || whOut.length < 2) return null;
+        int px = Math.max(12, Math.min(textPx, 192));
+        Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        paint.setColor(0xFFFFFFFF);
+        paint.setTextSize(px);
+        paint.setTypeface(Typeface.DEFAULT_BOLD);
+        paint.setTextAlign(Paint.Align.LEFT);
+        // Tabular figures: the clock must not jitter when a digit changes.
+        paint.setFontFeatureSettings("tnum");
+        Paint.FontMetrics fm = paint.getFontMetrics();
+        int pad = Math.max(1, px / 16);
+        int w = Math.max(1, (int) Math.ceil(paint.measureText(text)) + pad * 2);
+        int h = Math.max(1, (int) Math.ceil(fm.descent - fm.ascent) + pad * 2);
+        Bitmap bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
+        try {
+            Canvas canvas = new Canvas(bmp);
+            canvas.drawText(text, pad, pad - fm.ascent, paint);
+            ByteBuffer buf = ByteBuffer.allocateDirect(w * h * 4);
+            bmp.copyPixelsToBuffer(buf);
+            buf.rewind();
+            whOut[0] = w;
+            whOut[1] = h;
+            return buf;
+        } finally {
+            bmp.recycle();
+        }
+    }
+
     private void showHudToast(String msg) {
         if (msg == null || msg.isEmpty()) return;
         // Short feedback only. Long / important copy uses {@link #showHudNotice}.

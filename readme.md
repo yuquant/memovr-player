@@ -31,8 +31,8 @@ powershell -ExecutionPolicy Bypass -File .\scripts\release.ps1 -Version 1.29.0 -
 版本号只有一个来源（`android/build.gradle` 的 `def appVersionName`），`versionCode` 自动推导；两个平台共用同一个版本号。流程细节见 `开发环境.md` 与 `git相关命令.md`。
 
 ## TODO
+- 针对pico4 的分辨率优化，文字显示优化
 - 播放osv的时候，画面有时候会出现雪花一样的伪影，并且感觉有时候左右眼局部不同步
-- pico版本退出调用官方的退出按钮
 - 最后一个视频或者图片的提示
 - 增加shorts功能，按住一个键记录精华部分
 - 建议收集
@@ -50,6 +50,10 @@ powershell -ExecutionPolicy Bypass -File .\scripts\release.ps1 -Version 1.29.0 -
 
 
 ## 版本更新记录
+- 1.29.5
+
+  HUD 文字改为字体渲染：进度条两端的时间、缓冲网速与 `0.2x` 慢放标签不再用片元着色器里的 7 段数码管，改由 Android 字体栈按眼缓冲实际像素高度栅格化后贴图（字号由 `fov` 的 tan 跨度和 `imageRect` 像素算出，1 texel 对应 1 像素），Quest/Pico 换分辨率或超采样倍率不再发虚、发毛；数字用 `tnum` 等宽，摇杆快进的滚动提示条按 `00:00` 模板排版，位数变化不跳动；JNI 或纹理创建失败时自动回退原来的七段绘制。`install.ps1` 遇到 `INSTALL_FAILED_VERSION_DOWNGRADE`（头显残留更高的本地版本）会自动改用 `-d` 重装，应用数据保留。
+
 - 1.29.4
 
   慢放叠化插帧不再降分辨率：历史帧改为按解码帧 1:1 分配（OSV 每眼 4×3840²，QooCam 3 Ultra TB / 8K SBS 各 2 张全帧）。此前鱼眼路径长边被压到 2048、8K SBS 只留半帧再放大 2×，慢放因此比 1× 软、边缘锯齿明显；单平面模式现在只分配实际用到的 2 张纹理，整套显存仍约 236MB，只有会让总量超预算的超大片源才按比例回退。想在去掉混叠上再进一步，可以给历史纹理加 mipmap + 各向异性。
