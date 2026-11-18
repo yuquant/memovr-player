@@ -28,13 +28,16 @@ namespace {
 constexpr float DarkSlateGray[] = {0.01f, 0.01f, 0.01f, 1.0f};
 
 // Head-locked HUD in NDC-ish space after perspective divide (x,y ≈ tan(angle)/tan(fov)).
-// Transport sits in the lower view. kHudTransportDy shifts the whole strip;
+// Transport sits in the lower view. kHudTransportDy shifts the whole strip up/down:
+// 0 = view centre, negative = lower. -0.18 put the button row near the bottom edge of
+// the screen (hard to look at without tilting the head down), so the strip now sits a
+// few degrees higher (~6° at the 1.5 m HUD distance); go toward 0 to raise it further.
 // kHudButtonsExtraDy pushes times/buttons further below the progress (fewer mis-taps).
 constexpr float kHudProgressL = -0.55f;
 constexpr float kHudProgressR = 0.55f;
 constexpr float kHudProgressB = -0.38f;
 constexpr float kHudProgressT = -0.36f;
-constexpr float kHudTransportDy = -0.18f;
+constexpr float kHudTransportDy = -0.05f;
 constexpr float kHudButtonsExtraDy = -0.05f;
 constexpr float kHudControlsDy = kHudTransportDy + kHudButtonsExtraDy;
 constexpr int64_t kSeekStepUs = 10 * 1000000LL;
@@ -561,9 +564,12 @@ static const char* s_fragmentShader = R"_(
     // Fisheye dir → UV in [0,1]; rOut > 1 means outside FOV.
     vec2 fisheyeUv(vec3 dir, float halfFov, out float rOut) {
         float theta = acos(clamp(-dir.z, -1.0, 1.0));
-        float phi = atan(dir.y, dir.x);
         rOut = theta / halfFov;
-        return vec2(0.5) + 0.5 * rOut * vec2(cos(phi), sin(phi));
+        // theta * (cos phi, sin phi) is exactly theta * normalize(dir.xy), so the
+        // per-pixel atan/sin/cos are not needed. At the optical centre dir.xy is 0
+        // and theta is 0; the clamp keeps that pixel at the centre instead of NaN.
+        float lenXY = max(length(dir.xy), 1e-7);
+        return vec2(0.5) + (0.5 * rOut / lenXY) * dir.xy;
     }
 
     // Pocket 3 D-Log M (Thatcher Freeman). 40% IRE -> 0.18 linear.
@@ -1284,7 +1290,7 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
                              || m_options->VideoMode == "2D");
     }
 
-    void UpdateOneEyeTexture(int eye, JNIEnv* env) {
+    void UpdateOneEyeTexture(int eye, JNIEnv* env, bool needTimestamp = true) {
         if (eye < 0 || eye > 1 || !m_stObj[eye] || !m_stUpdate) return;
         glBindTexture(GL_TEXTURE_EXTERNAL_OES, m_oesTex[eye]);
         env->CallVoidMethod(m_stObj[eye], m_stUpdate);
@@ -1294,7 +1300,9 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
         }
         env->CallVoidMethod(m_stObj[eye], m_stGetMatrix, m_texMatrixArr);
         env->GetFloatArrayRegion(m_texMatrixArr, 0, 16, m_texMatrix[eye]);
-        if (m_stGetTs) {
+        // Timestamp is only read by the equirect-redraw check and slow-mo history;
+        // a plain fisheye 1x frame skips the JNI call.
+        if (needTimestamp && m_stGetTs) {
             m_videoTsNs[eye] = env->CallLongMethod(m_stObj[eye], m_stGetTs);
             if (env->ExceptionCheck()) {
                 env->ExceptionClear();
@@ -1307,17 +1315,32 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
                              || m_options->VideoMode == "200-FISHEYE-TB");
     }
 
-    /** 0=off, 1=crossfade, 2=warp. Refreshed from Java settings. */
+    /**
+     * 0=off, 1=crossfade. Java setting. Querying it every frame cost three JNI
+     * round trips, so cache the method id and poll at most twice a second — plus
+     * immediately when the slow-mo button changes state.
+     */
     void RefreshSlowMoFiMode() {
         if (!m_options || !m_options->Activity) return;
+        const bool slowNow = m_player && m_player->isSlowMotion();
+        const int64_t nowNs = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                      std::chrono::steady_clock::now().time_since_epoch())
+                                      .count();
+        if (m_getSlowMoFiMid && slowNow == m_slowMoFiSlow && nowNs - m_slowMoFiRefreshNs < 500000000LL) {
+            return;
+        }
+        m_slowMoFiRefreshNs = nowNs;
+        m_slowMoFiSlow = slowNow;
         JNIEnv* env = GetJniEnv();
         if (!env) return;
-        jclass cls = env->GetObjectClass(m_options->Activity);
-        if (!cls) return;
-        jmethodID mid = env->GetMethodID(cls, "getSlowMoFiAlgorithm", "()I");
-        env->DeleteLocalRef(cls);
-        if (!mid) return;
-        jint code = env->CallIntMethod(m_options->Activity, mid);
+        if (!m_getSlowMoFiMid) {
+            jclass cls = env->GetObjectClass(m_options->Activity);
+            if (!cls) return;
+            m_getSlowMoFiMid = env->GetMethodID(cls, "getSlowMoFiAlgorithm", "()I");
+            env->DeleteLocalRef(cls);
+            if (!m_getSlowMoFiMid) return;
+        }
+        jint code = env->CallIntMethod(m_options->Activity, m_getSlowMoFiMid);
         if (env->ExceptionCheck()) {
             env->ExceptionClear();
             return;
@@ -1705,7 +1728,8 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
                 } else {
                     JNIEnv* env = GetJniEnv();
                     if (env) {
-                        UpdateOneEyeTexture(eyeIndex, env);
+                        // Only slow-mo history needs SurfaceTexture timestamps here.
+                        UpdateOneEyeTexture(eyeIndex, env, SlowMoInterpActive());
                     }
                 }
             }
@@ -3760,7 +3784,11 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
         m_vertexCount = 0;
         const float fov = fovDegrees > 1.f ? fovDegrees : 190.f;
         const float halfFov = fov * 0.5f;
-        const float angle_span = 1.0f;
+        // The fisheye UV is computed per fragment from the interpolated eye ray, so
+        // the mesh only has to cover the FOV: 2° cells still put every pixel within
+        // ~0.5 source pixels of the analytic ray, while 1° wasted 68k triangles per
+        // eye (the vertex/binning cost was ~25% of the whole video pass on Quest 3).
+        const float angle_span = 2.0f;
         const float radius = 12.0f;
         m_radius = radius;
 
@@ -4547,6 +4575,9 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
     // Slow-mo crossfade history between decoded frames.
     bool m_interpWasOn{false};
     int m_slowMoFiMode{1};  // 0=off, 1=crossfade (default)
+    jmethodID m_getSlowMoFiMid{nullptr};
+    int64_t m_slowMoFiRefreshNs{0};
+    bool m_slowMoFiSlow{false};
     GLuint m_warpProgram{0};
     GLuint m_oesCopyProgram{0};
     GLint m_warpPrevLoc{-1};

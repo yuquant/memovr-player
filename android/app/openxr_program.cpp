@@ -775,6 +775,11 @@ struct OpenXrProgram : IOpenXrProgram {
         er = m_pfnEnumRefreshRates(m_session, count, &count, rates.data());
         if (XR_FAILED(er) || count == 0) return;
         rates.resize(count);
+        {
+            std::string rateList;
+            for (float r : rates) rateList += Fmt(" %.0f", r);
+            Log::Write(Log::Level::Info, Fmt("available refresh rates:%s", rateList.c_str()));
+        }
         const float want = ChooseRefreshHz(rates, contentFps);
         if (m_appliedRefreshHz > 0.f && std::fabs(want - m_appliedRefreshHz) < 0.2f) return;
         const XrResult rr = m_pfnRequestRefreshRate(m_session, want);
