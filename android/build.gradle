@@ -1,6 +1,6 @@
 def OBOE_SDK_ROOT = file("${buildDir}/Oboe")
 
-// Release signing: copy keystore.properties.example 閳?keystore.properties (gitignored).
+// Release signing: copy keystore.properties.example 闁?keystore.properties (gitignored).
 def keystorePropertiesFile = rootProject.file("keystore.properties")
 def keystoreProperties = new Properties()
 if (keystorePropertiesFile.exists()) {
@@ -38,7 +38,7 @@ android {
     // release; versionCode is derived so the two can never drift.
     //   versionCode = major*10000 + minor*100 + patch   (1.29.0 -> 12900)
     // Both flavors share it; Quest appends "-quest3" via versionNameSuffix below.
-    def appVersionName = "1.29.8"
+    def appVersionName = "1.29.12"
     def appVersionParts = appVersionName.tokenize('.')
     if (appVersionParts.size() != 3) {
         throw new GradleException("versionName must be MAJOR.MINOR.PATCH, got '${appVersionName}'")
@@ -107,7 +107,7 @@ android {
         release {
             minifyEnabled false
             // Prefer upload keystore; fall back to debug only when properties are absent
-            // (e.g. fresh clone without secrets 閳?not for store upload).
+            // (e.g. fresh clone without secrets 闁?not for store upload).
             if (keystorePropertiesFile.exists()) {
                 signingConfig signingConfigs.release
             } else {
@@ -153,7 +153,7 @@ android {
         }
         pickFirst 'lib/arm64-v8a/libopenxr_loader.so'
         pickFirst 'lib/arm64-v8a/liboboe.so'
-        // Quest store: 64-bit only. OpenXR AAR also ships 32-bit / desktop ABIs 閳?strip them.
+        // Quest store: 64-bit only. OpenXR AAR also ships 32-bit / desktop ABIs 闁?strip them.
         exclude 'lib/armeabi/**'
         exclude 'lib/armeabi-v7a/**'
         exclude 'lib/x86/**'

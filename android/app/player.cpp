@@ -168,6 +168,7 @@ CPlayer::CPlayer()
       mClockOn(false),
       mDurationUs(0),
       mPositionUs(0),
+      mMaxPositionUs(0),
       mSeekTargetUs(-1),
       mPaused(false),
       mRate(1.0f),
@@ -181,6 +182,11 @@ CPlayer::CPlayer()
 
 static bool IsHttpUrl(const char* source) {
     return source && (strncmp(source, "http://", 7) == 0 || strncmp(source, "https://", 8) == 0);
+}
+
+void CPlayer::notePositionUs(int64_t us) {
+    mPositionUs.store(us);
+    if (us > mMaxPositionUs.load()) mMaxPositionUs.store(us);
 }
 
 CPlayer::~CPlayer() {
@@ -763,7 +769,7 @@ void CPlayer::runStereo(ANativeWindow* leftWin, ANativeWindow* rightWin) {
             if (act == PresentAct::Drop) {
                 dropPending(0);
                 dropPending(1);
-                mPositionUs = pairPts;
+                notePositionUs(pairPts);
                 if ((++droppedFrames % 30) == 1) {
                     Log::Write(Log::Level::Info, Fmt("dropped video frame #%d pts=%lld", droppedFrames, (long long)pairPts));
                 }
@@ -773,7 +779,7 @@ void CPlayer::runStereo(ANativeWindow* leftWin, ANativeWindow* rightWin) {
             releaseShown(0, pendingPts[0], forcePresent);
             releaseShown(1, pendingPts[1], forcePresent);
             pendingIdx[0] = pendingIdx[1] = -1;
-            mPositionUs = pairPts;
+            notePositionUs(pairPts);
             return true;
         }
 
@@ -795,7 +801,7 @@ void CPlayer::runStereo(ANativeWindow* leftWin, ANativeWindow* rightWin) {
         if (act == PresentAct::Wait) return false;
         if (act == PresentAct::Drop) {
             dropPending(eye);
-            mPositionUs = pendingPts[eye];
+            notePositionUs(pendingPts[eye]);
             if ((++droppedFrames % 30) == 1) {
                 Log::Write(Log::Level::Info,
                            Fmt("dropped video frame #%d pts=%lld", droppedFrames, (long long)pendingPts[eye]));
@@ -804,7 +810,7 @@ void CPlayer::runStereo(ANativeWindow* leftWin, ANativeWindow* rightWin) {
         }
 
         releaseShown(eye, pendingPts[eye], forcePresent);
-        mPositionUs = pendingPts[eye];
+        notePositionUs(pendingPts[eye]);
         pendingIdx[eye] = -1;
         return true;
     };
@@ -889,7 +895,7 @@ void CPlayer::runStereo(ANativeWindow* leftWin, ANativeWindow* rightWin) {
             mSync->inStereoRender = false;
         }
         mClockOn = false;
-        mPositionUs = targetUs;
+        notePositionUs(targetUs);
         lastLearnPts = -1;
         lastShowWallUs = 0;
         lastShowPts = -1;
@@ -1315,6 +1321,9 @@ void CPlayer::runStereo(ANativeWindow* leftWin, ANativeWindow* rightWin) {
             }
             Log::Write(Log::Level::Info, Fmt("EOS near end, loop to 0. pos=%lld dur=%lld",
                                              (long long)pos, (long long)dur));
+            // A full pass was watched: pin the high-water mark to the duration so the
+            // launcher keeps showing a full "watched" bar after the loop reset.
+            if (dur > 0 && dur > mMaxPositionUs.load()) mMaxPositionUs.store(dur);
             applySeek(0, true);
             if (scrubPreview) scrubPreviewSinceUs = NowUs();
             continue;

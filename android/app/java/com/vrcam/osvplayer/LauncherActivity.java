@@ -2472,30 +2472,8 @@ public class LauncherActivity extends Activity {
             }
             String prefsKey = entry.prefsKey();
             if (VideoPrefs.isPlayed(this, prefsKey)) {
-                float frac = VideoPrefs.progressFraction(this, prefsKey);
-                if (frac > 0.01f && frac < 0.98f) {
-                    View track = new View(this);
-                    GradientDrawable trackBg = new GradientDrawable();
-                    trackBg.setColor(0x66000000);
-                    trackBg.setCornerRadius(dp(2));
-                    track.setBackground(trackBg);
-                    FrameLayout.LayoutParams tp = new FrameLayout.LayoutParams(
-                            ViewGroup.LayoutParams.MATCH_PARENT, dp(4));
-                    tp.gravity = Gravity.BOTTOM;
-                    tp.setMargins(dp(6), 0, dp(6), dp(6));
-                    thumbWrap.addView(track, tp);
-
-                    View fill = new View(this);
-                    GradientDrawable fillBg = new GradientDrawable();
-                    fillBg.setColor(0xFF8AB4F8);
-                    fillBg.setCornerRadius(dp(2));
-                    fill.setBackground(fillBg);
-                    FrameLayout.LayoutParams fp = new FrameLayout.LayoutParams(
-                            Math.max(dp(4), (int) (iconPx * frac) - dp(12)), dp(4));
-                    fp.gravity = Gravity.BOTTOM | Gravity.START;
-                    fp.setMargins(dp(6), 0, dp(6), dp(6));
-                    thumbWrap.addView(fill, fp);
-                }
+                addWatchedProgressBar(thumbWrap, iconPx,
+                        VideoPrefs.progressFraction(this, prefsKey));
             }
             // Heart (top-left) + overflow ⋮ (top-right); hidden while multi-selecting.
             if (!mSelecting) {
@@ -2613,6 +2591,43 @@ public class LauncherActivity extends Activity {
             }
         });
         return cell;
+    }
+
+    /**
+     * Watched-progress strip along the bottom of a media thumb.
+     * <p>
+     * Every played video gets one, including fully watched clips (full bar). The
+     * fraction comes from the persisted high-water position, so looping back to 0
+     * never collapses the bar and a finished video can't look unwatched.
+     */
+    private void addWatchedProgressBar(FrameLayout thumbWrap, int iconPx, float frac) {
+        final int inset = dp(6);
+        final int barH = dp(4);
+
+        View track = new View(this);
+        GradientDrawable trackBg = new GradientDrawable();
+        trackBg.setColor(0x66000000);
+        trackBg.setCornerRadius(dp(2));
+        track.setBackground(trackBg);
+        FrameLayout.LayoutParams tp = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, barH);
+        tp.gravity = Gravity.BOTTOM;
+        tp.setMargins(inset, 0, inset, inset);
+        thumbWrap.addView(track, tp);
+
+        // Same inner width as the track; keep a sliver so "played, ~0%" still shows.
+        final int innerW = Math.max(dp(4), iconPx - inset * 2);
+        final float shown = frac < 0.f ? 0.f : Math.min(1.f, frac);
+        final int fillW = Math.max(dp(4), Math.min(innerW, Math.round(innerW * shown)));
+        View fill = new View(this);
+        GradientDrawable fillBg = new GradientDrawable();
+        fillBg.setColor(0xFF8AB4F8);
+        fillBg.setCornerRadius(dp(2));
+        fill.setBackground(fillBg);
+        FrameLayout.LayoutParams fp = new FrameLayout.LayoutParams(fillW, barH);
+        fp.gravity = Gravity.BOTTOM | Gravity.START;
+        fp.setMargins(inset, 0, inset, inset);
+        thumbWrap.addView(fill, fp);
     }
 
     /** Size · duration · optional watched % for browse cells. */
@@ -2911,6 +2926,7 @@ public class LauncherActivity extends Activity {
             int ok = 0;
             int fail = 0;
             boolean accessDenied = false;
+            boolean inUse = false;
             String lastErr = null;
             for (BrowserEntry e : copy) {
                 try {
@@ -2928,6 +2944,7 @@ public class LauncherActivity extends Activity {
                         accessDenied = true;
                         lastErr = L.smbNoWritePermission();
                     } else {
+                        if (e.smb && SmbRepository.isSharingViolation(ex)) inUse = true;
                         lastErr = ex.getMessage();
                     }
                     android.util.Log.w("OsvLauncher", "delete failed: " + e.path, ex);
@@ -2936,6 +2953,7 @@ public class LauncherActivity extends Activity {
             final int okF = ok;
             final int failF = fail;
             final boolean deniedF = accessDenied;
+            final boolean inUseF = inUse;
             final String errF = lastErr;
             runOnUiThread(() -> {
                 mSelecting = false;
@@ -2953,6 +2971,13 @@ public class LauncherActivity extends Activity {
                     new android.app.AlertDialog.Builder(this)
                             .setTitle(L.smbNoWritePermissionTitle())
                             .setMessage(L.smbNoWritePermission())
+                            .setPositiveButton(L.ok(), null)
+                            .show();
+                } else if (inUseF) {
+                    mStatus.setText(okF > 0 ? L.deleteDone(okF, failF, "") : L.fileInUseTitle());
+                    new android.app.AlertDialog.Builder(this)
+                            .setTitle(L.fileInUseTitle())
+                            .setMessage(L.fileInUse())
                             .setPositiveButton(L.ok(), null)
                             .show();
                 } else {
@@ -3358,16 +3383,21 @@ public class LauncherActivity extends Activity {
                 // The activity may not have reached onDestroy yet; drop the old
                 // stream before the server-side unlink so the handle is closed.
                 SmbStreamingSession.releaseCurrent();
-                // PlayPipe.close() closes sockets on helper threads; give them a
-                // moment so the server does not see an open handle during delete.
+                // Play pipes close their sockets on helper threads. Wait for those to
+                // finish (instead of a blind 300ms) so the server no longer sees a
+                // handle on the file; SmbRepository.delete() still retries if another
+                // holder (thumbnail handler, indexer) keeps it busy for a moment.
+                SmbRepository.awaitPlayPipeCloses(1500);
+                // Let the FIN reach the server so the share session is gone.
                 try {
-                    Thread.sleep(300);
+                    Thread.sleep(120);
                 } catch (InterruptedException ie) {
                     Thread.currentThread().interrupt();
                 }
             }
             boolean ok = false;
             boolean denied = false;
+            boolean inUse = false;
             String err = null;
             try {
                 if (entry.smb) {
@@ -3382,10 +3412,12 @@ public class LauncherActivity extends Activity {
             } catch (Exception ex) {
                 err = ex.getMessage();
                 denied = entry.smb && SmbRepository.isAccessDenied(ex);
+                inUse = entry.smb && !denied && SmbRepository.isSharingViolation(ex);
                 android.util.Log.w("OsvLauncher", "deferred HUD delete failed: " + entry.path, ex);
             }
             final boolean okF = ok;
             final boolean deniedF = denied;
+            final boolean inUseF = inUse;
             final String errF = err;
             runOnUiThread(() -> {
                 mDeferredDelete = false;
@@ -3413,6 +3445,16 @@ public class LauncherActivity extends Activity {
                         new android.app.AlertDialog.Builder(this)
                                 .setTitle(L.smbNoWritePermissionTitle())
                                 .setMessage(L.smbNoWritePermission())
+                                .setPositiveButton(L.ok(), null)
+                                .show();
+                    } else if (inUseF) {
+                        // Windows: STATUS_SHARING_VIOLATION. A Toast here is easy to miss
+                        // (Quest kills it while the window switches back from VR), and the
+                        // file is untouched, so explain exactly why with a dialog.
+                        mStatus.setText(L.fileInUseTitle());
+                        new android.app.AlertDialog.Builder(this)
+                                .setTitle(L.fileInUseTitle())
+                                .setMessage(L.fileInUse())
                                 .setPositiveButton(L.ok(), null)
                                 .show();
                     } else {

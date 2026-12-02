@@ -7,6 +7,7 @@ import android.graphics.Bitmap;
 import android.graphics.Canvas;
 import android.graphics.Paint;
 import android.graphics.Typeface;
+import android.media.AudioManager;
 import android.os.Bundle;
 import android.os.ParcelFileDescriptor;
 import android.text.Layout;
@@ -90,6 +91,9 @@ public class VrActivity extends NativeActivity {
     /** SMB session this activity opened; only this instance may release it. */
     private SmbStreamingSession mOwnedSmbSession;
 
+    /** Headset media volume; the HUD slider drives this instead of an in-app gain. */
+    private AudioManager mAudioManager;
+
     private final Object stabGate = new Object();
     private OsvStabIo stabIo;
     private boolean stabClosed;
@@ -138,6 +142,8 @@ public class VrActivity extends NativeActivity {
         // Capture the session Launcher just started — do not release via delayed onStop.
         mOwnedSmbSession = SmbStreamingSession.peekCurrent();
         super.onCreate(savedInstanceState);
+        // Hardware volume keys should move the same media stream the HUD controls.
+        setVolumeControlStream(AudioManager.STREAM_MUSIC);
     }
 
     @Override
@@ -387,18 +393,83 @@ public class VrActivity extends NativeActivity {
         return s.positionUs;
     }
 
+    private AudioManager audioManager() {
+        if (mAudioManager == null) {
+            mAudioManager = (AudioManager) getSystemService(AUDIO_SERVICE);
+        }
+        return mAudioManager;
+    }
+
+    private static float clamp01(float v) {
+        return v < 0f ? 0f : (v > 1f ? 1f : v);
+    }
+
+    /** True when the HUD volume can drive the headset's own media volume. */
+    public boolean isPlaybackVolumeSystem() {
+        AudioManager am = audioManager();
+        if (am == null) return false;
+        try {
+            return am.getStreamMaxVolume(AudioManager.STREAM_MUSIC) > 0;
+        } catch (Exception e) {
+            Log.w(TAG, "probe media volume: " + e.getMessage());
+            return false;
+        }
+    }
+
+    /**
+     * The headset's media volume (the level its volume keys show), 0..1.
+     * Falls back to the legacy in-app gain only where the system refuses control.
+     */
+    public float getPlaybackVolume() {
+        AudioManager am = audioManager();
+        if (am != null) {
+            try {
+                final int max = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC);
+                if (max > 0) {
+                    return clamp01(am.getStreamVolume(AudioManager.STREAM_MUSIC) / (float) max);
+                }
+            } catch (Exception e) {
+                Log.w(TAG, "read media volume: " + e.getMessage());
+            }
+        }
+        return VideoPrefs.loadVolume(this);
+    }
+
+    /**
+     * Sets the headset's media volume. Returns the applied 0..1 level quantized to the
+     * headset's volume steps, or -1 when the system refused and native should fall back
+     * to the in-app gain.
+     */
+    public float setPlaybackVolume(float volume) {
+        volume = clamp01(volume);
+        AudioManager am = audioManager();
+        if (am != null) {
+            try {
+                final int max = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC);
+                if (max > 0) {
+                    int index = Math.round(volume * max);
+                    if (index < 0) index = 0;
+                    if (index > max) index = max;
+                    if (am.getStreamVolume(AudioManager.STREAM_MUSIC) != index) {
+                        // Flags 0: change the level without the system volume panel, which
+                        // would otherwise cover the HUD while dragging. Hardware keys still
+                        // show the panel, and the HUD polls the same stream.
+                        am.setStreamVolume(AudioManager.STREAM_MUSIC, index, 0);
+                    }
+                    return index / (float) max;
+                }
+            } catch (Exception e) {
+                Log.w(TAG, "set media volume: " + e.getMessage());
+            }
+        }
+        VideoPrefs.saveVolume(this, volume);
+        return -1f;
+    }
+
     /**
      * Color knobs: [mode, exposure, contrast, gamma, saturation, limited(0/1)].
      * null if this video has never saved color.
      */
-    public float getPlaybackVolume() {
-        return VideoPrefs.loadVolume(this);
-    }
-
-    public void setPlaybackVolume(float volume) {
-        VideoPrefs.saveVolume(this, volume);
-    }
-
     public float[] getColorPrefs() {
         VideoPrefs.State s = VideoPrefs.load(this, videoKey);
         if (s == null || !s.hasColor) return null;
@@ -413,13 +484,14 @@ public class VrActivity extends NativeActivity {
     }
 
     /** Called from native before stopping the decoder. */
-    public void savePlaybackState(long posUs, long durUs, int colorMode,
+    public void savePlaybackState(long posUs, long durUs, long maxPosUs, int colorMode,
                                   float exposure, float contrast, float gamma,
                                   float saturation, boolean limited) {
         if (videoKey == null || videoKey.isEmpty()) return;
         VideoPrefs.State prev = VideoPrefs.load(this, videoKey);
         VideoPrefs.State s = new VideoPrefs.State();
         s.positionUs = Math.max(0L, posUs);
+        s.maxPositionUs = Math.max(s.positionUs, Math.max(0L, maxPosUs));
         s.durationUs = Math.max(0L, durUs);
         s.played = true;
         s.favorite = prev != null && prev.favorite;
@@ -432,8 +504,8 @@ public class VrActivity extends NativeActivity {
         s.saturation = saturation;
         s.limitedExpand = limited;
         VideoPrefs.save(this, videoKey, s);
-        Log.i(TAG, "saved prefs key=" + videoKey + " pos=" + posUs + " dur=" + durUs
-                + " mode=" + colorMode);
+        Log.i(TAG, "saved prefs key=" + videoKey + " pos=" + posUs + " max=" + maxPosUs
+                + " dur=" + durUs + " mode=" + colorMode);
     }
 
     /** Called from native on double-trigger during playback. Returns new favorite state. */

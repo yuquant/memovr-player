@@ -43,6 +43,12 @@ public:
 
     int64_t getDurationUs() const { return mDurationUs.load(); }
     int64_t getPositionUs() const { return mPositionUs.load(); }
+    /**
+     * Furthest position reached this session, for the launcher's watched bar.
+     * Set to the duration once a full pass loops back to 0, so a looping replay
+     * cannot make an already watched video look unwatched.
+     */
+    int64_t getMaxPositionUs() const { return mMaxPositionUs.load(); }
     /** Container or measured frame rate. 0 until known. */
     float getFrameRate() const { return mFrameRate.load(); }
     uint32_t getWorkerTid() const { return mWorkerTid.load(); }
@@ -69,6 +75,8 @@ private:
     bool openExtractorUrl(const char* url, int32_t& videoWidth, int32_t& videoHeight);
     bool scanTracks(int32_t& videoWidth, int32_t& videoHeight);
     void runStereo(ANativeWindow* leftWin, ANativeWindow* rightWin);
+    /** Publish a new playhead position and ratchet the high-water mark. */
+    void notePositionUs(int64_t us);
 
     AMediaExtractor* mProbeExtractor;
     std::string mUrl;
@@ -83,6 +91,7 @@ private:
     std::atomic<bool> mClockOn;
     std::atomic<int64_t> mDurationUs;
     std::atomic<int64_t> mPositionUs;
+    std::atomic<int64_t> mMaxPositionUs;
     std::atomic<int64_t> mSeekTargetUs;
     std::atomic<bool> mPaused;
     std::atomic<float> mRate;  // 1.0 normal, 0.2 slow-mo

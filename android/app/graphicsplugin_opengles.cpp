@@ -635,8 +635,9 @@ static const char* s_fragmentShader = R"_(
     }
 
     void main() {
-        // Default 190° (half≈1.658); Q3U 200° sets uFisheyeHalfFov≈1.745
-        float halfFov = uFisheyeHalfFov > 0.1 ? uFisheyeHalfFov : 1.658062789;
+        // Fallback only — the app always sets uFisheyeHalfFov (options.h
+        // kOsvFisheyeHalfFovRad / kQ3uFisheyeHalfFovRad). Keep in sync with it.
+        float halfFov = uFisheyeHalfFov > 0.1 ? uFisheyeHalfFov : 1.701696021;
         vec3 rgb;
         if (uUseInterp != 0 && uFisheye != 0) {
             // Slow-mo crossfade: each hist frame needs its own stab matrix.
@@ -797,7 +798,7 @@ static const char* s_equirectFragmentShader = R"_(
             vec3 dir = normalize(vec3(cosLat * sin(lon), sin(lat), -cosLat * cos(lon)));
             float theta = acos(clamp(-dir.z, -1.0, 1.0));
             float phi = atan(dir.y, dir.x);
-            const float halfFov = 1.658062789;
+            const float halfFov = 1.701696021;  // kOsvFisheyeHalfFovRad (options.h)
             float r = theta / halfFov;
             if (r > 1.0) {
                 outColor = vec4(0.0, 0.0, 0.0, 1.0);
@@ -1734,7 +1735,7 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
                 }
             }
 
-            // Slow-mo temporal blend for OSV (190°) and QooCam TB (200°).
+            // Slow-mo temporal blend for OSV (kOsvFisheyeFovDeg) and QooCam TB (200°).
             const bool fisheye = m_options->VideoMode == "190-FISHEYE" || tbFish;
             const bool wantProjInterp = fisheye && SlowMoInterpActive() && m_oesCopyProgram;
             if (m_interpWasOn && !wantProjInterp) ResetInterpHistory();
@@ -1767,8 +1768,8 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
             }
             glUniform1i(m_videoTexLocation, 0);
             glUniform1i(m_fisheyeLocation, fisheye ? 1 : 0);
-            // 190° → 1.658 rad half; 200° → 1.745 rad half
-            glUniform1f(m_fisheyeHalfFovLocation, tbFish ? 1.74532925f : 1.65806279f);
+            // Source lens FOV, full angle across the circle (options.h)
+            glUniform1f(m_fisheyeHalfFovLocation, tbFish ? kQ3uFisheyeHalfFovRad : kOsvFisheyeHalfFovRad);
             if (m_stabOnLoc >= 0) {
                 float stabCurr[16];
                 float stabPrev[16];
@@ -2097,11 +2098,9 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
     }
 
     void DrawOesEquirect(int eye, int eyeIndex, bool sbsErp, bool fullFrame = false) {
-        constexpr float kHalfFovDeg = 95.f;
-        constexpr float kDeg2Rad = 0.01745329251f;
-        const float centralH = (kHalfFovDeg * 2.f) * kDeg2Rad;
-        const float upperV = kHalfFovDeg * kDeg2Rad;
-        const float lowerV = -kHalfFovDeg * kDeg2Rad;
+        const float centralH = kOsvFisheyeFovDeg * 0.017453292519943295f;
+        const float upperV = kOsvFisheyeHalfFovRad;
+        const float lowerV = -kOsvFisheyeHalfFovRad;
         glUseProgram(m_equirectProgram);
         glActiveTexture(GL_TEXTURE0);
         glBindTexture(GL_TEXTURE_EXTERNAL_OES, m_oesTex[eyeIndex]);
@@ -2863,7 +2862,7 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
         // the user picks Delete or Cancel / clicks outside.
         if (m_deleteConfirmOpen) return true;
         // A squeeze holds the HUD up for aiming, unless that squeeze already clicked it away.
-        if (m_triggerHeld && !m_hudClosedByClick) return true;
+        if ((m_triggerHeld[0] || m_triggerHeld[1]) && !m_hudClosedByClick) return true;
         if (IsFavoriteToastVisible()) return true;
         return std::chrono::steady_clock::now() < m_hudVisibleUntil;
     }
@@ -3150,8 +3149,9 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
         }
 
         // Volume button sits just to the right of slow-mo. Click opens a short vertical slider.
+        // It drives the headset's media volume, so the headset's own volume keys stay in sync.
         const float volBtnL = 0.235f, volBtnR = 0.295f;
-        const float vol = std::max(0.f, std::min(1.f, m_player->getVolume()));
+        const float vol = std::max(0.f, std::min(1.f, ReadVolumeForHud()));
         const int volPct = (int)std::lround(vol * 100.f);
         if (m_volumeSliderOpen || m_hudHoverVolume) {
             DrawUIElement(layerView, hudMvp, volBtnL - 0.006f, volBtnR + 0.006f, btnB - 0.006f, btnT + 0.006f, wR, wG, wB,
@@ -3434,7 +3434,7 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
             m_pose = Translation({0.f, 0.f, 0.0f});
             m_scale = XrVector3f{1.0f, 1.0f, 1.0f};
             m_disdance = 0.0f;
-            calculateFisheyeAttribute(m_options->VideoMode == "200-FISHEYE-TB" ? 200.f : 190.f);
+            calculateFisheyeAttribute(m_options->VideoMode == "200-FISHEYE-TB" ? kQ3uFisheyeFovDeg : kOsvFisheyeFovDeg);
             glBufferData(GL_ARRAY_BUFFER, m_vertexCoordData.size() * sizeof(float), m_vertexCoordData.data(), GL_STATIC_DRAW);
             glBufferData(GL_ELEMENT_ARRAY_BUFFER, m_indices.size() * sizeof(GLuint), m_indices.data(), GL_STATIC_DRAW);
             glVertexAttribPointer(m_apos, 3, GL_FLOAT, GL_FALSE, 5 * sizeof(float), (void*)0);
@@ -3594,27 +3594,67 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
         m_swapEyesLoaded = true;
     }
 
-    void SaveVolumeViaJni(float volume) {
-        if (volume < 0.f) volume = 0.f;
-        if (volume > 1.f) volume = 1.f;
-        if (m_volumeSaveValid && fabsf(volume - m_volumeSaved) < 0.004f) return;
+    /**
+     * Headset media volume 0..1 for the HUD. Polled at a low rate rather than per frame so
+     * the number follows the headset's own volume keys, while a drag writes through
+     * SetVolumeViaJni and updates the cache immediately.
+     */
+    float ReadVolumeForHud() {
+        if (!m_options || !m_options->Activity) return m_hudVolume;
+        const auto now = std::chrono::steady_clock::now();
+        if (m_hudVolumeValid && now - m_hudVolumePollAt < std::chrono::milliseconds(250)) {
+            return m_hudVolume;
+        }
+        JNIEnv* env = GetJniEnv();
+        if (!env) return m_hudVolume;
+        if (!m_getVolumeMid) {
+            jclass cls = env->GetObjectClass(m_options->Activity);
+            if (!cls) return m_hudVolume;
+            m_getVolumeMid = env->GetMethodID(cls, "getPlaybackVolume", "()F");
+            env->DeleteLocalRef(cls);
+            if (!m_getVolumeMid) return m_hudVolume;
+        }
+        jfloat volume = env->CallFloatMethod(m_options->Activity, m_getVolumeMid);
+        if (env->ExceptionCheck()) {
+            env->ExceptionClear();
+            return m_hudVolume;
+        }
+        m_hudVolume = std::max(0.f, std::min(1.f, (float)volume));
+        m_hudVolumeValid = true;
+        m_hudVolumePollAt = now;
+        return m_hudVolume;
+    }
+
+    /**
+     * Applies the HUD slider to the headset's media volume. Java returns the quantized
+     * level it actually set, or a negative value when the system refused; only then do we
+     * fall back to the in-app PCM gain.
+     */
+    void SetVolumeViaJni(float volume) {
+        volume = std::max(0.f, std::min(1.f, volume));
+        if (m_volumeSetValid && fabsf(volume - m_volumeSetValue) < 0.02f) return;
         if (!m_options || !m_options->Activity) return;
         JNIEnv* env = GetJniEnv();
         if (!env) return;
         if (!m_setVolumeMid) {
             jclass cls = env->GetObjectClass(m_options->Activity);
             if (!cls) return;
-            m_setVolumeMid = env->GetMethodID(cls, "setPlaybackVolume", "(F)V");
+            m_setVolumeMid = env->GetMethodID(cls, "setPlaybackVolume", "(F)F");
             env->DeleteLocalRef(cls);
             if (!m_setVolumeMid) return;
         }
-        env->CallVoidMethod(m_options->Activity, m_setVolumeMid, volume);
+        jfloat applied = env->CallFloatMethod(m_options->Activity, m_setVolumeMid, volume);
         if (env->ExceptionCheck()) {
             env->ExceptionClear();
             return;
         }
-        m_volumeSaved = volume;
-        m_volumeSaveValid = true;
+        const bool systemVolume = applied >= 0.f;
+        if (m_player) m_player->setVolume(systemVolume ? 1.f : volume);
+        m_hudVolume = systemVolume ? std::max(0.f, std::min(1.f, (float)applied)) : volume;
+        m_hudVolumeValid = true;
+        m_hudVolumePollAt = std::chrono::steady_clock::now();
+        m_volumeSetValue = volume;
+        m_volumeSetValid = true;
     }
 
     void SaveSwapEyesViaJni(bool swap) {
@@ -3778,11 +3818,11 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
         Log::Write(Log::Level::Error, Fmt("m_point:%d, m_vertexCount:%d, m_indicesCount:%d ", m_vertexCoordData.size(), m_vertexCount, m_indices.size()));
     }
 
-    void calculateFisheyeAttribute(float fovDegrees = 190.f) {
+    void calculateFisheyeAttribute(float fovDegrees = kOsvFisheyeFovDeg) {
         m_vertexCoordData.clear();
         m_indices.clear();
         m_vertexCount = 0;
-        const float fov = fovDegrees > 1.f ? fovDegrees : 190.f;
+        const float fov = fovDegrees > 1.f ? fovDegrees : kOsvFisheyeFovDeg;
         const float halfFov = fov * 0.5f;
         // The fisheye UV is computed per fragment from the interpolated eye ray, so
         // the mesh only has to cover the FOV: 2° cells still put every pixel within
@@ -3921,8 +3961,10 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
             m_volumeSliderOpen = false;
             m_moreMenuOpen = false;
         }
-        m_triggerHeld = m_triggerHeldThisFrame;
-        m_triggerHeldThisFrame = false;
+        m_triggerHeld[0] = m_triggerHeldThisFrame[0];
+        m_triggerHeld[1] = m_triggerHeldThisFrame[1];
+        m_triggerHeldThisFrame[0] = false;
+        m_triggerHeldThisFrame[1] = false;
 
         for (int i = 0; i < 2; i++) {
             if (i < aimCount && aimValid[i]) {
@@ -3935,22 +3977,33 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
 
         if ((!m_player && !m_photoMode) || !aimPose || !aimValid || aimCount <= 0) return;
         if (!IsPlaybackHudVisible()) {
-            m_triggerPressedPending = false;
+            m_triggerPressedPending[0] = false;
+            m_triggerPressedPending[1] = false;
             return;
         }
 
         EnsureAdjacentAvailability();
         if (m_photoMode) RefreshPhotoQueueInfo();
 
-        bool pressed = m_triggerPressedPending;
-        m_triggerPressedPending = false;
+        // A trigger press belongs to the hand that squeezed it. Both rays still hover and
+        // highlight, but only the pressing hand may click / drag a control: one shared
+        // "pressed" flag let the right trigger click whatever the left controller happened
+        // to point at (and vice versa).
+        const bool pressed[2] = {m_triggerPressedPending[0], m_triggerPressedPending[1]};
+        m_triggerPressedPending[0] = false;
+        m_triggerPressedPending[1] = false;
 
-        bool anyHit = false;
+        bool anyHitByPresser = false;
 
         for (int i = 0; i < aimCount; i++) {
             if (!aimValid[i]) continue;
             float hx = 0.f, hy = 0.f;
             if (!ProjectAimToWorldHud(aimPose[i], hx, hy)) continue;
+
+            const bool handPressed = (i < 2) ? pressed[i] : false;
+            const bool handHeld = (i < 2) ? m_triggerHeld[i] : false;
+            bool pressedNow = handPressed;
+            bool handHit = false;
 
             // Modal delete prompt: only Cancel / Delete react; everything else is
             // swallowed while the aim is over the panel. A click outside it cancels.
@@ -3967,23 +4020,24 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
                                      hx <= kHudDialogR + kHudDialogPanelHitPad &&
                                      hy >= kHudDialogB - kHudDialogPanelHitPad &&
                                      hy <= kHudDialogT + kHudDialogPanelHitPad;
-                if (inPanel) anyHit = true;
+                if (inPanel) handHit = true;
                 if (hitCancel) {
                     m_hudHoverDeleteNo = true;
-                    if (pressed) {
+                    if (pressedNow) {
                         CloseDeleteConfirmDialog();
                         ShowPlaybackHud();
-                        pressed = false;
+                        pressedNow = false;
                     }
                 } else if (hitDelete) {
                     m_hudHoverDeleteYes = true;
-                    if (pressed) {
+                    if (pressedNow) {
                         CloseDeleteConfirmDialog();
                         RunDeleteCurrentMedia();
                         ShowPlaybackHud();
-                        pressed = false;
+                        pressedNow = false;
                     }
                 }
+                if (handPressed && handHit) anyHitByPresser = true;
                 continue;
             }
 
@@ -3998,9 +4052,9 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
             // Previous (left of play/pause on video; same slot on photos)
             if (hx >= -0.13f && hx <= -0.055f && hy >= tB && hy <= (tT + 0.02f)) {
                 hitTransport = true;
-                anyHit = true;
+                handHit = true;
                 m_hudHoverPrev = true;
-                if (pressed && m_hasPrevVideo) {
+                if (pressedNow && m_hasPrevVideo) {
                     m_moreMenuOpen = false;
                     if (m_photoMode) {
                         ShiftPhotoViaJni(-1);
@@ -4008,29 +4062,29 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
                         m_wantsExitPlayback = true;
                     }
                     ShowPlaybackHud();
-                    pressed = false;
+                    pressedNow = false;
                 }
             }
 
             // Play/Pause (video only)
             if (!m_photoMode && !hitTransport && hx >= -0.06f && hx <= 0.06f && hy >= tB && hy <= (tT + 0.02f)) {
                 hitTransport = true;
-                anyHit = true;
+                handHit = true;
                 m_hudHoverPlayPause = true;
-                if (pressed) {
+                if (pressedNow) {
                     m_moreMenuOpen = false;
                     m_player->togglePause();
                     ShowPlaybackHud();
-                    pressed = false;
+                    pressedNow = false;
                 }
             }
 
             // Next
             if (!hitTransport && hx >= 0.055f && hx <= 0.13f && hy >= tB && hy <= (tT + 0.02f)) {
                 hitTransport = true;
-                anyHit = true;
+                handHit = true;
                 m_hudHoverNext = true;
-                if (pressed && m_hasNextVideo) {
+                if (pressedNow && m_hasNextVideo) {
                     m_moreMenuOpen = false;
                     if (m_photoMode) {
                         ShiftPhotoViaJni(1);
@@ -4038,7 +4092,7 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
                         m_wantsExitPlayback = true;
                     }
                     ShowPlaybackHud();
-                    pressed = false;
+                    pressedNow = false;
                 }
             }
 
@@ -4046,13 +4100,13 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
             bool hitSlow = false;
             if (!m_photoMode && !hitTransport && hx >= 0.14f && hx <= 0.22f && hy >= tB && hy <= (tT + 0.02f)) {
                 hitSlow = true;
-                anyHit = true;
+                handHit = true;
                 m_hudHoverSlow = true;
-                if (pressed) {
+                if (pressedNow) {
                     m_moreMenuOpen = false;
                     m_player->toggleSlowMotion();
                     ShowPlaybackHud();
-                    pressed = false;
+                    pressedNow = false;
                 }
             }
 
@@ -4065,29 +4119,27 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
             if (!m_photoMode && m_volumeSliderOpen && hx >= (sL - 0.02f) && hx <= (sR + 0.02f) && hy >= (sB - 0.01f) &&
                 hy <= (sT + 0.02f)) {
                 hitVolume = true;
-                anyHit = true;
+                handHit = true;
                 const float t = (hy - sB) / (sT - sB);
                 m_volumeSliderHot = true;
                 m_hudHoverVolumeT = std::max(0.f, std::min(1.f, t));
-                if (pressed || m_triggerHeld) {
+                if (pressedNow || handHeld) {
                     const float v = m_hudHoverVolumeT;
-                    m_player->setVolume(v);
-                    if (v > 0.02f) m_savedVolume = v;
-                    SaveVolumeViaJni(v);
+                    SetVolumeViaJni(v);
                     ShowPlaybackHud();
-                    if (pressed) pressed = false;
+                    if (pressedNow) pressedNow = false;
                 }
             }
             if (!m_photoMode && !hitTransport && !hitSlow && !hitVolume && hx >= volBtnL - 0.01f && hx <= volBtnR + 0.01f &&
                 hy >= tB && hy <= (tT + 0.02f)) {
                 hitVolume = true;
-                anyHit = true;
+                handHit = true;
                 m_hudHoverVolume = true;
-                if (pressed) {
+                if (pressedNow) {
                     m_volumeSliderOpen = !m_volumeSliderOpen;
                     m_moreMenuOpen = false;
                     ShowPlaybackHud();
-                    pressed = false;
+                    pressedNow = false;
                 }
             }
 
@@ -4100,36 +4152,36 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
             DeleteMenuRect(moreL, moreR, btnT, dL, dR, dB, dT);
             if (m_moreMenuOpen && hx >= dL - 0.01f && hx <= dR + 0.01f && hy >= dB - 0.01f && hy <= dT + 0.01f) {
                 hitDelete = true;
-                anyHit = true;
+                handHit = true;
                 m_hudHoverDelete = true;
-                if (pressed) {
+                if (pressedNow) {
                     // Do not delete yet: show the same confirmation the browser uses.
                     OpenDeleteConfirmDialog();
                     ShowPlaybackHud();
-                    pressed = false;
+                    pressedNow = false;
                 }
             }
             if (!hitTransport && !hitSlow && !hitVolume && !hitDelete && hx >= moreL - 0.01f && hx <= moreR + 0.01f &&
                 hy >= tB && hy <= (tT + 0.02f)) {
                 hitMore = true;
-                anyHit = true;
+                handHit = true;
                 m_hudHoverMore = true;
-                if (pressed) {
+                if (pressedNow) {
                     m_moreMenuOpen = !m_moreMenuOpen;
                     if (m_moreMenuOpen) m_volumeSliderOpen = false;
                     ShowPlaybackHud();
-                    pressed = false;
+                    pressedNow = false;
                 }
             }
 
             // Progress bar (smaller downward pad so it does not eat into the button row)
             if (!hitTransport && !hitSlow && !hitVolume && !hitMore && !hitDelete && hx >= kHudProgressL &&
                 hx <= kHudProgressR && hy >= (pB - 0.02f) && hy <= (pT + 0.04f)) {
-                anyHit = true;
+                handHit = true;
                 const float t = (hx - kHudProgressL) / (kHudProgressR - kHudProgressL);
                 m_hudHoverProgress = true;
                 m_hudHoverT = std::max(0.f, std::min(1.f, t));
-                if (pressed || m_triggerHeld) {
+                if (pressedNow || handHeld) {
                     if (m_photoMode) {
                         if (m_photoCount > 0) {
                             int target = 0;
@@ -4142,7 +4194,7 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
                             const bool movedEnough = m_lastPhotoSeekIndex < 0 || target != m_lastPhotoSeekIndex;
                             const bool cooledDown = !m_lastProgressSeekTimeValid ||
                                 std::chrono::duration<float>(now - m_lastProgressSeekTime).count() > 0.18f;
-                            if (pressed || (movedEnough && cooledDown)) {
+                            if (pressedNow || (movedEnough && cooledDown)) {
                                 m_pendingPhotoSeekIndex = target;
                                 JumpPhotoToIndex(target);
                                 m_lastPhotoSeekIndex = target;
@@ -4162,7 +4214,7 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
                                 deltaUs > 200000 || deltaUs < -200000;  // 0.2s
                             const bool cooledDown = !m_lastProgressSeekTimeValid ||
                                 std::chrono::duration<float>(now - m_lastProgressSeekTime).count() > 0.12f;
-                            if (pressed || (movedEnough && cooledDown)) {
+                            if (pressedNow || (movedEnough && cooledDown)) {
                                 m_player->seekToUs(targetUs);
                                 m_lastProgressSeekUs = targetUs;
                                 m_lastProgressSeekTime = now;
@@ -4172,13 +4224,17 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
                     }
                     m_moreMenuOpen = false;
                     ShowPlaybackHud();
-                    if (pressed) pressed = false;
+                    if (pressedNow) pressedNow = false;
                 }
             }
+
+            if (handPressed && handHit) anyHitByPresser = true;
         }
 
         // Outside click: cancel the delete prompt first, then dismiss the more menu; last click hides HUD.
-        if (pressed && !anyHit) {
+        // Only the pressing hand's aim decides: a hit that belongs to the other, idle hand must not
+        // swallow this press, and an idle hand hovering a button must not click it either.
+        if ((pressed[0] || pressed[1]) && !anyHitByPresser) {
             if (m_deleteConfirmOpen) {
                 CloseDeleteConfirmDialog();
                 ShowPlaybackHud();
@@ -4191,7 +4247,7 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
             }
         }
         // Drop photo scrub preview when the trigger leaves the bar.
-        if (m_photoMode && !(m_hudHoverProgress && m_triggerHeld)) {
+        if (m_photoMode && !(m_hudHoverProgress && (m_triggerHeld[0] || m_triggerHeld[1]))) {
             m_pendingPhotoSeekIndex = -1;
         }
     }
@@ -4214,7 +4270,8 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
             // Favorite toast keeps HUD visible; ignore it for "was HUD up" click semantics.
             // Modal delete prompt is always on screen, so the squeeze that aims at it
             // must be able to click even when the normal 4 s HUD window has lapsed.
-            const bool hudUpBeforeSqueeze = m_deleteConfirmOpen || now < m_hudVisibleUntil || m_triggerHeld;
+            const bool hudUpBeforeSqueeze =
+                m_deleteConfirmOpen || now < m_hudVisibleUntil || m_triggerHeld[0] || m_triggerHeld[1];
             // One squeeze = one gesture. Remember whether the HUD was already on screen when
             // the squeeze began: the analog trigger can cross the 0.55 aim-preview threshold
             // one frame before the 0.7 press edge, and the preview puts the HUD up for 0.4s.
@@ -4228,7 +4285,7 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
                     m_squeezeHadPress[hand] = false;
                     m_hudClosedByClick = false;
                 }
-                m_triggerHeldThisFrame = true;
+                m_triggerHeldThisFrame[hand] = true;
                 // Do not re-show a HUD this squeeze already dismissed via an empty-space click.
                 if (!m_hudClosedByClick) ShowPlaybackHud(0.4f);
             } else if (input.triggerValue < 0.45f) {
@@ -4247,26 +4304,26 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
             const bool hudWasVisible = m_squeezeActive[hand] ? m_squeezeHudUpAtSqueeze[hand] : hudUpBeforeSqueeze;
             if (input.triggerPressed) {
                 m_squeezeHadPress[hand] = true;
-                const float sinceLast = m_lastTriggerClickValid
-                    ? std::chrono::duration<float>(now - m_lastTriggerClick).count()
+                const float sinceLast = m_lastTriggerClickValid[hand]
+                    ? std::chrono::duration<float>(now - m_lastTriggerClick[hand]).count()
                     : 1.f;
-                if (!m_deleteConfirmOpen && m_lastTriggerClickValid && sinceLast < 0.4f) {
-                    // Double-trigger → toggle favorite (do not treat as HUD click).
+                if (!m_deleteConfirmOpen && m_lastTriggerClickValid[hand] && sinceLast < 0.4f) {
+                    // Double-trigger (same hand) → toggle favorite (do not treat as HUD click).
                     bool fav = false;
                     if (ToggleFavoriteViaJni(fav)) {
                         m_favToastOn = fav;
                         m_favToastUntil = now + std::chrono::milliseconds(1500);
                         Log::Write(Log::Level::Info, Fmt("favorite toast %s", fav ? "on" : "off"));
                     }
-                    m_triggerPressedPending = false;
-                    m_lastTriggerClickValid = false;
+                    m_triggerPressedPending[hand] = false;
+                    m_lastTriggerClickValid[hand] = false;
                     ShowPlaybackHud();
                 } else {
-                    m_lastTriggerClick = now;
-                    m_lastTriggerClickValid = true;
+                    m_lastTriggerClick[hand] = now;
+                    m_lastTriggerClickValid[hand] = true;
                     ShowPlaybackHud();
                     if (hudWasVisible) {
-                        m_triggerPressedPending = true;
+                        m_triggerPressedPending[hand] = true;
                     }
                 }
             }
@@ -4410,9 +4467,11 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
 
     std::list<std::vector<XrSwapchainImageOpenGLESKHR>> m_swapchainImageBuffers;
     CPlayer* m_player{nullptr};
-    bool m_triggerPressedPending{false};
-    bool m_triggerHeld{false};
-    bool m_triggerHeldThisFrame{false};
+    // Per hand: a press / hold belongs to the hand that produced it. Both rays may hover,
+    // but only the squeezing hand's ray is allowed to click or drag HUD controls.
+    bool m_triggerPressedPending[2]{false, false};
+    bool m_triggerHeld[2]{false, false};
+    bool m_triggerHeldThisFrame[2]{false, false};
     // Per-hand squeeze gesture state: true while trigger > 0.55 (aim preview), plus whether
     // the HUD was already on screen when that squeeze began (decides click semantics).
     bool m_squeezeActive[2]{false, false};
@@ -4420,8 +4479,8 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
     bool m_squeezeHadPress[2]{false, false};
     // Empty-space click closed the HUD during the current squeeze; do not revive it on release.
     bool m_hudClosedByClick{false};
-    bool m_lastTriggerClickValid{false};
-    std::chrono::steady_clock::time_point m_lastTriggerClick{};
+    bool m_lastTriggerClickValid[2]{false, false};
+    std::chrono::steady_clock::time_point m_lastTriggerClick[2]{};
     bool m_favToastOn{false};
     std::chrono::steady_clock::time_point m_favToastUntil{};
     bool m_hudHoverProgress{false};
@@ -4450,11 +4509,15 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
     bool m_wantsExitPlayback{false};
     float m_hudHoverT{0.f};
     float m_hudHoverVolumeT{0.f};
-    float m_savedVolume{1.f};
     bool m_volumeSliderOpen{false};
     bool m_volumeSliderHot{false};
-    float m_volumeSaved{-1.f};
-    bool m_volumeSaveValid{false};
+    // Headset media volume shown by the HUD, plus the last value written through JNI.
+    float m_hudVolume{1.f};
+    bool m_hudVolumeValid{false};
+    std::chrono::steady_clock::time_point m_hudVolumePollAt{};
+    float m_volumeSetValue{-1.f};
+    bool m_volumeSetValid{false};
+    jmethodID m_getVolumeMid{nullptr};
     jmethodID m_setVolumeMid{nullptr};
     std::chrono::steady_clock::time_point m_hudVisibleUntil{};
     controllerInputAction m_lastInput[2];

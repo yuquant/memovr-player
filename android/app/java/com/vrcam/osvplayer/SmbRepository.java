@@ -48,6 +48,12 @@ public final class SmbRepository {
     /** Extra TCP pipes opened after the first (does not block start). */
     private static final int EXTRA_PLAY_PIPES = 3;
     private static final long BIG_FILE_FOR_MULTI_PIPE = 32L * 1024 * 1024;
+    /** A delete can hit STATUS_SHARING_VIOLATION while a play pipe is still closing. */
+    private static final int DELETE_SHARING_RETRIES = 8;
+    private static final long DELETE_RETRY_DELAY_MS = 200L;
+    /** {@link PlayPipe#close()} runs on helper threads; the delete path waits for them. */
+    private static final Object PIPE_CLOSE_LOCK = new Object();
+    private static int sPipesClosing = 0;
 
     public static SmbRepository get() {
         return INSTANCE;
@@ -379,6 +385,29 @@ public final class SmbRepository {
         }
     }
 
+    /** Windows refuses a delete while another handle on the file lacks share-delete. */
+    public static boolean isSharingViolation(Throwable t) {
+        int guard = 0;
+        while (t != null && guard++ < 8) {
+            if (t instanceof SMBApiException) {
+                SMBApiException api = (SMBApiException) t;
+                long code = api.getStatusCode();
+                if (code == 0xC0000043L || code == 0xC0000054L || code == 0xC0000055L) return true;
+            }
+            String m = t.getMessage();
+            if (m != null) {
+                String u = m.toUpperCase(Locale.US);
+                if (u.contains("SHARING_VIOLATION") || u.contains("0XC0000043")
+                        || u.contains("LOCK_VIOLATION") || u.contains("0XC0000054")
+                        || u.contains("FILE_LOCK_CONFLICT") || u.contains("0XC0000055")) {
+                    return true;
+                }
+            }
+            t = t.getCause();
+        }
+        return false;
+    }
+
     /** True if {@code t} or any cause is SMB STATUS_ACCESS_DENIED / our marker. */
     public static boolean isAccessDenied(Throwable t) {
         while (t != null) {
@@ -416,10 +445,41 @@ public final class SmbRepository {
         if (relative.isEmpty()) {
             throw new IOException("不能删除共享根目录");
         }
-        String filePath = normalizeDir(relative);
+        final String filePath = normalizeDir(relative);
         if (filePath.isEmpty()) {
             throw new IOException("不能删除共享根目录");
         }
+        final long startNs = System.nanoTime();
+        for (int attempt = 0; ; attempt++) {
+            try {
+                deleteOnce(p, filePath, directory);
+                if (attempt > 0) {
+                    Log.i(TAG, "delete ok after " + msSince(startNs) + "ms attempts=" + (attempt + 1)
+                            + " " + smbPath);
+                }
+                return;
+            } catch (AccessDeniedException denied) {
+                throw denied;
+            } catch (IOException e) {
+                // STATUS_SHARING_VIOLATION: another handle still holds the file. The play
+                // pipes are closed on helper threads right after the player stops, and the
+                // server may also hold it briefly (thumbnail handler, indexer). Marking the
+                // file delete-on-close only succeeds once every holder allows it, so retry.
+                if (!isSharingViolation(e) || attempt >= DELETE_SHARING_RETRIES) throw e;
+                Log.w(TAG, "delete busy, retry " + (attempt + 1) + "/" + DELETE_SHARING_RETRIES
+                        + " after " + msSince(startNs) + "ms: " + e.getMessage());
+                awaitPlayPipeCloses(600);
+                try {
+                    Thread.sleep(DELETE_RETRY_DELAY_MS);
+                } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                    throw e;
+                }
+            }
+        }
+    }
+
+    private void deleteOnce(Parsed p, String filePath, boolean directory) throws IOException {
         synchronized (lock) {
             ensureSession();
             DiskShare share = openShare(p.share);
@@ -436,6 +496,40 @@ public final class SmbRepository {
                 String msg = e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName();
                 if (e instanceof IOException) throw (IOException) e;
                 throw new IOException(msg, e);
+            }
+        }
+    }
+
+    private static long msSince(long startNs) {
+        return (System.nanoTime() - startNs) / 1_000_000L;
+    }
+
+    /** Play pipes whose close is still running on a helper thread. */
+    public static int pendingPipeCloses() {
+        synchronized (PIPE_CLOSE_LOCK) {
+            return sPipesClosing;
+        }
+    }
+
+    /**
+     * Wait (bounded) until every in-flight {@link PlayPipe#close()} finished, so the
+     * server has really seen the handles go away before a delete is attempted.
+     */
+    public static void awaitPlayPipeCloses(long timeoutMs) {
+        final long deadline = System.nanoTime() + Math.max(0L, timeoutMs) * 1_000_000L;
+        synchronized (PIPE_CLOSE_LOCK) {
+            while (sPipesClosing > 0) {
+                long left = (deadline - System.nanoTime()) / 1_000_000L;
+                if (left <= 0) {
+                    Log.w(TAG, "play pipe close still running: " + sPipesClosing);
+                    return;
+                }
+                try {
+                    PIPE_CLOSE_LOCK.wait(Math.min(50L, Math.max(1L, left)));
+                } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                    return;
+                }
             }
         }
     }
@@ -613,7 +707,11 @@ public final class SmbRepository {
                             AccessMask.FILE_READ_EA,
                             AccessMask.SYNCHRONIZE),
                     null,
-                    EnumSet.of(SMB2ShareAccess.FILE_SHARE_READ, SMB2ShareAccess.FILE_SHARE_WRITE),
+                    // FILE_SHARE_DELETE is what lets the HUD delete succeed while this
+                    // read handle is still open (or still closing). Without it Windows
+                    // answers STATUS_SHARING_VIOLATION to share.rm() and the file stays.
+                    EnumSet.of(SMB2ShareAccess.FILE_SHARE_READ, SMB2ShareAccess.FILE_SHARE_WRITE,
+                            SMB2ShareAccess.FILE_SHARE_DELETE),
                     SMB2CreateDisposition.FILE_OPEN,
                     EnumSet.of(SMB2CreateOptions.FILE_NON_DIRECTORY_FILE));
             long size = file.getFileInformation().getStandardInformation().getEndOfFile();
@@ -677,12 +775,24 @@ public final class SmbRepository {
             // Socket first, on another thread. connection.close() from the thread
             // that must return to the launcher can wait forever on the reader
             // stuck inside file.read(), which is the black-screen exit hang.
+            synchronized (PIPE_CLOSE_LOCK) {
+                sPipesClosing++;
+            }
             Thread t = new Thread(() -> {
-                try { connection.close(); } catch (Exception ignored) {}
-                try { file.close(); } catch (Exception ignored) {}
-                try { share.close(); } catch (Exception ignored) {}
-                try { session.close(); } catch (Exception ignored) {}
-                try { client.close(); } catch (Exception ignored) {}
+                final long startNs = System.nanoTime();
+                try {
+                    try { connection.close(); } catch (Exception ignored) {}
+                    try { file.close(); } catch (Exception ignored) {}
+                    try { share.close(); } catch (Exception ignored) {}
+                    try { session.close(); } catch (Exception ignored) {}
+                    try { client.close(); } catch (Exception ignored) {}
+                } finally {
+                    synchronized (PIPE_CLOSE_LOCK) {
+                        sPipesClosing--;
+                        PIPE_CLOSE_LOCK.notifyAll();
+                    }
+                    Log.i(TAG, "play pipe closed in " + msSince(startNs) + "ms");
+                }
             }, "smb-pipe-close");
             t.setDaemon(true);
             t.start();

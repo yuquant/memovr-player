@@ -955,27 +955,37 @@ struct OpenXrProgram : IOpenXrProgram {
             for (uint32_t i = 0; i < viewCount; i++) {
                 const XrViewConfigurationView& vp = m_configViews[i];
                 // Aim near panel native res: Pico 4 ~2160, Quest 3 ~2064x2208. Cap by maxImageRect*.
+                //
+                // Sphere *video* keeps 1.25x recommended: the fisheye path re-projects it every
+                // frame and Pico 4 is the weaker GPU. Sphere *stills* instead go to panel native
+                // (`*3/2` with a 2160 floor, the same target as 2D). Pico 4 reports a recommended
+                // 1440x1584 for a 2160x2160-per-eye panel, so 1.25x recommended is only
+                // 1800x1980 — below the panel, which made the compositor upscale it. A 12K VR180
+                // still is ~21.6 px/deg per eye, so that buffer was a 1.15x *minification* with
+                // GL_LINEAR and no mipmap: the aliasing is what looked like moire. Photos cost
+                // nothing per frame, so they get the resolution.
+#if defined(VR_PLATFORM_QUEST)
+                const uint32_t targetW = (immersiveSphere && !m_options.PhotoMode)
+                                                 ? vp.recommendedImageRectWidth * 5u / 4u
+                                                 : std::max(vp.recommendedImageRectWidth * 7u / 4u, 2208u);
+                const uint32_t targetH = (immersiveSphere && !m_options.PhotoMode)
+                                                 ? vp.recommendedImageRectHeight * 5u / 4u
+                                                 : std::max(vp.recommendedImageRectHeight * 7u / 4u, 2208u);
+#else
+                const uint32_t targetW = (immersiveSphere && !m_options.PhotoMode)
+                                                 ? vp.recommendedImageRectWidth * 5u / 4u
+                                                 : std::max(vp.recommendedImageRectWidth * 3u / 2u, 2160u);
+                const uint32_t targetH = (immersiveSphere && !m_options.PhotoMode)
+                                                 ? vp.recommendedImageRectHeight * 5u / 4u
+                                                 : std::max(vp.recommendedImageRectHeight * 3u / 2u, 2160u);
+#endif
                 uint32_t width = vp.recommendedImageRectWidth;
                 uint32_t height = vp.recommendedImageRectHeight;
                 if (vp.maxImageRectWidth > 0) {
-#if defined(VR_PLATFORM_QUEST)
-                    uint32_t target = immersiveSphere ? std::max(width * 5u / 4u, width)
-                                                      : std::max(width * 7u / 4u, 2208u);
-#else
-                    uint32_t target = immersiveSphere ? std::max(width * 5u / 4u, width)
-                                                      : std::max(width * 3u / 2u, 2160u);
-#endif
-                    width = std::min(vp.maxImageRectWidth, target);
+                    width = std::min(vp.maxImageRectWidth, targetW);
                 }
                 if (vp.maxImageRectHeight > 0) {
-#if defined(VR_PLATFORM_QUEST)
-                    uint32_t target = immersiveSphere ? std::max(height * 5u / 4u, height)
-                                                      : std::max(height * 7u / 4u, 2208u);
-#else
-                    uint32_t target = immersiveSphere ? std::max(height * 5u / 4u, height)
-                                                      : std::max(height * 3u / 2u, 2160u);
-#endif
-                    height = std::min(vp.maxImageRectHeight, target);
+                    height = std::min(vp.maxImageRectHeight, targetH);
                 }
                 Log::Write(Log::Level::Info,
                            Fmt("Creating swapchain for view %d with dimensions Width=%d Height=%d SampleCount=%d", i,
@@ -1618,15 +1628,14 @@ struct OpenXrProgram : IOpenXrProgram {
 
         m_graphicsPlugin->UpdateVideoTextures();
 
-        // SBS ERP VR180 = front hemisphere; fisheye path (if re-enabled) used ~190°.
+        // SBS ERP VR180 = front hemisphere; the fisheye fallback covers one lens
+        // circle (options.h kOsvFisheyeFovDeg).
         constexpr float kPi = 3.14159265f;
         constexpr float kHalfPi = 1.5707963f;
-        constexpr float kHalfFovDeg = 95.f;
-        constexpr float kDeg2Rad = 0.01745329251f;
         const bool sbsErp = m_options.VideoMode == "SBS-ERP-VR180";
-        const float centralH = sbsErp ? kPi : (kHalfFovDeg * 2.f) * kDeg2Rad;
-        const float upperV = sbsErp ? kHalfPi : kHalfFovDeg * kDeg2Rad;
-        const float lowerV = sbsErp ? -kHalfPi : -kHalfFovDeg * kDeg2Rad;
+        const float centralH = sbsErp ? kPi : kOsvFisheyeFovDeg * 0.017453292519943295f;
+        const float upperV = sbsErp ? kHalfPi : kOsvFisheyeHalfFovRad;
+        const float lowerV = sbsErp ? -kHalfPi : -kOsvFisheyeHalfFovRad;
 
         // Follow head position so the sphere stays around the viewer; orientation stays world-locked.
         XrPosef spherePose = Math::Pose::Identity();
@@ -1874,14 +1883,25 @@ struct OpenXrProgram : IOpenXrProgram {
             }
         }
 
+        // HUD volume now drives the headset's media volume, so a resume has nothing to
+        // restore. Only devices whose system refuses stream-volume changes keep the
+        // legacy in-app PCM gain (and then the saved value is applied here).
+        jmethodID isSystemVol = env->GetMethodID(cls, "isPlaybackVolumeSystem", "()Z");
         jmethodID getVol = env->GetMethodID(cls, "getPlaybackVolume", "()F");
-        if (getVol) {
-            jfloat vol = env->CallFloatMethod(act, getVol);
+        if (isSystemVol && getVol) {
+            jboolean systemVolume = env->CallBooleanMethod(act, isSystemVol);
             if (env->ExceptionCheck()) {
                 env->ExceptionClear();
+            } else if (systemVolume) {
+                m_player->setVolume(1.f);
             } else {
-                m_player->setVolume(vol);
-                Log::Write(Log::Level::Info, Fmt("resume volume %.2f", vol));
+                jfloat vol = env->CallFloatMethod(act, getVol);
+                if (env->ExceptionCheck()) {
+                    env->ExceptionClear();
+                } else {
+                    m_player->setVolume(vol);
+                    Log::Write(Log::Level::Info, Fmt("resume fallback volume %.2f", vol));
+                }
             }
         }
 
@@ -1905,7 +1925,7 @@ struct OpenXrProgram : IOpenXrProgram {
         jobject act = m_options.Activity;
         jclass cls = env->GetObjectClass(act);
         if (!cls) return;
-        jmethodID save = env->GetMethodID(cls, "savePlaybackState", "(JJIFFFFZ)V");
+        jmethodID save = env->GetMethodID(cls, "savePlaybackState", "(JJJIFFFFZ)V");
         if (!save) {
             env->DeleteLocalRef(cls);
             return;
@@ -1916,8 +1936,9 @@ struct OpenXrProgram : IOpenXrProgram {
         m_graphicsPlugin->GetColorKnobs(mode, exp, con, gam, sat, lim);
         const int64_t pos = m_player->getPositionUs();
         const int64_t dur = m_player->getDurationUs();
-        env->CallVoidMethod(act, save, (jlong)pos, (jlong)dur, (jint)mode, (jfloat)exp, (jfloat)con, (jfloat)gam,
-                            (jfloat)sat, lim ? JNI_TRUE : JNI_FALSE);
+        const int64_t maxPos = m_player->getMaxPositionUs();
+        env->CallVoidMethod(act, save, (jlong)pos, (jlong)dur, (jlong)maxPos, (jint)mode, (jfloat)exp, (jfloat)con,
+                            (jfloat)gam, (jfloat)sat, lim ? JNI_TRUE : JNI_FALSE);
         if (env->ExceptionCheck()) env->ExceptionClear();
         env->DeleteLocalRef(cls);
         m_prefsSaved = true;
@@ -1967,23 +1988,9 @@ struct OpenXrProgram : IOpenXrProgram {
     }
 
     bool StartPlayer() override {
-        bool photo = false;
-        if (JNIEnv* env = GetJniEnv()) {
-            if (m_options.Activity) {
-                jclass cls = env->GetObjectClass(m_options.Activity);
-                if (cls) {
-                    jmethodID mid = env->GetMethodID(cls, "isPhotoMode", "()Z");
-                    if (mid) {
-                        photo = env->CallBooleanMethod(m_options.Activity, mid) == JNI_TRUE;
-                        if (env->ExceptionCheck()) {
-                            env->ExceptionClear();
-                            photo = false;
-                        }
-                    }
-                    env->DeleteLocalRef(cls);
-                }
-            }
-        }
+        // Read once in main.cpp (Options::PhotoMode) so the eye-buffer size chosen in
+        // CreateSwapchains and the playback branch here can never disagree.
+        const bool photo = m_options.PhotoMode;
         if (photo) {
             m_player = nullptr;
             m_graphicsPlugin->SetPhotoMode(true);

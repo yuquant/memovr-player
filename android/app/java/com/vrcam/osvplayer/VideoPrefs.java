@@ -19,6 +19,12 @@ public final class VideoPrefs {
 
     public static final class State {
         public long positionUs;
+        /**
+         * Furthest position reached (or the duration once a full pass looped). The
+         * browse grid draws this instead of {@link #positionUs} so a looping replay
+         * resetting the playhead to 0 cannot make a watched video look unwatched.
+         */
+        public long maxPositionUs;
         public long durationUs;
         public boolean played;
         public boolean favorite;
@@ -94,6 +100,21 @@ public final class VideoPrefs {
             State s = new State();
             s.positionUs = o.optLong("pos", 0);
             s.durationUs = o.optLong("dur", 0);
+            if (o.has("maxpos")) {
+                s.maxPositionUs = o.optLong("maxpos", s.positionUs);
+            } else {
+                s.maxPositionUs = s.positionUs;
+                // Legacy entry: no high-water yet. Videos that stopped inside the
+                // player's 2s "near end" loop window were watched to the end but
+                // used to save ~duration (bar was hidden by the old <98% rule), so
+                // treat them as fully watched instead of leaving a 99% bar.
+                final long tail = 2_000_000L;
+                if (s.positionUs > 0 && s.durationUs > 0
+                        && s.durationUs - s.positionUs <= tail
+                        && s.positionUs * 10L >= s.durationUs * 9L) {
+                    s.maxPositionUs = s.durationUs;
+                }
+            }
             s.played = o.optBoolean("played", s.positionUs > 0);
             s.favorite = o.optBoolean("fav", false);
             s.swapEyes = o.optBoolean("swap", false);
@@ -233,8 +254,15 @@ public final class VideoPrefs {
     /** 0..1 progress fraction, or -1 if unknown. */
     public static float progressFraction(Context ctx, String key) {
         State s = load(ctx, key);
-        if (s == null || s.durationUs <= 0) return -1.f;
-        float t = (float) ((double) s.positionUs / (double) s.durationUs);
+        if (s == null) return -1.f;
+        long dur = s.durationUs;
+        // Older entries can miss "dur"; the duration cache usually has it.
+        if (dur <= 0L) dur = DurationCache.get(ctx, key);
+        if (dur <= 0L) return -1.f;
+        long shown = Math.max(s.positionUs, s.maxPositionUs);
+        if (shown <= 0L) return 0.f;
+        if (shown > dur) shown = dur;
+        float t = (float) ((double) shown / (double) dur);
         if (t < 0.f) return 0.f;
         if (t > 1.f) return 1.f;
         return t;
@@ -283,6 +311,13 @@ public final class VideoPrefs {
             State prev = load(ctx, key);
             JSONObject o = new JSONObject();
             o.put("pos", Math.max(0L, state.positionUs));
+            // High-water mark never shrinks: after a full pass loops back to the
+            // start, the grid still shows how far this video has been watched.
+            long maxPos = Math.max(0L, Math.max(state.positionUs, state.maxPositionUs));
+            if (prev != null) {
+                maxPos = Math.max(maxPos, Math.max(prev.positionUs, prev.maxPositionUs));
+            }
+            o.put("maxpos", maxPos);
             o.put("dur", Math.max(0L, state.durationUs));
             o.put("played", state.played);
             o.put("fav", state.favorite);

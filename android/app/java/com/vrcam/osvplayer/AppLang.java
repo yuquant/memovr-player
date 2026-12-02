@@ -597,6 +597,24 @@ public final class AppLang {
                 : "Set the SMB share to Read/Write on the PC, then try deleting again.";
     }
 
+    /** Delete refused because another program still has the file open — dialog title. */
+    public String fileInUseTitle() {
+        return zh ? "文件被占用" : "File in use";
+    }
+
+    /**
+     * Delete refused because another program still has the file open — dialog body.
+     * Windows answers STATUS_SHARING_VIOLATION; the usual culprits are a download
+     * client still seeding, a media player, or a preview/thumbnail handler.
+     */
+    public String fileInUse() {
+        return zh
+                ? "该文件正被电脑上的其它程序占用（例如下载工具仍在做种、播放器或预览窗口），"
+                + "请关闭占用它的程序后再删除。"
+                : "Another program on the PC still has this file open (download client seeding, "
+                + "media player or preview window). Close it, then delete again.";
+    }
+
     public String deletedOk(int n) {
         if (zh) {
             return String.format(java.util.Locale.CHINA, "已删除 %d 项", n);

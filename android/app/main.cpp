@@ -149,6 +149,7 @@ void android_main(struct android_app* app) {
         jmethodID getPath = Env->GetMethodID(activityClass, "getVideoPath", "()Ljava/lang/String;");
         jmethodID getFd = Env->GetMethodID(activityClass, "getVideoFd", "()I");
         jmethodID getMode = Env->GetMethodID(activityClass, "getVideoMode", "()Ljava/lang/String;");
+        jmethodID getPhotoMode = Env->GetMethodID(activityClass, "isPhotoMode", "()Z");
         if (getPath) {
             jstring jpath = (jstring)Env->CallObjectMethod(app->activity->clazz, getPath);
             if (jpath) {
@@ -175,9 +176,16 @@ void android_main(struct android_app* app) {
         }
         options->Vm = app->activity->vm;
         options->Activity = Env->NewGlobalRef(app->activity->clazz);
+        if (getPhotoMode) {
+            options->PhotoMode = Env->CallBooleanMethod(app->activity->clazz, getPhotoMode) == JNI_TRUE;
+            if (Env->ExceptionCheck()) {
+                Env->ExceptionClear();
+                options->PhotoMode = false;
+            }
+        }
         Log::Write(Log::Level::Error,
-                   Fmt("video path=%s fd=%d mode=%s", options->VideoFileName.c_str(),
-                       options->VideoFd, options->VideoMode.c_str()));
+                   Fmt("video path=%s fd=%d mode=%s photo=%d", options->VideoFileName.c_str(),
+                       options->VideoFd, options->VideoMode.c_str(), options->PhotoMode ? 1 : 0));
 
         std::shared_ptr<PlatformData> data = std::make_shared<PlatformData>();
         data->applicationVM = app->activity->vm;

@@ -30,7 +30,7 @@
 
 | Type | Notes |
 |------|------|
-| `.osv` | Dual-fisheye (e.g. DJI), 190° fisheye playback, real-time stab |
+| `.osv` | Dual-fisheye (e.g. DJI), 195° fisheye playback, real-time stab |
 | QooCam 3 Ultra dual fisheye | Aspect ~1:2 → top/bottom fisheye (200°), real-time stab |
 | Other `.mp4` | Aspect ~2:1 → SBS ERP VR180; otherwise flat 2D |
 | `.jpg` / `.jpeg` / `.png` | Aspect ~2:1 → SBS ERP VR180; otherwise flat 2D |
