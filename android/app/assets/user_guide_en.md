@@ -21,8 +21,21 @@
 | Brightness | Stick up / down |
 | Slow motion | 0.2x |
 | Favorite | Double-tap trigger, or heart in browser |
+| Mark a short | While playing, hold the trigger still for ~0.5 s; release to save (red heart pulses at lower right) |
+| Delete a short | Long-press a red range on the HUD scrubber, then aim at Delete; or Shorts card ⋮ → Delete |
+| Browse shorts | Left "Shorts" tab; covers are each clip's opening frame, tap to play that range (pauses at the clip end) |
+| Rebuild index | Settings → Rebuild video index (re-link shorts after moving/renaming videos) |
 | Delete | Browser: ⋮ → Delete, or Select → Delete; playback: HUD ⋮ → Delete, then aim at Delete in the headset prompt to confirm |
 | Exit playback / go up | B button |
+
+---
+
+## Shorts
+
+- While a video plays, hold the trigger still. After about half a second marking starts and a red heart pulses at the lower right of the view; the full transport strip hides and is replaced by the small bottom progress bar (the same one used for stick seeking), with saved clips and the range being marked shown in red. Release to save that range (very short holds are ignored).
+- Saved clips appear red on the HUD scrubber. Long-press a red range to open the delete prompt and aim at Delete to remove that clip.
+- The left "Shorts" tab lists every clip. Covers use the clip's opening frame and the same crop as browser thumbnails. Tap a cover to play the clip and pause at its end; the card ⋮ can also delete it.
+- Clips are tied to the MD5 of the video's first 128 KB, not its path. After moving/renaming a video, use Settings → Rebuild video index; it scans the logged-in SMB shares and re-links the clips.
 
 ---
 

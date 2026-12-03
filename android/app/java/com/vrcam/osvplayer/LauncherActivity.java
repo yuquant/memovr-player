@@ -76,12 +76,14 @@ public class LauncherActivity extends Activity {
     private static final int MODE_FAV = 2;
     private static final int MODE_ABOUT = 3;
     private static final int MODE_SETTINGS = 4;
+    private static final int MODE_SHORTS = 5;
     private static final int ICON_LOCAL = 0;
     private static final int ICON_SMB = 1;
     private static final int ICON_FAV = 2;
     private static final int ICON_USB = 3;
     private static final int ICON_ABOUT = 4;
     private static final int ICON_SETTINGS = 5;
+    private static final int ICON_SHORTS = 6;
     /** Packaged guides: Chinese {@code user_guide.md}, English {@code user_guide_en.md}. */
     private static final String USER_GUIDE_ASSET_ZH = "user_guide.md";
     private static final String USER_GUIDE_ASSET_EN = "user_guide_en.md";
@@ -115,6 +117,7 @@ public class LauncherActivity extends Activity {
     private Button mTabLocal;
     private Button mTabSmb;
     private Button mTabFav;
+    private Button mTabShorts;
     private Button mTabSettings;
     private Button mTabAbout;
     private LinearLayout mUsbTabsHost;
@@ -128,6 +131,9 @@ public class LauncherActivity extends Activity {
     private Button mDeleteBtn;
     private Button mCancelSelectBtn;
     private boolean mStorageReceiverRegistered;
+    /** Settings → rebuild index: one scan at a time. */
+    private boolean mIndexRebuilding;
+    private Button mRebuildBtn;
 
     private final BroadcastReceiver mStorageReceiver = new BroadcastReceiver() {
         @Override
@@ -150,6 +156,8 @@ public class LauncherActivity extends Activity {
     private ThumbnailCache mThumbs;
     private SmbPlayCache mSmbCache;
     private final ExecutorService mIo = Executors.newSingleThreadExecutor();
+    /** Long index scans must not block browsing / cover loads on {@link #mIo}. */
+    private final ExecutorService mRebuildIo = Executors.newSingleThreadExecutor();
     private volatile boolean mScanning;
     /** .osv / .mp4 entries from the last directory listing (browse order). */
     private final List<BrowserEntry> mLastOsvPlaylist = new ArrayList<>();
@@ -184,6 +192,7 @@ public class LauncherActivity extends Activity {
         mTabLocal = makeSideNav(L.navLocal(), ICON_LOCAL, true);
         mTabSmb = makeSideNav(L.navSmb(), ICON_SMB, false);
         mTabFav = makeSideNav(L.navFav(), ICON_FAV, false);
+        mTabShorts = makeSideNav(L.navShorts(), ICON_SHORTS, false);
         mTabSettings = makeSideNav(L.navSettings(), ICON_SETTINGS, false);
         mTabAbout = makeSideNav(L.navAbout(), ICON_ABOUT, false);
         mUsbTabsHost = new LinearLayout(this);
@@ -195,6 +204,7 @@ public class LauncherActivity extends Activity {
         mTabLocal.setLayoutParams(navLp);
         mTabSmb.setLayoutParams(navLp);
         mTabFav.setLayoutParams(navLp);
+        mTabShorts.setLayoutParams(navLp);
         mTabSettings.setLayoutParams(navLp);
         mTabAbout.setLayoutParams(new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
@@ -208,6 +218,7 @@ public class LauncherActivity extends Activity {
         });
         mTabSmb.setOnClickListener(v -> setMode(MODE_SMB));
         mTabFav.setOnClickListener(v -> setMode(MODE_FAV));
+        mTabShorts.setOnClickListener(v -> setMode(MODE_SHORTS));
         mTabSettings.setOnClickListener(v -> setMode(MODE_SETTINGS));
         mTabAbout.setOnClickListener(v -> setMode(MODE_ABOUT));
         side.addView(mTabLocal);
@@ -215,6 +226,7 @@ public class LauncherActivity extends Activity {
         side.addView(mUsbTabsHost, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         side.addView(mTabFav);
+        side.addView(mTabShorts);
         side.addView(mTabSettings);
         side.addView(mTabAbout);
         ScrollView sideScroll = new ScrollView(this);
@@ -403,6 +415,13 @@ public class LauncherActivity extends Activity {
                     path.close();
                     paint.setStyle(Paint.Style.STROKE);
                     canvas.drawPath(path, paint);
+                } else if (kind == ICON_SHORTS) {
+                    // Scissors: two blade lines + finger rings.
+                    paint.setStyle(Paint.Style.STROKE);
+                    canvas.drawLine(w * 0.30f, h * 0.28f, w * 0.78f, h * 0.74f, paint);
+                    canvas.drawLine(w * 0.30f, h * 0.74f, w * 0.78f, h * 0.28f, paint);
+                    canvas.drawCircle(w * 0.24f, h * 0.20f, w * 0.10f, paint);
+                    canvas.drawCircle(w * 0.24f, h * 0.82f, w * 0.10f, paint);
                 } else if (kind == ICON_USB) {
                     // USB stick: body + connector.
                     paint.setStyle(Paint.Style.STROKE);
@@ -535,10 +554,12 @@ public class LauncherActivity extends Activity {
         updateSideTabs();
         // Favorites may include SMB paths; bind Wi‑Fi and reconnect if needed
         // (favorite keys store share/path only — session is not kept across cold start).
-        if (mode == MODE_SMB || mode == MODE_FAV) {
+        if (mode == MODE_SMB || mode == MODE_FAV || mode == MODE_SHORTS) {
             SmbNetwork.bindProcessToWifi(this);
             if (mode == MODE_FAV) {
                 prefetchSmbForFavorites();
+            } else if (mode == MODE_SHORTS) {
+                prefetchSmbForShorts();
             }
         } else {
             SmbNetwork.clearProcessBind(this);
@@ -555,6 +576,7 @@ public class LauncherActivity extends Activity {
         styleTab(mTabLocal, onPrimary);
         styleTab(mTabSmb, mMode == MODE_SMB);
         styleTab(mTabFav, mMode == MODE_FAV);
+        styleTab(mTabShorts, mMode == MODE_SHORTS);
         styleTab(mTabSettings, mMode == MODE_SETTINGS);
         styleTab(mTabAbout, mMode == MODE_ABOUT);
         for (Button b : mUsbButtons) {
@@ -571,15 +593,16 @@ public class LauncherActivity extends Activity {
     /** Toolbar buttons that only apply while browsing folders. */
     private void updateBrowseChrome() {
         boolean pane = mMode == MODE_ABOUT || mMode == MODE_SETTINGS;
-        int browseVis = pane ? View.GONE : View.VISIBLE;
+        boolean shorts = mMode == MODE_SHORTS;
+        int browseVis = (pane || shorts) ? View.GONE : View.VISIBLE;
         if (mUpBtn != null) mUpBtn.setVisibility(browseVis);
-        if (mRefreshBtn != null) mRefreshBtn.setVisibility(browseVis);
+        if (mRefreshBtn != null) mRefreshBtn.setVisibility(pane ? View.GONE : View.VISIBLE);
         if (mSortBtn != null) mSortBtn.setVisibility(browseVis);
         if (mAddHostBtn != null) {
-            mAddHostBtn.setVisibility(!pane && mMode == MODE_SMB && mSmbHost == null
+            mAddHostBtn.setVisibility(!pane && !shorts && mMode == MODE_SMB && mSmbHost == null
                     ? View.VISIBLE : View.GONE);
         }
-        if (pane) {
+        if (pane || shorts) {
             if (mSelectBtn != null) mSelectBtn.setVisibility(View.GONE);
             if (mDeleteBtn != null) mDeleteBtn.setVisibility(View.GONE);
             if (mCancelSelectBtn != null) mCancelSelectBtn.setVisibility(View.GONE);
@@ -597,6 +620,7 @@ public class LauncherActivity extends Activity {
         if (mTabLocal != null) mTabLocal.setText(L.navLocal());
         if (mTabSmb != null) mTabSmb.setText(L.navSmb());
         if (mTabFav != null) mTabFav.setText(L.navFav());
+        if (mTabShorts != null) mTabShorts.setText(L.navShorts());
         if (mTabSettings != null) mTabSettings.setText(L.navSettings());
         if (mTabAbout != null) mTabAbout.setText(L.navAbout());
         if (mUpBtn != null) mUpBtn.setText(L.up());
@@ -645,6 +669,7 @@ public class LauncherActivity extends Activity {
         mPathView.setText(L.settingsTitle());
         mStatus.setText("MemoVR Player");
         mFileList.removeAllViews();
+        mRebuildBtn = null;
 
         LinearLayout card = new LinearLayout(this);
         card.setOrientation(LinearLayout.VERTICAL);
@@ -862,7 +887,243 @@ public class LauncherActivity extends Activity {
         fiCard.addView(fiRow);
         mFileList.addView(fiCard);
 
+        // Shorts index: videos are identified by content UID, so a moved file needs a rescan.
+        LinearLayout idxCard = new LinearLayout(this);
+        idxCard.setOrientation(LinearLayout.VERTICAL);
+        GradientDrawable idxCardBg = new GradientDrawable();
+        idxCardBg.setColor(0xFF1A1A24);
+        idxCardBg.setCornerRadius(dp(12));
+        idxCardBg.setStroke(dp(1), 0xFF2A2A36);
+        idxCard.setBackground(idxCardBg);
+        idxCard.setPadding(dp(16), dp(14), dp(12), dp(14));
+        LinearLayout.LayoutParams idxCardLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        idxCardLp.topMargin = dp(10);
+        idxCard.setLayoutParams(idxCardLp);
+
+        LinearLayout idxRow = new LinearLayout(this);
+        idxRow.setOrientation(LinearLayout.HORIZONTAL);
+        idxRow.setGravity(Gravity.CENTER_VERTICAL);
+
+        LinearLayout idxLabelCol = new LinearLayout(this);
+        idxLabelCol.setOrientation(LinearLayout.VERTICAL);
+        TextView idxTitle = new TextView(this);
+        idxTitle.setText(L.rebuildIndex());
+        idxTitle.setTextColor(0xFFE8EAED);
+        idxTitle.setTextSize(15);
+        idxTitle.setTypeface(Typeface.DEFAULT_BOLD);
+        idxLabelCol.addView(idxTitle);
+        TextView idxHint = new TextView(this);
+        idxHint.setText(L.rebuildIndexHint());
+        idxHint.setTextColor(0xFF9AA0A6);
+        idxHint.setTextSize(12);
+        idxHint.setPadding(0, dp(2), 0, 0);
+        idxLabelCol.addView(idxHint);
+        LinearLayout.LayoutParams idxLabelLp = new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        idxLabelLp.rightMargin = dp(12);
+        idxRow.addView(idxLabelCol, idxLabelLp);
+
+        mRebuildBtn = makeButton(L.rebuildIndexButton(), 0xFF1A73E8);
+        mRebuildBtn.setPadding(dp(14), dp(8), dp(14), dp(8));
+        mRebuildBtn.setEnabled(!mIndexRebuilding);
+        mRebuildBtn.setOnClickListener(v -> confirmRebuildIndex());
+        idxRow.addView(mRebuildBtn);
+        idxCard.addView(idxRow);
+        mFileList.addView(idxCard);
+
         updateManageButtons();
+    }
+
+    /** Settings → rebuild: scan logged-in SMB shares and re-associate shorts by UID. */
+    private void confirmRebuildIndex() {
+        if (mIndexRebuilding) {
+            Toast.makeText(this, L.rebuildIndexRunning(), Toast.LENGTH_SHORT).show();
+            return;
+        }
+        if (ShortsStore.listAll(this).isEmpty()) {
+            Toast.makeText(this, L.emptyShorts(), Toast.LENGTH_LONG).show();
+            return;
+        }
+        new android.app.AlertDialog.Builder(this)
+                .setTitle(L.rebuildIndex())
+                .setMessage(L.rebuildIndexConfirm())
+                .setPositiveButton(L.rebuildIndexButton(), (d, w) -> rebuildIndex())
+                .setNegativeButton(L.cancel(), null)
+                .show();
+    }
+
+    private void rebuildIndex() {
+        if (mIndexRebuilding) return;
+        final List<ShortsStore.Group> groups = ShortsStore.listAll(this);
+        if (groups.isEmpty()) return;
+        final java.util.Set<String> known = new LinkedHashSet<>();
+        for (ShortsStore.Group g : groups) known.add(g.uid);
+
+        List<String> checkHosts = new ArrayList<>(SmbDiscovery.rememberedHosts(getPrefs()));
+        checkHosts.removeIf(h -> h == null || !SmbCredentials.has(getPrefs(), h));
+        if (checkHosts.isEmpty()) {
+            Toast.makeText(this, L.rebuildIndexNoHosts(), Toast.LENGTH_LONG).show();
+        }
+
+        mIndexRebuilding = true;
+        if (mRebuildBtn != null) mRebuildBtn.setEnabled(false);
+        mStatus.setText(L.rebuildIndexRunning());
+
+        mRebuildIo.execute(() -> {
+            int scanned = 0;
+            int updated = 0;
+            final java.util.Set<String> found = new LinkedHashSet<>();
+            String error = null;
+            long lastUi = 0L;
+
+            try {
+                List<String> hosts = new ArrayList<>(SmbDiscovery.rememberedHosts(getPrefs()));
+                hosts.removeIf(h -> h == null || !SmbCredentials.has(getPrefs(), h));
+                final int maxVideos = 20000;
+                boolean stop = false;
+
+                for (String host : hosts) {
+                    if (stop) break;
+                    try {
+                        ensureSmbConnected(host);
+                    } catch (Exception e) {
+                        android.util.Log.w("OsvShorts", "rebuild connect " + host + ": " + e.getMessage());
+                        continue;
+                    }
+                    final String hostName = SmbRepository.get().getHost();
+                    List<BrowserEntry> shares;
+                    try {
+                        shares = SmbRepository.get().listShares();
+                    } catch (Exception e) {
+                        android.util.Log.w("OsvShorts", "rebuild shares " + host + ": " + e.getMessage());
+                        continue;
+                    }
+                    for (BrowserEntry share : shares) {
+                        if (stop) break;
+                        ArrayList<ScanDir> queue = new ArrayList<>();
+                        queue.add(new ScanDir("", 0));
+                        for (int qi = 0; qi < queue.size() && !stop; qi++) {
+                            ScanDir dir = queue.get(qi);
+                            List<BrowserEntry> entries;
+                            try {
+                                entries = SmbRepository.get().list(share.path, dir.relative);
+                            } catch (Exception e) {
+                                continue;
+                            }
+                            for (BrowserEntry e : entries) {
+                                if (scanned >= maxVideos) {
+                                    stop = true;
+                                    break;
+                                }
+                                if (e.kind == BrowserEntry.Kind.DIR) {
+                                    if (dir.depth < 6 && !skipIndexDir(e.name)) {
+                                        String rel = dir.relative.isEmpty()
+                                                ? e.name : dir.relative + "/" + e.name;
+                                        queue.add(new ScanDir(rel, dir.depth + 1));
+                                    }
+                                    continue;
+                                }
+                                if (!e.isVideo()) continue;
+                                scanned++;
+                                String pathKey = ShortsStore.prefsKey(true, e.path, e.size);
+                                String uid = ShortsStore.cachedUid(LauncherActivity.this, pathKey);
+                                if (uid == null) {
+                                    uid = ShortsStore.uidForSmbPath(LauncherActivity.this, e.path, e.size);
+                                }
+                                if (uid != null && known.contains(uid)) {
+                                    ShortsStore.updateLocation(LauncherActivity.this, uid, e.path, true,
+                                            e.size, e.name, hostName);
+                                    if (found.add(uid)) updated++;
+                                }
+                                long now = System.currentTimeMillis();
+                                if (now - lastUi > 250L) {
+                                    lastUi = now;
+                                    final int s0 = scanned, u0 = updated;
+                                    runOnUiThread(() -> mStatus.setText(L.rebuildIndexProgress(s0, u0)));
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Local clips: the video usually just moved inside its folder (or was renamed).
+                for (ShortsStore.Group g : groups) {
+                    if (g.smb || found.contains(g.uid)) continue;
+                    if (g.path != null && new File(g.path).isFile()) {
+                        found.add(g.uid);
+                        continue;
+                    }
+                    File parent = g.path == null ? null : new File(g.path).getParentFile();
+                    if (parent == null || !parent.isDirectory()) continue;
+                    File[] kids = parent.listFiles();
+                    if (kids == null) continue;
+                    for (File kid : kids) {
+                        if (!kid.isFile()) continue;
+                        String lower = kid.getName().toLowerCase(Locale.US);
+                        if (!lower.endsWith(".osv") && !lower.endsWith(".mp4")) continue;
+                        scanned++;
+                        String pathKey = ShortsStore.prefsKey(false, kid.getAbsolutePath(), kid.length());
+                        String uid = ShortsStore.cachedUid(LauncherActivity.this, pathKey);
+                        if (uid == null) {
+                            uid = ShortsStore.uidForLocalPath(LauncherActivity.this,
+                                    kid.getAbsolutePath(), kid.length());
+                        }
+                        if (uid != null && known.contains(uid)) {
+                            ShortsStore.updateLocation(LauncherActivity.this, uid,
+                                    kid.getAbsolutePath(), false, kid.length(), kid.getName(), null);
+                            if (found.add(uid)) updated++;
+                        }
+                    }
+                }
+            } catch (Exception e) {
+                error = e.getMessage();
+                android.util.Log.w("OsvShorts", "rebuild failed", e);
+            }
+
+            int missing = 0;
+            for (ShortsStore.Group g : groups) {
+                if (!found.contains(g.uid)) missing++;
+            }
+            final int scannedF = scanned;
+            final int updatedF = updated;
+            final int missingF = missing;
+            final String errorF = error;
+            runOnUiThread(() -> {
+                if (isFinishing() || isDestroyed()) return;
+                mIndexRebuilding = false;
+                if (mRebuildBtn != null) mRebuildBtn.setEnabled(true);
+                if (errorF != null) {
+                    mStatus.setText(L.rebuildIndexFailed(errorF));
+                    Toast.makeText(this, L.rebuildIndexFailed(errorF), Toast.LENGTH_LONG).show();
+                } else {
+                    mStatus.setText(L.rebuildIndexDone(scannedF, updatedF, missingF).split("\n")[0]);
+                    new android.app.AlertDialog.Builder(this)
+                            .setTitle(L.rebuildIndex())
+                            .setMessage(L.rebuildIndexDone(scannedF, updatedF, missingF))
+                            .setPositiveButton(L.ok(), null)
+                            .show();
+                }
+                if (mMode == MODE_SHORTS) loadShorts();
+            });
+        });
+    }
+
+    private static final class ScanDir {
+        final String relative;
+        final int depth;
+
+        ScanDir(String relative, int depth) {
+            this.relative = relative;
+            this.depth = depth;
+        }
+    }
+
+    private static boolean skipIndexDir(String name) {
+        if (name == null) return true;
+        String n = name.toLowerCase(Locale.US);
+        return n.equals("$recycle.bin") || n.equals("system volume information")
+                || n.equals("recycler") || n.equals(".trashes") || n.startsWith("@");
     }
 
     private String loadAssetText(String assetName) {
@@ -1107,15 +1368,19 @@ public class LauncherActivity extends Activity {
             mMode = MODE_FAV;
         } else if (mode == MODE_SMB) {
             mMode = MODE_SMB;
+        } else if (mode == MODE_SHORTS) {
+            mMode = MODE_SHORTS;
         } else {
             mMode = MODE_LOCAL;
         }
         refreshUsbSideNav();
         updateSideTabs();
-        if (mMode == MODE_SMB || mMode == MODE_FAV) {
+        if (mMode == MODE_SMB || mMode == MODE_FAV || mMode == MODE_SHORTS) {
             SmbNetwork.bindProcessToWifi(this);
             if (mMode == MODE_FAV) {
                 prefetchSmbForFavorites();
+            } else if (mMode == MODE_SHORTS) {
+                prefetchSmbForShorts();
             }
         }
     }
@@ -1252,6 +1517,10 @@ public class LauncherActivity extends Activity {
 
     private void goUp() {
         exitSelectMode(false);
+        if (mMode == MODE_SHORTS) {
+            mStatus.setText(L.shortsTitle());
+            return;
+        }
         if (mMode == MODE_FAV) {
             if (mFavSection != FAV_ROOT) {
                 mFavSection = FAV_ROOT;
@@ -1317,7 +1586,7 @@ public class LauncherActivity extends Activity {
 
     /** Browser top: local storage root, SMB host scan list, or favorites root. */
     private boolean isBrowserRoot() {
-        if (mMode == MODE_ABOUT || mMode == MODE_SETTINGS) return true;
+        if (mMode == MODE_ABOUT || mMode == MODE_SETTINGS || mMode == MODE_SHORTS) return true;
         if (mMode == MODE_FAV) return mFavSection == FAV_ROOT;
         if (mMode == MODE_LOCAL) return isLocalRoot();
         return mSmbHost == null;
@@ -1395,6 +1664,7 @@ public class LauncherActivity extends Activity {
         saveBrowseState();
         unregisterStorageReceiver();
         if (isFinishing()) {
+            mRebuildIo.shutdownNow();
             try {
                 SmbStreamingSession.releaseCurrent();
             } catch (Exception ignored) {
@@ -1670,6 +1940,8 @@ public class LauncherActivity extends Activity {
             showSettings();
         } else if (mMode == MODE_FAV) {
             loadFavorites();
+        } else if (mMode == MODE_SHORTS) {
+            loadShorts();
         } else if (mMode == MODE_LOCAL) {
             loadLocal();
         } else {
@@ -1818,6 +2090,268 @@ public class LauncherActivity extends Activity {
     private static boolean isFavVirtualDir(BrowserEntry e) {
         return e != null && e.kind == BrowserEntry.Kind.DIR
                 && (FAV_PATH_VIDEOS.equals(e.path) || FAV_PATH_PHOTOS.equals(e.path));
+    }
+
+    // ------------------------------------------------------------- shorts page
+
+    /** Background reconnect for the Shorts tab so cover extraction can use SMB. */
+    private void prefetchSmbForShorts() {
+        mIo.execute(() -> {
+            try {
+                String host = preferredHostForShorts();
+                if (host != null && !host.trim().isEmpty()) ensureSmbConnected(host);
+            } catch (Exception e) {
+                android.util.Log.w("OsvShorts", "prefetch smb: " + e.getMessage());
+            }
+        });
+    }
+
+    private String preferredHostForShorts() {
+        for (ShortsStore.Group g : ShortsStore.listAll(this)) {
+            if (g.smb && g.host != null && !g.host.isEmpty()) return g.host;
+        }
+        return preferredHostForFavorites();
+    }
+
+    private void loadShorts() {
+        refreshSortButton();
+        mPathView.setText(L.shortsTitle());
+        mStatus.setText(L.loadingShorts());
+        mIo.execute(() -> {
+            List<ShortsStore.Group> groups;
+            try {
+                groups = ShortsStore.listAll(this);
+            } catch (Exception e) {
+                android.util.Log.w("OsvShorts", "list failed: " + e.getMessage());
+                groups = new ArrayList<>();
+            }
+            android.util.Log.i("OsvShorts", "loaded " + groups.size() + " group(s)");
+            final List<ShortsStore.Group> out = groups;
+            runOnUiThread(() -> {
+                if (isFinishing() || isDestroyed()) return;
+                if (mMode == MODE_SHORTS) showShorts(out);
+            });
+        });
+    }
+
+    /** Grid of clip cards; each card's cover is the clip's opening frame. */
+    private void showShorts(List<ShortsStore.Group> groups) {
+        mVisibleEntries.clear();
+        mSelectedPaths.clear();
+        mSelecting = false;
+        updateManageButtons();
+        mFileList.removeAllViews();
+
+        int total = 0;
+        if (groups != null) {
+            for (ShortsStore.Group g : groups) total += g.shorts.size();
+        }
+        mStatus.setText(L.shortsCount(total));
+        android.util.Log.i("OsvShorts", "shorts page: " + total + " clip(s)");
+        if (total == 0) {
+            TextView empty = new TextView(this);
+            empty.setText(L.emptyShorts());
+            empty.setTextColor(0xFF9AA0A6);
+            empty.setTextSize(15);
+            empty.setLineSpacing(dp(3), 1.15f);
+            mFileList.addView(empty);
+            return;
+        }
+
+        final int gap = dp(10);
+        final int usable = browseContentWidth();
+        final int cols = usable >= dp(620) ? 2 : 1;
+        final int cardW = Math.max(dp(250), (usable - gap * (cols - 1)) / cols);
+
+        LinearLayout row = null;
+        int i = 0;
+        for (ShortsStore.Group g : groups) {
+            for (ShortsStore.Short s : g.shorts) {
+                if (i % cols == 0) {
+                    row = new LinearLayout(this);
+                    row.setOrientation(LinearLayout.HORIZONTAL);
+                    LinearLayout.LayoutParams rowLp = new LinearLayout.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                    rowLp.bottomMargin = gap;
+                    row.setLayoutParams(rowLp);
+                    mFileList.addView(row);
+                }
+                View card = makeShortCard(g, s, cardW);
+                LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                        cardW, ViewGroup.LayoutParams.WRAP_CONTENT);
+                if (i % cols < cols - 1) lp.rightMargin = gap;
+                card.setLayoutParams(lp);
+                row.addView(card);
+                i++;
+            }
+        }
+    }
+
+    private View makeShortCard(ShortsStore.Group g, ShortsStore.Short s, int cardW) {
+        LinearLayout card = new LinearLayout(this);
+        card.setOrientation(LinearLayout.HORIZONTAL);
+        card.setGravity(Gravity.CENTER_VERTICAL);
+        card.setPadding(dp(8), dp(8), dp(6), dp(8));
+        GradientDrawable bg = new GradientDrawable();
+        bg.setColor(0xFF1E1E28);
+        bg.setCornerRadius(dp(12));
+        card.setBackground(bg);
+
+        final int cover = Math.max(dp(64), Math.min(dp(96), cardW / 3));
+        FrameLayout coverWrap = new FrameLayout(this);
+        coverWrap.setLayoutParams(new LinearLayout.LayoutParams(cover, cover));
+        GradientDrawable plate = new GradientDrawable();
+        plate.setColor(0xFF2A2A36);
+        plate.setCornerRadius(dp(8));
+        coverWrap.setBackground(plate);
+        clipRound(coverWrap, dp(8));
+
+        ImageView iv = new ImageView(this);
+        iv.setScaleType(ImageView.ScaleType.CENTER_CROP);
+        coverWrap.addView(iv, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        bindShortCover(iv, g, s);
+        card.addView(coverWrap);
+
+        LinearLayout textCol = new LinearLayout(this);
+        textCol.setOrientation(LinearLayout.VERTICAL);
+        LinearLayout.LayoutParams colLp = new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        colLp.leftMargin = dp(10);
+        card.addView(textCol, colLp);
+
+        TextView name = new TextView(this);
+        name.setText(g.name != null && !g.name.isEmpty() ? g.name : g.path);
+        name.setTextColor(Color.WHITE);
+        name.setTextSize(14);
+        name.setTypeface(Typeface.DEFAULT_BOLD);
+        name.setMaxLines(2);
+        name.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        textCol.addView(name);
+
+        TextView range = new TextView(this);
+        range.setText(ShortsStore.formatRange(s.startUs, s.endUs));
+        range.setTextColor(0xFFE8EAED);
+        range.setTextSize(12);
+        range.setPadding(0, dp(3), 0, 0);
+        textCol.addView(range);
+
+        TextView meta = new TextView(this);
+        meta.setTextSize(11);
+        meta.setPadding(0, dp(2), 0, 0);
+        if (!ShortsStore.localFileExists(g)) {
+            meta.setText(L.shortMissing());
+            meta.setTextColor(0xFFFF8A80);
+        } else if (g.smb) {
+            meta.setText((g.host != null && !g.host.isEmpty()) ? ("SMB · " + g.host) : "SMB");
+            meta.setTextColor(0xFF9AA0A6);
+        } else {
+            meta.setText(L.localLabel());
+            meta.setTextColor(0xFF9AA0A6);
+        }
+        textCol.addView(meta);
+
+        TextView more = new TextView(this);
+        more.setText("⋮");
+        more.setTextColor(0xE6FFFFFF);
+        more.setTextSize(20);
+        more.setGravity(Gravity.CENTER);
+        more.setPadding(dp(8), dp(2), dp(8), dp(2));
+        more.setOnClickListener(v -> showShortOverflowMenu(v, g, s));
+        card.addView(more);
+
+        card.setOnClickListener(v -> playShort(g, s));
+        return card;
+    }
+
+    private void bindShortCover(ImageView view, ShortsStore.Group g, ShortsStore.Short s) {
+        final String tag = g.uid + "@" + s.startUs;
+        view.setTag(tag);
+        view.setImageBitmap(null);
+        final String name = g.name;
+        mIo.execute(() -> {
+            // Disk cache first; extract the clip's opening frame only when missing.
+            Bitmap b = mThumbs.loadCover(g.uid, s.startUs);
+            if (b == null && ShortsStore.localFileExists(g)) {
+                final BrowserEntry entry = entryForGroup(g);
+                try {
+                    if (entry.smb) {
+                        if (g.host != null && !g.host.isEmpty()) ensureSmbConnected(g.host);
+                        b = SmbThumbFetcher.fetch(this, entry, mSmbCache, s.startUs);
+                    } else {
+                        b = ThumbnailCache.extractVideoAtFile(entry.path, s.startUs);
+                    }
+                    if (b != null) mThumbs.saveCover(g.uid, s.startUs, b);
+                } catch (Exception e) {
+                    android.util.Log.w("OsvShorts", "cover " + name + ": " + e.getMessage());
+                }
+            }
+            final Bitmap fb = b;
+            if (fb != null) {
+                runOnUiThread(() -> {
+                    if (tag.equals(view.getTag())) view.setImageBitmap(fb);
+                });
+            }
+        });
+    }
+
+    private static BrowserEntry entryForGroup(ShortsStore.Group g) {
+        String lower = g.path == null ? "" : g.path.toLowerCase(Locale.US);
+        BrowserEntry.Kind kind = lower.endsWith(".mp4")
+                ? BrowserEntry.Kind.MP4 : BrowserEntry.Kind.OSV;
+        return new BrowserEntry(kind, g.name, g.path, g.size, 0, g.smb);
+    }
+
+    private void playShort(ShortsStore.Group g, ShortsStore.Short s) {
+        if (g.path == null || g.path.isEmpty() || !ShortsStore.localFileExists(g)) {
+            Toast.makeText(this, L.shortMissing(), Toast.LENGTH_LONG).show();
+            return;
+        }
+        BrowserEntry entry = entryForGroup(g);
+        if (g.smb && g.host != null && !g.host.isEmpty()) {
+            VideoPrefs.setSmbHost(this, entry.prefsKey(), g.host);
+        }
+        mStatus.setText(L.playing(g.name));
+        playEntry(entry, s.startUs, s.endUs);
+    }
+
+    private void showShortOverflowMenu(View anchor, ShortsStore.Group g, ShortsStore.Short s) {
+        TextView item = new TextView(this);
+        item.setText(L.delete());
+        item.setTextColor(0xFFE8EAED);
+        item.setTextSize(12);
+        item.setGravity(Gravity.CENTER);
+        item.setPadding(dp(18), dp(10), dp(18), dp(10));
+        item.setMinWidth(dp(72));
+        GradientDrawable panel = new GradientDrawable();
+        panel.setColor(0xFF101018);
+        panel.setCornerRadius(dp(8));
+        panel.setStroke(dp(1), 0xFF2A2A36);
+        item.setBackground(panel);
+
+        final PopupWindow popup = new PopupWindow(item,
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, true);
+        popup.setOutsideTouchable(true);
+        popup.setElevation(dp(6));
+        item.setOnClickListener(v -> {
+            popup.dismiss();
+            confirmDeleteShort(g, s);
+        });
+        popup.showAsDropDown(anchor, 0, dp(2), Gravity.END);
+    }
+
+    private void confirmDeleteShort(ShortsStore.Group g, ShortsStore.Short s) {
+        new android.app.AlertDialog.Builder(this)
+                .setTitle(L.hudShortDeleteTitle())
+                .setMessage(L.hudShortDeleteConfirm())
+                .setPositiveButton(L.delete(), (d, w) -> {
+                    boolean ok = ShortsStore.deleteShortFromGroup(this, g.uid, s.startUs);
+                    Toast.makeText(this, ok ? L.shortDeleted() : L.shortMissing(),
+                            Toast.LENGTH_SHORT).show();
+                    loadShorts();
+                })
+                .setNegativeButton(L.cancel(), null)
+                .show();
     }
 
     private void loadLocal() {
@@ -2833,7 +3367,7 @@ public class LauncherActivity extends Activity {
 
     private void updateManageButtons() {
         if (mSelectBtn == null || mDeleteBtn == null || mCancelSelectBtn == null) return;
-        if (mMode == MODE_ABOUT || mMode == MODE_SETTINGS) {
+        if (mMode == MODE_ABOUT || mMode == MODE_SETTINGS || mMode == MODE_SHORTS) {
             mSelectBtn.setVisibility(View.GONE);
             mDeleteBtn.setVisibility(View.GONE);
             mCancelSelectBtn.setVisibility(View.GONE);
@@ -3011,6 +3545,18 @@ public class LauncherActivity extends Activity {
     }
 
     private void playEntry(BrowserEntry entry) {
+        playEntry(entry, -1L, -1L);
+    }
+
+    /**
+     * @param startUs when ≥ 0, start playback at this media time (Shorts page) instead
+     *                of the saved resume point.
+     * @param endUs   when ≥ 0, pause playback once this media time is reached (Shorts
+     *                page plays just the selected range).
+     */
+    private void playEntry(BrowserEntry entry, long startUs, long endUs) {
+        VrActivity.pendingStartPositionUs = startUs;
+        VrActivity.pendingEndPositionUs = endUs;
         VrActivity.contentUri = "";
         VrActivity.photoMode = entry.isPhoto();
         VrActivity.setPlayQueue(entry.isPhoto() ? mLastPhotoPlaylist : mLastOsvPlaylist, entry);
@@ -3191,7 +3737,9 @@ public class LauncherActivity extends Activity {
     }
 
     private void playUri(Uri uri) {
-        // External VIEW has no folder playlist.
+        // External VIEW has no folder playlist and starts from the beginning.
+        VrActivity.pendingStartPositionUs = -1L;
+        VrActivity.pendingEndPositionUs = -1L;
         VrActivity.playQueue.clear();
         VrActivity.playQueueIndex = -1;
         String path = tryResolvePath(uri);

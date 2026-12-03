@@ -1912,6 +1912,9 @@ struct OpenXrProgram : IOpenXrProgram {
                 env->ExceptionClear();
             } else if (pos > 0) {
                 m_player->seekToUs((int64_t)pos);
+                // Remember the start point: the second (post-start) seek must not ask
+                // Java again — a Shorts jump consumes its start override on first call.
+                m_startSeekUs = (int64_t)pos;
                 Log::Write(Log::Level::Info, Fmt("resume seek to %lld us", (long long)pos));
             }
         }
@@ -2092,24 +2095,29 @@ struct OpenXrProgram : IOpenXrProgram {
         }
         m_graphicsPlugin->SetPlayer(m_player);
         m_prefsSaved = false;
+        m_startSeekUs = -1;
         ApplyResumePrefs();  // color before first frame; seek queued for worker
         m_player->start(leftWin, rightWin, m_graphicsPlugin->GetVideoSync());
         LogPipelineMemory("open");
         // Seek again after start so the worker loop picks it up (race with applySeek(0)).
         {
-            JNIEnv* env = GetJniEnv();
-            if (env && m_options.Activity) {
-                jclass cls = env->GetObjectClass(m_options.Activity);
-                if (cls) {
-                    jmethodID getPos = env->GetMethodID(cls, "getResumePositionUs", "()J");
-                    if (getPos) {
-                        jlong pos = env->CallLongMethod(m_options.Activity, getPos);
-                        if (!env->ExceptionCheck() && pos > 0) {
-                            m_player->seekToUs((int64_t)pos);
+            if (m_startSeekUs > 0) {
+                m_player->seekToUs(m_startSeekUs);
+            } else {
+                JNIEnv* env = GetJniEnv();
+                if (env && m_options.Activity) {
+                    jclass cls = env->GetObjectClass(m_options.Activity);
+                    if (cls) {
+                        jmethodID getPos = env->GetMethodID(cls, "getResumePositionUs", "()J");
+                        if (getPos) {
+                            jlong pos = env->CallLongMethod(m_options.Activity, getPos);
+                            if (!env->ExceptionCheck() && pos > 0) {
+                                m_player->seekToUs((int64_t)pos);
+                            }
+                            if (env->ExceptionCheck()) env->ExceptionClear();
                         }
-                        if (env->ExceptionCheck()) env->ExceptionClear();
+                        env->DeleteLocalRef(cls);
                     }
-                    env->DeleteLocalRef(cls);
                 }
             }
         }
@@ -2258,6 +2266,8 @@ struct OpenXrProgram : IOpenXrProgram {
 
     CPlayer* m_player{nullptr};
     bool m_prefsSaved{false};
+    /** Start position chosen by ApplyResumePrefs (resume or Shorts jump), re-seeked after start. */
+    int64_t m_startSeekUs{-1};
     int32_t m_videoWidth{0};
     int32_t m_videoHeight{0};
     bool m_hasColorSpaceExt{false};

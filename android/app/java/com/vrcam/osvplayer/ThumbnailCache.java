@@ -45,10 +45,14 @@ public final class ThumbnailCache {
      * so the frame must be decoded wider than {@link #MAX_EDGE}.
      */
     private static final int DECODE_EDGE = 1024;
+    /** Short covers are only shown in ~96 dp cards; keep them small in memory. */
+    private static final int MAX_COVER_EDGE = 256;
     /** Disk thumbnail directory cap. Oldest last-used files are deleted past this. */
     private static final long MAX_DISK_BYTES = 200L * 1024L * 1024L;
     /** Bump to invalidate previously saved bad SMB/local thumbs. */
     private static final String KEY_VER = "v9:";
+    /** Short covers are cached by content UID + start time, not by path. */
+    private static final String COVER_VER = "short:v2:";
     /** Center crop relative to fisheye diameter (keep inside the circle). */
     private static final float FISHEYE_CROP_FRAC = 0.58f;
     /** One retry only — repeated seeks were blocking the rest of the folder. */
@@ -457,6 +461,62 @@ public final class ThumbnailCache {
         }
     }
 
+    /** One frame at (or just before) {@code timeUs}, cropped exactly like a grid thumb. */
+    static Bitmap extractVideoAtFile(String localPath, long timeUs) {
+        MediaMetadataRetriever r = new MediaMetadataRetriever();
+        try {
+            r.setDataSource(localPath);
+            return pickFrameAt(r, timeUs);
+        } catch (Exception e) {
+            Log.w(TAG, "extract at file failed: " + e.getMessage());
+            return null;
+        } finally {
+            releaseQuiet(r);
+        }
+    }
+
+    /** SMB / MediaDataSource variant of {@link #extractVideoAtFile}. */
+    static Bitmap extractVideoAtMediaDataSource(MediaDataSource ds, long timeUs) {
+        MediaMetadataRetriever r = new MediaMetadataRetriever();
+        try {
+            r.setDataSource(ds);
+            return pickFrameAt(r, timeUs);
+        } catch (Exception e) {
+            Log.w(TAG, "extract at source failed: " + e.getMessage());
+            return null;
+        } finally {
+            releaseQuiet(r);
+        }
+    }
+
+    /**
+     * Short cover (clip opening frame). Keyed by the video UID and start time so a
+     * moved/renamed source still hits the same cover.
+     */
+    Bitmap loadCover(String uid, long startUs) {
+        File f = coverFile(uid, startUs);
+        if (f == null || !f.isFile()) return null;
+        return BitmapFactory.decodeFile(f.getAbsolutePath());
+    }
+
+    void saveCover(String uid, long startUs, Bitmap b) {
+        if (b == null) return;
+        File f = coverFile(uid, startUs);
+        if (f == null) return;
+        try (FileOutputStream fos = new FileOutputStream(f)) {
+            b.compress(Bitmap.CompressFormat.JPEG, 92, fos);
+        } catch (Exception e) {
+            Log.w(TAG, "save cover: " + e.getMessage());
+        }
+    }
+
+    private File coverFile(String uid, long startUs) {
+        if (uid == null || uid.isEmpty()) return null;
+        File coverDir = new File(appCtx.getCacheDir(), "osv_shorts");
+        if (!coverDir.isDirectory() && !coverDir.mkdirs()) return null;
+        return new File(coverDir, md5(COVER_VER + uid + "|" + startUs) + ".jpg");
+    }
+
     /** SMB video thumbs: seekable source without ProxyFileDescriptor. */
     static Bitmap extractMediaDataSource(MediaDataSource ds) {
         MediaMetadataRetriever r = new MediaMetadataRetriever();
@@ -510,9 +570,19 @@ public final class ThumbnailCache {
         return null;
     }
 
+    /** Exact-time cover for a short; same crop / downscale path as browse thumbs. */
+    private static Bitmap pickFrameAt(MediaMetadataRetriever r, long timeUs) {
+        long durUs = durationUs(r);
+        DurationCache.noteDurationUs(durUs);
+        long t = Math.max(0L, timeUs);
+        if (durUs > 0L && t >= durUs) t = durUs - 1;
+        Bitmap frame = frameAt(r, t);
+        if (frame == null) return null;
+        return processFrameTo(frame, MAX_COVER_EDGE);
+    }
+
     /** Container duration in microseconds. METADATA_KEY_DURATION is milliseconds. */
-    private static long durationUs(MediaMetadataRetriever r) {
-        try {
+    private static long durationUs(MediaMetadataRetriever r) {        try {
             String dur = r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION);
             if (dur == null) return 0L;
             long ms = Long.parseLong(dur.trim());
@@ -588,6 +658,11 @@ public final class ThumbnailCache {
      * Non-fisheye frames are only scaled.
      */
     private static Bitmap processFrame(Bitmap src) {
+        return processFrameTo(src, MAX_EDGE);
+    }
+
+    /** Same crop rules as {@link #processFrame}, but to a caller-chosen longest side. */
+    private static Bitmap processFrameTo(Bitmap src, int maxEdge) {
         Bitmap work = src;
         int w = src.getWidth();
         int h = src.getHeight();
@@ -608,7 +683,7 @@ public final class ThumbnailCache {
             if (center != src) src.recycle();
             work = center;
         }
-        return scaleDown(work);
+        return scaleDown(work, maxEdge);
     }
 
     /**
@@ -631,10 +706,10 @@ public final class ThumbnailCache {
         return cropped;
     }
 
-    private static Bitmap scaleDown(Bitmap src) {
+    private static Bitmap scaleDown(Bitmap src, int maxEdge) {
         int w = src.getWidth();
         int h = src.getHeight();
-        float scale = Math.min(1f, MAX_EDGE / (float) Math.max(w, h));
+        float scale = Math.min(1f, maxEdge / (float) Math.max(w, h));
         if (scale >= 0.999f) return src;
         int nw = Math.max(1, Math.round(w * scale));
         int nh = Math.max(1, Math.round(h * scale));

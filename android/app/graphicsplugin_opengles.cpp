@@ -105,6 +105,17 @@ constexpr float kHudDialogBtnHoverPad = 0.008f * kHudDialogScale;
 constexpr float kHudDialogHitPad = 0.010f * kHudDialogScale;
 constexpr float kHudDialogPanelHitPad = 0.020f * kHudDialogScale;
 
+// Shorts (curated clips). Holding the trigger without aiming at a HUD control marks
+// the range; a pulsing red heart at the lower right confirms the recording. Saved
+// ranges are painted red on the progress bar, and a long press on one asks to delete.
+constexpr float kShortMarkHoldSec = 0.55f;
+constexpr int64_t kShortMinUs = 600000;  // shorter than this is a HUD tap, not a clip
+constexpr float kShortDeleteHoldSec = 0.55f;
+constexpr float kShortMarkHeartHalf = 0.045f;
+constexpr float kShortRedR = 0.92f;
+constexpr float kShortRedG = 0.17f;
+constexpr float kShortRedB = 0.16f;
+
 XrVector3f QuatRotate(const XrQuaternionf& q, const XrVector3f& v) {
     const XrVector3f u{q.x, q.y, q.z};
     const float s = q.w;
@@ -2451,6 +2462,137 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
         }
     }
 
+    /** Native marks a clip: hand start/end to Java; metadata (UID) is resolved off-thread. */
+    bool AddShortViaJni(int64_t startUs, int64_t endUs) {
+        if (!m_options || !m_options->Activity || !m_player) return false;
+        if (endUs - startUs < kShortMinUs) return false;
+        const int64_t durUs = m_player->getDurationUs();
+        JNIEnv* env = GetJniEnv();
+        if (!env) return false;
+        jclass cls = env->GetObjectClass(m_options->Activity);
+        if (!cls) return false;
+        if (!m_addShortMid) m_addShortMid = env->GetMethodID(cls, "addShort", "(JJJ)V");
+        if (!m_addShortMid) {
+            env->DeleteLocalRef(cls);
+            return false;
+        }
+        env->CallVoidMethod(m_options->Activity, m_addShortMid, (jlong)startUs, (jlong)endUs, (jlong)durUs);
+        if (env->ExceptionCheck()) {
+            env->ExceptionClear();
+            env->DeleteLocalRef(cls);
+            return false;
+        }
+        env->DeleteLocalRef(cls);
+        Log::Write(Log::Level::Info, Fmt("short marked [%lld,%lld] dur=%lld", (long long)startUs,
+                                         (long long)endUs, (long long)durUs));
+        return true;
+    }
+
+    bool DeleteShortViaJni(int64_t startUs) {
+        if (!m_options || !m_options->Activity) return false;
+        JNIEnv* env = GetJniEnv();
+        if (!env) return false;
+        jclass cls = env->GetObjectClass(m_options->Activity);
+        if (!cls) return false;
+        if (!m_deleteShortAtMid) m_deleteShortAtMid = env->GetMethodID(cls, "deleteShortAt", "(J)Z");
+        if (!m_deleteShortAtMid) {
+            env->DeleteLocalRef(cls);
+            return false;
+        }
+        jboolean ok = env->CallBooleanMethod(m_options->Activity, m_deleteShortAtMid, (jlong)startUs);
+        if (env->ExceptionCheck()) {
+            env->ExceptionClear();
+            env->DeleteLocalRef(cls);
+            return false;
+        }
+        env->DeleteLocalRef(cls);
+        return ok == JNI_TRUE;
+    }
+
+    /** Refresh the red clip ranges from Java (throttled; force after add/delete). */
+    void RefreshHudShorts(bool force = false) {
+        const auto now = std::chrono::steady_clock::now();
+        if (!force && now < m_hudShortsRefreshAt) return;
+        m_hudShortsRefreshAt = now + std::chrono::milliseconds(400);
+        if (m_photoMode || !m_player) {
+            m_hudShorts.clear();
+            return;
+        }
+        if (!m_options || !m_options->Activity) return;
+        JNIEnv* env = GetJniEnv();
+        if (!env) return;
+        jclass cls = env->GetObjectClass(m_options->Activity);
+        if (!cls) return;
+        if (!m_getShortsForHudMid) {
+            m_getShortsForHudMid = env->GetMethodID(cls, "getShortsForHud", "()[J");
+        }
+        if (!m_getShortsForHudMid) {
+            env->DeleteLocalRef(cls);
+            return;
+        }
+        jlongArray arr = (jlongArray)env->CallObjectMethod(m_options->Activity, m_getShortsForHudMid);
+        if (env->ExceptionCheck()) {
+            env->ExceptionClear();
+            arr = nullptr;
+        }
+        m_hudShorts.clear();
+        if (arr) {
+            const jsize n = env->GetArrayLength(arr);
+            if (n >= 2) {
+                std::vector<jlong> vals((size_t)n);
+                env->GetLongArrayRegion(arr, 0, n, vals.data());
+                if (env->ExceptionCheck()) {
+                    env->ExceptionClear();
+                } else {
+                    for (jsize i = 0; i + 1 < n; i += 2) {
+                        if (vals[(size_t)i + 1] > vals[(size_t)i]) {
+                            m_hudShorts.emplace_back((int64_t)vals[(size_t)i], (int64_t)vals[(size_t)i + 1]);
+                        }
+                    }
+                }
+            }
+            env->DeleteLocalRef(arr);
+        }
+        env->DeleteLocalRef(cls);
+    }
+
+    int FindHudShortIndexAt(float t, int64_t durUs) const {
+        if (durUs <= 0) return -1;
+        const float tt = std::max(0.f, std::min(1.f, t));
+        for (size_t i = 0; i < m_hudShorts.size(); i++) {
+            const float a = (float)((double)m_hudShorts[i].first / (double)durUs);
+            const float b = (float)((double)m_hudShorts[i].second / (double)durUs);
+            if (tt >= a - 0.002f && tt <= b + 0.002f) return (int)i;
+        }
+        return -1;
+    }
+
+    void OpenShortDeleteConfirmDialog(int64_t startUs) {
+        m_deleteConfirmText = FetchHudString("getHudShortDeleteConfirmText", "()Ljava/lang/String;",
+                                             m_getHudShortDeleteConfirmTextMid);
+        if (m_deleteConfirmText.empty()) m_deleteConfirmText = "Delete this short? This cannot be undone.";
+        m_deleteConfirmTitle = FetchHudString("getHudShortDeleteTitle", "()Ljava/lang/String;",
+                                              m_getHudShortDeleteTitleMid);
+        if (m_deleteConfirmTitle.empty()) m_deleteConfirmTitle = "Delete short";
+        m_deleteCancelLabel =
+            FetchHudString("getHudCancelLabel", "()Ljava/lang/String;", m_getHudCancelLabelMid);
+        if (m_deleteCancelLabel.empty()) m_deleteCancelLabel = "Cancel";
+        m_deleteConfirmActionLabel =
+            FetchHudString("getHudDeleteLabel", "()Ljava/lang/String;", m_getHudDeleteLabelMid);
+        if (m_deleteConfirmActionLabel.empty()) m_deleteConfirmActionLabel = "Delete";
+        m_shortDeleteConfirm = true;
+        m_shortDeleteStartUs = startUs;
+        m_deleteConfirmOpen = true;
+        m_moreMenuOpen = false;
+        m_volumeSliderOpen = false;
+        m_hudHoverDelete = false;
+        m_hudHoverDeleteYes = false;
+        m_hudHoverDeleteNo = false;
+        m_deleteConfirmMsgKey.clear();
+        ShowPlaybackHud();
+        Log::Write(Log::Level::Info, Fmt("short delete confirm open at %lld us", (long long)startUs));
+    }
+
     void OpenDeleteConfirmDialog() {
         std::string msg = FetchHudString("getHudDeleteConfirmText", "()Ljava/lang/String;",
                                          m_getHudDeleteConfirmTextMid);
@@ -2463,9 +2605,12 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
         m_deleteConfirmTitle =
             FetchHudString("getHudDeleteLabel", "()Ljava/lang/String;", m_getHudDeleteLabelMid);
         if (m_deleteConfirmTitle.empty()) m_deleteConfirmTitle = "Delete";
+        m_deleteConfirmActionLabel = m_deleteConfirmTitle;
         m_deleteCancelLabel =
             FetchHudString("getHudCancelLabel", "()Ljava/lang/String;", m_getHudCancelLabelMid);
         if (m_deleteCancelLabel.empty()) m_deleteCancelLabel = "Cancel";
+        m_shortDeleteConfirm = false;
+        m_shortDeleteStartUs = -1;
         m_deleteConfirmOpen = true;
         m_moreMenuOpen = false;
         m_volumeSliderOpen = false;
@@ -2479,6 +2624,8 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
 
     void CloseDeleteConfirmDialog() {
         m_deleteConfirmOpen = false;
+        m_shortDeleteConfirm = false;
+        m_shortDeleteStartUs = -1;
         m_hudHoverDeleteYes = false;
         m_hudHoverDeleteNo = false;
         m_deleteConfirmText.clear();
@@ -2831,21 +2978,28 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
         DrawDeleteConfirmButton(layerView, hudMvp, kHudDialogCancelL, kHudDialogCancelR, m_hudHoverDeleteNo, 0.16f,
                                 0.16f, 0.20f, m_deleteCancelLabel, ps);
         DrawDeleteConfirmButton(layerView, hudMvp, kHudDialogDeleteL, kHudDialogDeleteR, m_hudHoverDeleteYes, 0.62f,
-                                0.16f, 0.14f, m_deleteConfirmTitle, ps);
+                                0.16f, 0.14f,
+                                m_deleteConfirmActionLabel.empty() ? m_deleteConfirmTitle : m_deleteConfirmActionLabel,
+                                ps);
+    }
+
+    /** Place the transport strip 1.5 m in front of the current view. */
+    void RepositionHud() {
+        const XrVector3f fwd = QuatRotate(m_lastViewPose.orientation, XrVector3f{0.f, 0.f, -1.f});
+        const XrVector3f pos = m_lastViewPose.position;
+        const XrVector3f hudPos = {pos.x + fwd.x * 1.5f, pos.y + fwd.y * 1.5f, pos.z + fwd.z * 1.5f};
+        const XrVector3f scale = {1.5f, 1.5f, 1.0f};
+        m_hudPose.position = hudPos;
+        m_hudPose.orientation = m_lastViewPose.orientation;
+        XrMatrix4x4f_CreateTranslationRotationScale(&m_hudModelMatrix, &hudPos, &m_lastViewPose.orientation, &scale);
+        m_hudMatrixValid = true;
     }
 
     void ShowPlaybackHud(float seconds = kHudShowSeconds, bool forceOverride = false) {
         // Also place when matrix is missing: photo favorite toast sets favUntil *before*
         // this call, so IsPlaybackHudVisible() is already true and used to skip placement.
         if (!IsPlaybackHudVisible() || !m_hudMatrixValid) {
-            XrVector3f fwd = QuatRotate(m_lastViewPose.orientation, XrVector3f{0.f, 0.f, -1.f});
-            XrVector3f pos = m_lastViewPose.position;
-            XrVector3f hudPos = {pos.x + fwd.x * 1.5f, pos.y + fwd.y * 1.5f, pos.z + fwd.z * 1.5f};
-            XrVector3f scale = {1.5f, 1.5f, 1.0f};
-            m_hudPose.position = hudPos;
-            m_hudPose.orientation = m_lastViewPose.orientation;
-            XrMatrix4x4f_CreateTranslationRotationScale(&m_hudModelMatrix, &hudPos, &m_lastViewPose.orientation, &scale);
-            m_hudMatrixValid = true;
+            RepositionHud();
         }
         auto newTime = std::chrono::steady_clock::now() + std::chrono::milliseconds((int)(seconds * 1000.f));
         if (forceOverride || newTime > m_hudVisibleUntil) {
@@ -2870,6 +3024,9 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
     // Thumbstick scrub: tiny head-locked bar, not the transport HUD.
     bool IsScrubHintVisible() const {
         if (m_photoMode || !m_player) return false;
+        // Hold-to-mark also uses the small bar instead of the full transport HUD:
+        // the user is recording a range, not aiming at buttons.
+        if (m_shortMarking) return true;
         if (m_seekingHand >= 0) return true;
         return std::chrono::steady_clock::now() < m_scrubHintUntil;
     }
@@ -3015,6 +3172,39 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
         DrawMoreMenu(layerView, hudMvp, btnB, btnT);
     }
 
+    /**
+     * Pulsing red heart at the lower right while a hold-to-mark gesture is recording.
+     * The outer echo is drawn first so the solid heart stays crisp. It is head-locked
+     * every frame (not tied to the fixed HUD pose) so it never leaves the view if the
+     * user looks around during a long mark.
+     */
+    void DrawShortMarkIndicator(const XrCompositionLayerProjectionView& layerView, const XrMatrix4x4f& vp) {
+        if (!m_shortMarking) return;
+        const auto now = std::chrono::steady_clock::now();
+        const float t = std::chrono::duration<float>(now - m_shortMarkStartTime).count();
+        const float pulse = 0.82f + 0.28f * (0.5f + 0.5f * std::sin(t * 10.f));
+        const float hw = kShortMarkHeartHalf * pulse;
+        const float hh = kShortMarkHeartHalf * pulse;
+
+        const XrVector3f fwd = QuatRotate(m_lastViewPose.orientation, XrVector3f{0.f, 0.f, -1.f});
+        const XrVector3f right = QuatRotate(m_lastViewPose.orientation, XrVector3f{1.f, 0.f, 0.f});
+        const XrVector3f down = QuatRotate(m_lastViewPose.orientation, XrVector3f{0.f, -1.f, 0.f});
+        const XrVector3f eye = m_lastViewPose.position;
+        const XrVector3f pos = {
+            eye.x + fwd.x * 1.0f + right.x * 0.42f + down.x * 0.48f,
+            eye.y + fwd.y * 1.0f + right.y * 0.42f + down.y * 0.48f,
+            eye.z + fwd.z * 1.0f + right.z * 0.42f + down.z * 0.48f};
+        const XrVector3f scale = {1.f, 1.f, 1.f};
+        XrMatrix4x4f model;
+        XrMatrix4x4f_CreateTranslationRotationScale(&model, &pos, &m_lastViewPose.orientation, &scale);
+        XrMatrix4x4f mvp;
+        XrMatrix4x4f_Multiply(&mvp, &vp, &model);
+
+        DrawUIElement(layerView, mvp, -hw * 1.7f, hw * 1.7f, -hh * 1.7f, hh * 1.7f, kShortRedR, kShortRedG, kShortRedB,
+                      0.18f, 6, 0, 1);
+        DrawUIElement(layerView, mvp, -hw, hw, -hh, hh, kShortRedR + 0.05f, 0.14f, 0.14f, 1.0f, 6, 0, 1);
+    }
+
     void DrawPlaybackHud(const XrCompositionLayerProjectionView& layerView, const XrMatrix4x4f& vp) {
         if (!IsPlaybackHudVisible() || !m_hudMatrixValid) return;
 
@@ -3024,6 +3214,9 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
         // Favorite toast works in both video and still-photo browse.
         DrawFavoriteToast(layerView, hudMvp);
         DrawPlaybackHudControls(layerView, hudMvp);
+        // Hold-to-mark feedback: head-locked lower-right heart; the full transport HUD
+        // is replaced by the small scrub-style bar (see DrawScrubHint) while marking.
+        DrawShortMarkIndicator(layerView, vp);
         // Modal delete prompt goes last so it covers the strip and the overflow menu.
         DrawDeleteConfirmDialog(layerView, hudMvp);
     }
@@ -3034,6 +3227,7 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
             return;
         }
         if (!m_player) return;
+        RefreshHudShorts();
         // Stick scrub uses the small hint instead of this bar and the transport buttons.
         if (IsScrubHintVisible()) return;
 
@@ -3063,6 +3257,29 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
                 DrawUIElement(layerView, hudMvp, kHudProgressL, fillR, pB, pT, 1.0f, 0.8f, 0.2f, 0.9f, 0);
             } else {
                 DrawUIElement(layerView, hudMvp, kHudProgressL, fillR, pB, pT, 0.85f, 0.85f, 0.9f, 0.9f, 0);
+            }
+        }
+        // Curated clip ranges in red, plus the range currently being marked.
+        if (dur > 0) {
+            const float span = kHudProgressR - kHudProgressL;
+            for (const auto& r : m_hudShorts) {
+                float a = (float)((double)r.first / (double)dur);
+                float b = (float)((double)r.second / (double)dur);
+                a = std::max(0.f, std::min(1.f, a));
+                b = std::max(0.f, std::min(1.f, b));
+                if (b <= a + 0.0005f) continue;
+                DrawUIElement(layerView, hudMvp, kHudProgressL + span * a, kHudProgressL + span * b, pB, pT,
+                              kShortRedR, kShortRedG, kShortRedB, 0.96f, 0);
+            }
+            if (m_shortMarking && m_shortMarkCurrentUs > m_shortMarkStartUs) {
+                float a = (float)((double)m_shortMarkStartUs / (double)dur);
+                float b = (float)((double)m_shortMarkCurrentUs / (double)dur);
+                a = std::max(0.f, std::min(1.f, a));
+                b = std::max(0.f, std::min(1.f, b));
+                if (b > a + 0.0005f) {
+                    DrawUIElement(layerView, hudMvp, kHudProgressL + span * a, kHudProgressL + span * b, pB, pT,
+                                  kShortRedR, kShortRedG, kShortRedB, 0.75f, 0);
+                }
             }
         }
         // Hover / aim highlight on progress
@@ -3180,15 +3397,18 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
     void DrawScrubHint(const XrCompositionLayerProjectionView& layerView, const XrMatrix4x4f& vp) {
         if (!IsScrubHintVisible()) return;
 
+        const bool marking = m_shortMarking;
         const int64_t dur = m_player->getDurationUs();
-        const int64_t pos = m_pendingSeekTargetUs >= 0 ? m_pendingSeekTargetUs : m_scrubHintPosUs;
+        const int64_t pos = marking
+            ? (m_shortMarkCurrentUs >= 0 ? m_shortMarkCurrentUs : m_player->getPositionUs())
+            : (m_pendingSeekTargetUs >= 0 ? m_pendingSeekTargetUs : m_scrubHintPosUs);
         float progress = 0.f;
         if (dur > 0 && pos >= 0) {
             progress = std::max(0.f, std::min(1.f, (float)((double)pos / (double)dur)));
         }
 
         float hintAlpha = 1.f;
-        if (m_seekingHand < 0) {
+        if (!marking && m_seekingHand < 0) {
             const float left = std::chrono::duration<float>(m_scrubHintUntil - std::chrono::steady_clock::now()).count();
             if (left < 0.4f) hintAlpha = std::max(0.f, left / 0.4f);
         }
@@ -3253,6 +3473,30 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
         const float fillR = barL + barW * progress;
         if (fillR > barL + 0.004f) {
             DrawUIElement(layerView, mvp, barL, fillR, -barH * 0.5f, barH * 0.5f, 1.f, 1.f, 1.f, fillA, 0);
+        }
+        // Same red clip ranges as the full HUD: during hold-to-mark this small bar is
+        // the only progress display, so it must show which parts are curated shorts.
+        if (dur > 0) {
+            const float redA = (overlay ? 0.96f : 0.90f) * hintAlpha;
+            for (const auto& r : m_hudShorts) {
+                float a = (float)((double)r.first / (double)dur);
+                float b = (float)((double)r.second / (double)dur);
+                a = std::max(0.f, std::min(1.f, a));
+                b = std::max(0.f, std::min(1.f, b));
+                if (b <= a + 0.0005f) continue;
+                DrawUIElement(layerView, mvp, barL + barW * a, barL + barW * b, -barH * 0.5f, barH * 0.5f,
+                              kShortRedR, kShortRedG, kShortRedB, redA, 0);
+            }
+            if (marking && m_shortMarkCurrentUs > m_shortMarkStartUs) {
+                float a = (float)((double)m_shortMarkStartUs / (double)dur);
+                float b = (float)((double)m_shortMarkCurrentUs / (double)dur);
+                a = std::max(0.f, std::min(1.f, a));
+                b = std::max(0.f, std::min(1.f, b));
+                if (b > a + 0.0005f) {
+                    DrawUIElement(layerView, mvp, barL + barW * a, barL + barW * b, -barH * 0.5f, barH * 0.5f,
+                                  kShortRedR, kShortRedG, kShortRedB, redA * 0.80f, 0);
+                }
+            }
         }
         if (!DrawHudText(layerView, mvp, HudTextClock(secDur, timeFmt == 1), px, right + textW, 0.f, textH, 2,
                          1.f, 1.f, 1.f, textA)) {
@@ -3898,10 +4142,68 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
         return (outX >= -1.0f && outX <= 1.0f && outY >= -1.0f && outY <= 1.0f);
     }
 
-    void SetPlayer(CPlayer* player) override { m_player = player; }
+    void SetPlayer(CPlayer* player) override {
+        m_player = player;
+        m_hudShorts.clear();
+        m_hudShortsRefreshAt = {};
+        m_shortMarking = false;
+        m_shortMarkHand = -1;
+        m_shortMarkStartUs = -1;
+        m_shortMarkCurrentUs = -1;
+        m_shortDeleteConfirm = false;
+        m_shortDeleteStartUs = -1;
+        m_shortPlaybackEndUs = -1;
+        // Shorts page passes a clip end with the start override; read it once here.
+        if (player && m_options && m_options->Activity) {
+            if (JNIEnv* env = GetJniEnv()) {
+                jclass cls = env->GetObjectClass(m_options->Activity);
+                if (cls) {
+                    if (!m_getPlaybackEndUsMid) {
+                        m_getPlaybackEndUsMid = env->GetMethodID(cls, "getPlaybackEndUs", "()J");
+                    }
+                    if (m_getPlaybackEndUsMid) {
+                        jlong end = env->CallLongMethod(m_options->Activity, m_getPlaybackEndUsMid);
+                        if (env->ExceptionCheck()) {
+                            env->ExceptionClear();
+                        } else if (end > 0) {
+                            m_shortPlaybackEndUs = (int64_t)end;
+                            // A clip that ends exactly at EOS would be looped by the player
+                            // before this check sees it; stop a frame earlier instead.
+                            const int64_t dur = player->getDurationUs();
+                            if (dur > 200000 && m_shortPlaybackEndUs >= dur) {
+                                m_shortPlaybackEndUs = dur - 100000;
+                            }
+                        }
+                    }
+                    env->DeleteLocalRef(cls);
+                }
+            }
+        }
+        for (int i = 0; i < 2; i++) {
+            m_markHoldActive[i] = false;
+            m_markHoldArmed[i] = false;
+            m_markHoldStartUs[i] = -1;
+            m_handOverControl[i] = false;
+            m_progressPressMode[i] = 0;
+            m_progressPressShortStart[i] = -1;
+            m_progressPressLongFired[i] = false;
+            m_pendingEmptyClick[i] = false;
+        }
+    }
     void SetPhotoMode(bool photo) override {
         m_photoMode = photo;
         m_moreMenuOpen = false;
+        m_shortMarking = false;
+        m_hudShorts.clear();
+        m_hudShortsRefreshAt = {};
+        m_shortPlaybackEndUs = -1;
+        for (int i = 0; i < 2; i++) {
+            m_markHoldActive[i] = false;
+            m_markHoldArmed[i] = false;
+            m_progressPressMode[i] = 0;
+            m_progressPressShortStart[i] = -1;
+            m_progressPressLongFired[i] = false;
+        }
         if (!photo) {
             m_stillReady = false;
             m_photoStickLatched = false;
@@ -3943,9 +4245,25 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
         limitedExpand = m_limitedExpand;
     }
 
+    /** Shorts page playback: pause once the selected clip's end is reached. */
+    void TickShortPlaybackEnd() {
+        if (m_shortPlaybackEndUs <= 0 || !m_player || m_photoMode) return;
+        const int64_t pos = m_player->getPositionUs();
+        if (pos < m_shortPlaybackEndUs) return;
+        const int64_t endUs = m_shortPlaybackEndUs;
+        m_shortPlaybackEndUs = -1;
+        m_player->seekToUs(endUs);
+        if (!m_player->isPaused()) m_player->togglePause();
+        ShowPlaybackHud(5.0f);
+        Log::Write(Log::Level::Info,
+                   Fmt("short playback reached end %lld us (pos %lld)", (long long)endUs, (long long)pos));
+    }
+
     void UpdateHudInteraction(const XrPosef& viewPose, const XrFovf& fov, const XrPosef* aimPose, const bool* aimValid,
                               int aimCount) override {
         m_lastViewPose = viewPose;
+        TickShortPlaybackEnd();
+        const auto now = std::chrono::steady_clock::now();
         m_hudHoverProgress = false;
         m_hudHoverPlayPause = false;
         m_hudHoverPrev = false;
@@ -3957,6 +4275,8 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
         m_hudHoverDeleteYes = false;
         m_hudHoverDeleteNo = false;
         m_volumeSliderHot = false;
+        m_handOverControl[0] = false;
+        m_handOverControl[1] = false;
         if (!IsPlaybackHudVisible()) {
             m_volumeSliderOpen = false;
             m_moreMenuOpen = false;
@@ -4031,12 +4351,20 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
                 } else if (hitDelete) {
                     m_hudHoverDeleteYes = true;
                     if (pressedNow) {
+                        const bool shortMode = m_shortDeleteConfirm;
+                        const int64_t shortStartUs = m_shortDeleteStartUs;
                         CloseDeleteConfirmDialog();
-                        RunDeleteCurrentMedia();
+                        if (shortMode) {
+                            DeleteShortViaJni(shortStartUs);
+                            RefreshHudShorts(true);
+                        } else {
+                            RunDeleteCurrentMedia();
+                        }
                         ShowPlaybackHud();
                         pressedNow = false;
                     }
                 }
+                if (i < 2) m_handOverControl[i] = handHit;
                 if (handPressed && handHit) anyHitByPresser = true;
                 continue;
             }
@@ -4123,7 +4451,7 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
                 const float t = (hy - sB) / (sT - sB);
                 m_volumeSliderHot = true;
                 m_hudHoverVolumeT = std::max(0.f, std::min(1.f, t));
-                if (pressedNow || handHeld) {
+                if (!m_shortMarking && (pressedNow || handHeld)) {
                     const float v = m_hudHoverVolumeT;
                     SetVolumeViaJni(v);
                     ShowPlaybackHud();
@@ -4181,7 +4509,35 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
                 const float t = (hx - kHudProgressL) / (kHudProgressR - kHudProgressL);
                 m_hudHoverProgress = true;
                 m_hudHoverT = std::max(0.f, std::min(1.f, t));
-                if (pressedNow || handHeld) {
+                const int64_t durUs = (!m_photoMode && m_player) ? m_player->getDurationUs() : 0;
+                // A press that lands on a saved (red) clip is held back: a short tap still
+                // seeks, a long press opens the delete prompt for that clip.
+                const int shortIdx = m_photoMode ? -1 : FindHudShortIndexAt(m_hudHoverT, durUs);
+                if (pressedNow && !m_photoMode) {
+                    m_progressPressMode[i] = shortIdx >= 0 ? 1 : 2;
+                    m_progressPressT[i] = m_hudHoverT;
+                    m_progressPressAt[i] = now;
+                    m_progressPressShortStart[i] = shortIdx >= 0 ? m_hudShorts[(size_t)shortIdx].first : -1;
+                    m_progressPressLongFired[i] = false;
+                }
+                if (!m_photoMode && m_progressPressMode[i] == 1) {
+                    const int idxNow = FindHudShortIndexAt(m_hudHoverT, durUs);
+                    const bool sameShort = idxNow >= 0 &&
+                        m_hudShorts[(size_t)idxNow].first == m_progressPressShortStart[i];
+                    const bool steady = sameShort && std::fabs(m_hudHoverT - m_progressPressT[i]) < 0.02f;
+                    if (!steady) {
+                        // Dragged along the bar: switch to normal scrubbing, do not delete.
+                        m_progressPressMode[i] = 2;
+                    } else if (handHeld && !m_progressPressLongFired[i] &&
+                               std::chrono::duration<float>(now - m_progressPressAt[i]).count() >=
+                                   kShortDeleteHoldSec) {
+                        m_progressPressLongFired[i] = true;
+                        OpenShortDeleteConfirmDialog(m_progressPressShortStart[i]);
+                        ShowPlaybackHud();
+                        pressedNow = false;
+                    }
+                }
+                if (m_progressPressMode[i] != 1 && !m_shortMarking && (pressedNow || handHeld)) {
                     if (m_photoMode) {
                         if (m_photoCount > 0) {
                             int target = 0;
@@ -4190,7 +4546,6 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
                             }
                             if (target < 0) target = 0;
                             if (target >= m_photoCount) target = m_photoCount - 1;
-                            auto now = std::chrono::steady_clock::now();
                             const bool movedEnough = m_lastPhotoSeekIndex < 0 || target != m_lastPhotoSeekIndex;
                             const bool cooledDown = !m_lastProgressSeekTimeValid ||
                                 std::chrono::duration<float>(now - m_lastProgressSeekTime).count() > 0.18f;
@@ -4205,16 +4560,15 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
                             }
                         }
                     } else {
-                        const int64_t dur = m_player->getDurationUs();
-                        if (dur > 0) {
-                            const int64_t targetUs = (int64_t)((double)dur * (double)m_hudHoverT);
-                            auto now = std::chrono::steady_clock::now();
+                        if (durUs > 0) {
+                            const int64_t targetUs = (int64_t)((double)durUs * (double)m_hudHoverT);
                             const int64_t deltaUs = targetUs - m_lastProgressSeekUs;
                             const bool movedEnough = m_lastProgressSeekUs < 0 ||
                                 deltaUs > 200000 || deltaUs < -200000;  // 0.2s
                             const bool cooledDown = !m_lastProgressSeekTimeValid ||
                                 std::chrono::duration<float>(now - m_lastProgressSeekTime).count() > 0.12f;
                             if (pressedNow || (movedEnough && cooledDown)) {
+                                m_shortPlaybackEndUs = -1;  // user took over scrubbing
                                 m_player->seekToUs(targetUs);
                                 m_lastProgressSeekUs = targetUs;
                                 m_lastProgressSeekTime = now;
@@ -4228,6 +4582,7 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
                 }
             }
 
+            if (i < 2) m_handOverControl[i] = handHit;
             if (handPressed && handHit) anyHitByPresser = true;
         }
 
@@ -4242,8 +4597,10 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
                 m_moreMenuOpen = false;
                 ShowPlaybackHud();
             } else {
-                HidePlaybackHud();
-                m_hudClosedByClick = true;
+                // Defer "tap empty space closes the HUD" until release: holding the same
+                // squeeze is the hold-to-mark gesture and needs the HUD on screen.
+                if (pressed[0]) m_pendingEmptyClick[0] = true;
+                if (pressed[1]) m_pendingEmptyClick[1] = true;
             }
         }
         // Drop photo scrub preview when the trigger leaves the bar.
@@ -4258,6 +4615,25 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
         Log::Write(Log::Level::Error,
                    Fmt("color mode=%d %s limited=%d exp=%.3f con=%.3f gamma=%.3f sat=%.3f", mode, kNames[mode],
                        m_limitedExpand ? 1 : 0, m_exposure, m_contrast, m_gamma, m_saturation));
+    }
+
+    /**
+     * Trigger release over the progress bar. A press on a red clip was held back while
+     * waiting for a long press; if it was just a tap, treat it as the usual seek.
+     */
+    void FinishProgressPress(int hand) {
+        if (hand < 0 || hand > 1) return;
+        if (m_progressPressMode[hand] == 1 && !m_progressPressLongFired[hand] &&
+            m_progressPressShortStart[hand] >= 0 && m_player && !m_photoMode) {
+            const int64_t dur = m_player->getDurationUs();
+            if (dur > 0) {
+                m_shortPlaybackEndUs = -1;  // tapping the bar ends "play just this clip"
+                m_player->seekToUs((int64_t)((double)dur * (double)m_progressPressT[hand]));
+            }
+        }
+        m_progressPressMode[hand] = 0;
+        m_progressPressShortStart[hand] = -1;
+        m_progressPressLongFired[hand] = false;
     }
 
     void SetInputAction(int hand /*0-left, 1-right*/, controllerInputAction &input) override {
@@ -4283,6 +4659,7 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
                     m_squeezeActive[hand] = true;
                     m_squeezeHudUpAtSqueeze[hand] = hudUpBeforeSqueeze;
                     m_squeezeHadPress[hand] = false;
+                    m_pendingEmptyClick[hand] = false;
                     m_hudClosedByClick = false;
                 }
                 m_triggerHeldThisFrame[hand] = true;
@@ -4291,11 +4668,21 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
             } else if (input.triggerValue < 0.45f) {
                 if (m_squeezeActive[hand]) {
                     m_squeezeActive[hand] = false;
+                    FinishProgressPress(hand);
+                    const bool emptyClick = m_pendingEmptyClick[hand];
+                    m_pendingEmptyClick[hand] = false;
+                    const bool wasMarking =
+                        m_markHoldArmed[hand] && m_shortMarking && m_shortMarkHand == hand;
                     // Restart the full window on release, so the time the HUD stays up no
                     // longer depends on how long the trigger happened to be held. A click on
-                    // empty space that closed the HUD keeps it closed.
-                    if (m_squeezeHadPress[hand] && !m_hudClosedByClick) {
+                    // empty space hides it now — unless that hold was a mark gesture.
+                    if (m_squeezeHadPress[hand] && !m_hudClosedByClick && (!emptyClick || wasMarking)) {
                         ShowPlaybackHud();
+                    }
+                    // Keep the HUD up while either hand is still recording a clip.
+                    if (emptyClick && !m_shortMarking) {
+                        HidePlaybackHud();
+                        m_hudClosedByClick = true;
                     }
                     m_squeezeHadPress[hand] = false;
                 }
@@ -4324,6 +4711,63 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
                     ShowPlaybackHud();
                     if (hudWasVisible) {
                         m_triggerPressedPending[hand] = true;
+                    }
+                }
+            }
+
+            // Hold-to-mark: a steady squeeze (not aiming at a HUD control, not scrubbing)
+            // records a clip from the press position until release. A red pulsing heart
+            // appears while recording; short clips are discarded on release.
+            if (!m_photoMode && m_player) {
+                if (input.triggerValue > 0.70f) {
+                    if (!m_markHoldActive[hand]) {
+                        m_markHoldActive[hand] = true;
+                        m_markHoldArmed[hand] = false;
+                        m_markHoldBegan[hand] = now;
+                        m_markHoldStartUs[hand] = m_player->getPositionUs();
+                    }
+                    const bool allowed = !m_deleteConfirmOpen && !m_shortMarking &&
+                        m_progressPressMode[hand] == 0 && m_seekingHand != hand && !m_handOverControl[hand] &&
+                        !m_player->isPaused();
+                    if (!m_markHoldArmed[hand] && allowed &&
+                        std::chrono::duration<float>(now - m_markHoldBegan[hand]).count() >=
+                            kShortMarkHoldSec) {
+                        m_markHoldArmed[hand] = true;
+                        m_shortMarking = true;
+                        m_shortMarkHand = hand;
+                        m_shortMarkStartUs = m_markHoldStartUs[hand];
+                        m_shortMarkCurrentUs = m_player->getPositionUs();
+                        m_shortMarkStartTime = now;
+                        // The empty-space click may have hidden the HUD for this squeeze;
+                        // marking brings it back so the red bar and heart are visible.
+                        m_hudClosedByClick = false;
+                        ShowPlaybackHud();
+                        Log::Write(Log::Level::Info,
+                                   Fmt("short mark start hand=%d at %lld us", hand,
+                                       (long long)m_shortMarkStartUs));
+                    }
+                    if (m_shortMarking && m_shortMarkHand == hand) {
+                        m_shortMarkCurrentUs = m_player->getPositionUs();
+                    }
+                } else if (input.triggerValue < 0.45f) {
+                    if (m_markHoldActive[hand]) {
+                        m_markHoldActive[hand] = false;
+                        const bool armed = m_markHoldArmed[hand];
+                        m_markHoldArmed[hand] = false;
+                        if (armed && m_shortMarking && m_shortMarkHand == hand) {
+                            const int64_t endUs = m_player->getPositionUs();
+                            const int64_t startUs = m_shortMarkStartUs;
+                            m_shortMarking = false;
+                            m_shortMarkHand = -1;
+                            m_shortMarkCurrentUs = -1;
+                            AddShortViaJni(startUs, endUs);
+                            RefreshHudShorts(true);
+                            // The strip stayed up in state while hidden by the mini bar;
+                            // re-place it in front of where the user is looking now.
+                            RepositionHud();
+                            ShowPlaybackHud();
+                        }
+                        m_shortMarkStartUs = -1;
                     }
                 }
             }
@@ -4382,6 +4826,7 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
             if (m_seekingHand == -1) {
                 m_seekingHand = hand;
                 m_seekContinuous = false;
+                m_shortPlaybackEndUs = -1;  // user took over with the stick
                 m_seekDeflectStart = now;
                 m_pendingSeekTargetUs = m_player->getPositionUs();
                 m_pendingSeekTargetUs += (input.x > 0.f ? 1 : -1) * kSeekStepUs;
@@ -4498,7 +4943,35 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
     bool m_hudHoverDeleteNo{false};
     std::string m_deleteConfirmText;
     std::string m_deleteConfirmTitle;
+    std::string m_deleteConfirmActionLabel;
     std::string m_deleteCancelLabel;
+    // Shorts: a red progress range can be long-pressed to delete one clip.
+    bool m_shortDeleteConfirm{false};
+    int64_t m_shortDeleteStartUs{-1};
+    std::vector<std::pair<int64_t, int64_t>> m_hudShorts;
+    std::chrono::steady_clock::time_point m_hudShortsRefreshAt{};
+    bool m_shortMarking{false};
+    int m_shortMarkHand{-1};
+    int64_t m_shortMarkStartUs{-1};
+    int64_t m_shortMarkCurrentUs{-1};
+    /** Shorts page: pause once this media time is reached (-1 when not a clip). */
+    int64_t m_shortPlaybackEndUs{-1};
+    std::chrono::steady_clock::time_point m_shortMarkStartTime{};
+    bool m_markHoldActive[2]{false, false};
+    bool m_markHoldArmed[2]{false, false};
+    std::chrono::steady_clock::time_point m_markHoldBegan[2]{};
+    int64_t m_markHoldStartUs[2]{-1, -1};
+    // Per hand: the ray is poised over a clickable HUD control (suppresses hold-to-mark).
+    bool m_handOverControl[2]{false, false};
+    // Empty-space click is applied on release: if the same squeeze turns into a
+    // hold-to-mark gesture, the HUD must stay up instead of vanishing at the press.
+    bool m_pendingEmptyClick[2]{false, false};
+    // Trigger press on the progress bar: 0 none, 1 waiting for long-press delete, 2 scrub.
+    int m_progressPressMode[2]{0, 0};
+    float m_progressPressT[2]{0.f, 0.f};
+    std::chrono::steady_clock::time_point m_progressPressAt[2]{};
+    int64_t m_progressPressShortStart[2]{-1, -1};
+    bool m_progressPressLongFired[2]{false, false};
     GLuint m_deleteConfirmMsgTex{0};
     int m_deleteConfirmMsgW{0};
     int m_deleteConfirmMsgH{0};
@@ -4564,6 +5037,12 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
     jmethodID m_bufIsBufferingMid{nullptr};
     jmethodID m_bufSpeedMid{nullptr};
     jmethodID m_toggleFavoriteMid{nullptr};
+    jmethodID m_getShortsForHudMid{nullptr};
+    jmethodID m_addShortMid{nullptr};
+    jmethodID m_deleteShortAtMid{nullptr};
+    jmethodID m_getHudShortDeleteTitleMid{nullptr};
+    jmethodID m_getHudShortDeleteConfirmTextMid{nullptr};
+    jmethodID m_getPlaybackEndUsMid{nullptr};
     jmethodID m_hasPrevMid{nullptr};
     jmethodID m_hasNextMid{nullptr};
     jmethodID m_requestPlayAdjacentMid{nullptr};

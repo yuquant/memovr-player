@@ -26,6 +26,8 @@ import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -53,6 +55,18 @@ public class VrActivity extends NativeActivity {
     public static String videoMode = "190-FISHEYE";
     /** Still photo browse (SBS ERP or flat 2D by aspect) instead of a video decoder. */
     public static boolean photoMode = false;
+    /**
+     * When set (≥0) the next playback starts at this media time instead of the saved
+     * resume point. Used by the Shorts page to jump to a clip's opening frame.
+     * Consumed by {@link #getResumePositionUs()} once.
+     */
+    public static volatile long pendingStartPositionUs = -1L;
+    /**
+     * When set (≥0) playback pauses at this media time. Set together with
+     * {@link #pendingStartPositionUs} when the Shorts page opens one clip, so the
+     * user watches that range instead of the whole video.
+     */
+    public static volatile long pendingEndPositionUs = -1L;
 
     /** Current-folder .osv playlist (browse order). Set by Launcher before VR. */
     public static final List<BrowserEntry> playQueue = new ArrayList<>();
@@ -93,6 +107,9 @@ public class VrActivity extends NativeActivity {
 
     /** Headset media volume; the HUD slider drives this instead of an in-app gain. */
     private AudioManager mAudioManager;
+
+    /** Serializes short-clip metadata writes (UID hashing may touch SMB). */
+    private final ExecutorService mShortIo = Executors.newSingleThreadExecutor();
 
     private final Object stabGate = new Object();
     private OsvStabIo stabIo;
@@ -184,6 +201,8 @@ public class VrActivity extends NativeActivity {
                 }
             }, "osv-smb-rel").start();
         }
+        // Let queued clip saves finish; they hold no Activity references.
+        mShortIo.shutdown();
         super.onDestroy();
     }
 
@@ -384,6 +403,13 @@ public class VrActivity extends NativeActivity {
      * Near end of file returns 0 so the next open restarts.
      */
     public long getResumePositionUs() {
+        // Shorts page: start exactly at the clip's opening frame (consume once).
+        long forced = pendingStartPositionUs;
+        if (forced >= 0L) {
+            pendingStartPositionUs = -1L;
+            Log.i(TAG, "start at clip " + forced + "us key=" + videoKey);
+            return forced;
+        }
         VideoPrefs.State s = VideoPrefs.load(this, videoKey);
         if (s == null || s.positionUs <= 0) return -1L;
         if (s.durationUs > 0) {
@@ -522,6 +548,61 @@ public class VrActivity extends NativeActivity {
 
     public boolean isFavorite() {
         return VideoPrefs.isFavorite(this, videoKey);
+    }
+
+    /**
+     * Native finished a "hold trigger to mark" gesture. Metadata (UID hashing, SMB read,
+     * JSON) is written on a worker thread; the HUD picks the new clip up on its next poll.
+     */
+    public void addShort(long startUs, long endUs, long durUs) {
+        final String key = videoKey;
+        if (key == null || key.isEmpty()) return;
+        final android.content.Context app = getApplicationContext();
+        try {
+            mShortIo.execute(() -> {
+                try {
+                    String uid = ShortsStore.uidForPrefsKey(app, key);
+                    if (uid == null || uid.isEmpty()) {
+                        Log.w(TAG, "short: no uid for " + key);
+                        return;
+                    }
+                    boolean ok = ShortsStore.addShort(app, key, uid, startUs, endUs, durUs);
+                    Log.i(TAG, "short " + (ok ? "saved" : "too short") + " [" + startUs + ","
+                            + endUs + "] key=" + key + " uid=" + uid);
+                } catch (Exception e) {
+                    Log.w(TAG, "short save failed: " + e.getMessage());
+                }
+            });
+        } catch (Exception e) {
+            Log.w(TAG, "short executor: " + e.getMessage());
+        }
+    }
+
+    /** Shorts page: media time where this clip playback should pause (-1 = no limit). */
+    public long getPlaybackEndUs() {
+        return pendingEndPositionUs;
+    }
+
+    /** Start/end pairs for the HUD progress bar (microseconds). Empty when none. */
+    public long[] getShortsForHud() {
+        return ShortsStore.shortsForPrefsKey(this, videoKey);
+    }
+
+    /** HUD long-press on a red range → confirm → delete that clip. */
+    public boolean deleteShortAt(long startUs) {
+        boolean ok = ShortsStore.deleteShort(this, videoKey, startUs);
+        Log.i(TAG, "short delete " + (ok ? "ok" : "miss") + " start=" + startUs + " key=" + videoKey);
+        return ok;
+    }
+
+    /** Localized title for the in-VR "delete short" prompt. */
+    public String getHudShortDeleteTitle() {
+        return AppLang.of(this).hudShortDeleteTitle();
+    }
+
+    /** Localized body for the in-VR "delete short" prompt. */
+    public String getHudShortDeleteConfirmText() {
+        return AppLang.of(this).hudShortDeleteConfirm();
     }
 
     public boolean hasPrevVideo() {

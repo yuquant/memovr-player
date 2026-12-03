@@ -75,6 +75,10 @@ public final class AppLang {
         return zh ? "我的收藏" : "Favorites";
     }
 
+    public String navShorts() {
+        return zh ? "精选片段" : "Shorts";
+    }
+
     public String navSettings() {
         return zh ? "设置" : "Settings";
     }
@@ -163,6 +167,58 @@ public final class AppLang {
         return zh ? "平滑叠化" : "Crossfade";
     }
 
+    public String rebuildIndex() {
+        return zh ? "重建视频索引" : "Rebuild video index";
+    }
+
+    public String rebuildIndexHint() {
+        return zh
+                ? "视频移动或改名后，扫描已登录的 SMB 目录，让精选片段重新找到原视频"
+                : "After moving/renaming videos, scan logged-in SMB shares so shorts find their source again";
+    }
+
+    public String rebuildIndexButton() {
+        return zh ? "重建索引" : "Rebuild";
+    }
+
+    public String rebuildIndexConfirm() {
+        return zh
+                ? "将扫描所有已登录 SMB 主机上的视频文件（读取前 128K 计算 UID），可能需要一些时间。现在开始？"
+                : "This scans video files on every logged-in SMB host (reads the first 128 KiB for the UID) and can take a while. Start now?";
+    }
+
+    public String rebuildIndexRunning() {
+        return zh ? "正在重建索引…" : "Rebuilding index…";
+    }
+
+    public String rebuildIndexProgress(int scanned, int updated) {
+        if (zh) {
+            return String.format(java.util.Locale.CHINA, "正在重建索引：已扫描 %d 个视频，更新 %d 条", scanned, updated);
+        }
+        return String.format(java.util.Locale.US, "Rebuilding index: %d videos scanned, %d updated", scanned, updated);
+    }
+
+    public String rebuildIndexNoHosts() {
+        return zh
+                ? "没有已登录的 SMB 主机。请先在 SMB 页登录一次。"
+                : "No logged-in SMB hosts. Connect once on the SMB page first.";
+    }
+
+    public String rebuildIndexDone(int scanned, int updated, int missing) {
+        if (zh) {
+            return String.format(java.util.Locale.CHINA,
+                    "索引重建完成。\n扫描视频：%d\n更新精选片段记录：%d\n仍未找到：%d",
+                    scanned, updated, missing);
+        }
+        return String.format(java.util.Locale.US,
+                "Index rebuild finished.\nVideos scanned: %d\nShort records updated: %d\nStill missing: %d",
+                scanned, updated, missing);
+    }
+
+    public String rebuildIndexFailed(String detail) {
+        return zh ? ("重建索引失败：" + detail) : ("Index rebuild failed: " + detail);
+    }
+
     public String exitTitle() {
         return zh ? "退出应用" : "Exit";
     }
@@ -217,6 +273,47 @@ public final class AppLang {
 
     public String atFavorites() {
         return zh ? "已在我的收藏" : "Already in Favorites";
+    }
+
+    public String shortsTitle() {
+        return zh ? "精选片段" : "Shorts";
+    }
+
+    public String loadingShorts() {
+        return zh ? "正在加载精选片段…" : "Loading shorts…";
+    }
+
+    public String shortsCount(int n) {
+        if (zh) {
+            return String.format(java.util.Locale.CHINA, "%d 个精选片段", n);
+        }
+        return String.format(java.util.Locale.US, "%d short(s)", n);
+    }
+
+    public String emptyShorts() {
+        return zh
+                ? "还没有精选片段。播放视频时按住扳机即可标记。"
+                : "No shorts yet. Hold the trigger while a video plays to mark one.";
+    }
+
+    public String shortMissing() {
+        return zh
+                ? "原视频未找到，请在设置中重建索引。"
+                : "Source video not found; rebuild the index in Settings.";
+    }
+
+    public String shortDeleted() {
+        return zh ? "已删除精选片段" : "Short deleted";
+    }
+
+    public String hudShortDeleteTitle() {
+        return zh ? "删除精选片段" : "Delete short";
+    }
+
+    public String hudShortDeleteConfirm() {
+        return zh
+                ? "确定删除这段精选片段？此操作不可恢复。"
+                : "Delete this short? This cannot be undone.";
     }
 
     public String atStorageRoot() {

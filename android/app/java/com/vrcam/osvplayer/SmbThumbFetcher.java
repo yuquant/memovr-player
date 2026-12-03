@@ -27,10 +27,21 @@ final class SmbThumbFetcher {
     private SmbThumbFetcher() {}
 
     static Bitmap fetch(Context context, BrowserEntry entry, SmbPlayCache playCache) {
+        return fetch(context, entry, playCache, -1L);
+    }
+
+    /**
+     * SMB thumb, or one frame at {@code timeUs} (short cover). {@code timeUs < 0}
+     * keeps the regular 30/50/80% pick.
+     */
+    static Bitmap fetch(Context context, BrowserEntry entry, SmbPlayCache playCache, long timeUs) {
         if (entry == null || entry.isDir()) return null;
         if (entry.isPhoto()) return fetchStill(context, entry);
         if (playCache != null && playCache.isReady(entry)) {
-            return ThumbnailCache.extractFile(playCache.resolve(entry).getAbsolutePath());
+            String cached = playCache.resolve(entry).getAbsolutePath();
+            return timeUs >= 0L
+                    ? ThumbnailCache.extractVideoAtFile(cached, timeUs)
+                    : ThumbnailCache.extractFile(cached);
         }
         if (!SmbRepository.get().isConnected()) {
             Log.w(TAG, "skip video thumb: SMB not connected");
@@ -43,7 +54,7 @@ final class SmbThumbFetcher {
                 Log.e(TAG, "thumb gate timeout " + entry.name);
                 return null;
             }
-            return fetchVideo(entry);
+            return fetchVideo(entry, timeUs);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             Log.w(TAG, "thumb interrupted " + entry.name);
@@ -53,7 +64,7 @@ final class SmbThumbFetcher {
         }
     }
 
-    private static Bitmap fetchVideo(BrowserEntry entry) {
+    private static Bitmap fetchVideo(BrowserEntry entry, long timeUs) {
         LocalRangeProxy.ContentSource src = null;
         try {
             src = SmbRepository.get().openContentSource(entry.path);
@@ -90,9 +101,11 @@ final class SmbThumbFetcher {
                 }
             };
 
-            Bitmap b = ThumbnailCache.extractMediaDataSource(ds);
+            Bitmap b = timeUs >= 0L
+                    ? ThumbnailCache.extractVideoAtMediaDataSource(ds, timeUs)
+                    : ThumbnailCache.extractMediaDataSource(ds);
             if (b == null) {
-                Log.e(TAG, "no frame " + entry.name + " size=" + fileSize);
+                Log.e(TAG, "no frame " + entry.name + " size=" + fileSize + " t=" + timeUs);
             } else {
                 Log.i(TAG, "ok " + entry.name + " " + b.getWidth() + "x" + b.getHeight());
             }
