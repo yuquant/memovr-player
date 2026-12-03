@@ -789,6 +789,23 @@ public class VrActivity extends NativeActivity {
     }
 
     /**
+     * File name of the media currently on screen, for the HUD title above the progress
+     * bar. Prefers the playlist entry (its name is always the bare file name, also for
+     * SMB and content URIs) and falls back to the basename of {@link #videoPath} when
+     * playback was opened directly from a system file browser.
+     */
+    public String getHudMediaTitle() {
+        final BrowserEntry entry = currentQueueEntry();
+        String name = entry != null ? entry.name : null;
+        if (name == null || name.isEmpty()) {
+            final String path = videoPath != null ? videoPath : "";
+            final int cut = Math.max(path.lastIndexOf('/'), path.lastIndexOf('\\'));
+            name = cut >= 0 ? path.substring(cut + 1) : path;
+        }
+        return name != null ? name : "";
+    }
+
+    /**
      * Rasterize white text for the VR HUD (e.g. Delete / 删除).
      * @param textPx approximate pixel height of the glyphs
      * @param whOut length-2; filled with width, height
@@ -851,6 +868,51 @@ public class VrActivity extends NativeActivity {
         try {
             Canvas canvas = new Canvas(bmp);
             canvas.drawText(text, pad, pad - fm.ascent, paint);
+            ByteBuffer buf = ByteBuffer.allocateDirect(w * h * 4);
+            bmp.copyPixelsToBuffer(buf);
+            buf.rewind();
+            whOut[0] = w;
+            whOut[1] = h;
+            return buf;
+        } finally {
+            bmp.recycle();
+        }
+    }
+
+    /**
+     * Rasterize the one-line HUD title (current file name) for the transport strip.
+     *
+     * <p>Android's ellipsizer shortens the name to {@code maxWidthPx} (CJK and word
+     * boundaries included), so a long camera / SMB name cannot run off the HUD plate.
+     * The returned bitmap is tight around the glyphs, letting native center it. Regular
+     * weight (not the bold used by the time codes) keeps the title from dominating the
+     * transport strip.
+     *
+     * @param textPx font size in pixels
+     * @param maxWidthPx widest allowed line box in pixels
+     * @param whOut length-2; filled with width, height
+     */
+    public ByteBuffer makeHudTitleRgba(String text, int textPx, int maxWidthPx, int[] whOut) {
+        if (text == null || text.isEmpty() || whOut == null || whOut.length < 2) return null;
+        final int px = Math.max(12, Math.min(textPx, 192));
+        final int maxW = Math.max(48, maxWidthPx);
+        TextPaint paint = new TextPaint(Paint.ANTI_ALIAS_FLAG);
+        paint.setColor(0xFFFFFFFF);
+        paint.setTextSize(px);
+        // Regular weight: the title is secondary information above the transport strip.
+        paint.setTypeface(Typeface.DEFAULT);
+        paint.setTextAlign(Paint.Align.LEFT);
+        Paint.FontMetrics fm = paint.getFontMetrics();
+        int pad = Math.max(1, px / 16);
+        CharSequence fitted = TextUtils.ellipsize(text, paint, Math.max(1, maxW - pad * 2),
+                TextUtils.TruncateAt.END);
+        int tw = (int) Math.ceil(paint.measureText(fitted, 0, fitted.length()));
+        int w = Math.max(1, tw + pad * 2);
+        int h = Math.max(1, (int) Math.ceil(fm.descent - fm.ascent) + pad * 2);
+        Bitmap bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
+        try {
+            Canvas canvas = new Canvas(bmp);
+            canvas.drawText(fitted, 0, fitted.length(), pad, pad - fm.ascent, paint);
             ByteBuffer buf = ByteBuffer.allocateDirect(w * h * 4);
             bmp.copyPixelsToBuffer(buf);
             buf.rewind();

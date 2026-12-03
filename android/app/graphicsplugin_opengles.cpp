@@ -80,6 +80,17 @@ constexpr float kHudBackdropGrayG = 0.14f;
 constexpr float kHudBackdropGrayB = 0.16f;
 constexpr float kHudBackdropAlpha = 0.62f;
 
+// Current file name centered above the progress bar. The string is rasterized as one
+// line by Java and ellipsized to kHudTitleMaxW, so a long camera / SMB name can never
+// spill past the plate. kHudTitleLineH is the font line box in HUD local units:
+// ascent+descent ≈ 1.17 em and the cap height behind kHudTitleGlyphH is ≈ 0.71 em.
+// The plate grows upward by one title row so the text keeps its backing.
+constexpr float kHudTitleGlyphH = 0.024f;
+constexpr float kHudTitleLineH = 0.043f;
+constexpr float kHudTitleGap = 0.009f;
+constexpr float kHudTitlePadT = 0.012f;
+constexpr float kHudTitleMaxW = 1.12f;
+
 // In-VR delete confirmation. HUD overflow → Delete used to unlink immediately (and,
 // for videos, leave VR before the user could change their mind). It now opens this
 // modal panel with the same wording as the browser's delete dialog: a title, the
@@ -2494,6 +2505,12 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
         jclass cls = env->GetObjectClass(m_options->Activity);
         if (!cls) return std::string();
         if (!cached) cached = env->GetMethodID(cls, method, signature);
+        // Missing method leaves a pending NoSuchMethodError; clear it so the next JNI
+        // call cannot abort the process (the caller just sees an empty string).
+        if (env->ExceptionCheck()) {
+            env->ExceptionClear();
+            cached = nullptr;
+        }
         if (!cached) {
             env->DeleteLocalRef(cls);
             return std::string();
@@ -2834,13 +2851,24 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
         return std::string(buf);
     }
 
-    /** Cached RGBA texture for `text` rasterized at `px`. 0 when unavailable. */
-    GLuint AcquireHudTextTexture(const std::string& text, int px, int& outW, int& outH) {
+    /**
+     * Cached RGBA texture for `text` rasterized at `px`. 0 when unavailable.
+     * `maxWidthPx` > 0 selects the single-line title rasterizer, which ellipsizes the
+     * string to that width; the plain text rasterizer would return an arbitrarily wide
+     * strip and a long file name would run off the HUD.
+     */
+    GLuint AcquireHudTextTexture(const std::string& text, int px, int& outW, int& outH,
+                                 int maxWidthPx = 0) {
         outW = 0;
         outH = 0;
         if (text.empty() || px <= 0) return 0;
-        char prefix[16];
-        snprintf(prefix, sizeof(prefix), "%d|", px);
+        const bool title = maxWidthPx > 0;
+        char prefix[64];
+        if (title) {
+            snprintf(prefix, sizeof(prefix), "t|%d|%d|", px, maxWidthPx);
+        } else {
+            snprintf(prefix, sizeof(prefix), "%d|", px);
+        }
         const std::string key = std::string(prefix) + text;
         const uint64_t tick = ++m_hudTextTick;
         for (auto& e : m_hudTextCache) {
@@ -2856,18 +2884,32 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
         if (!env) return 0;
         jclass cls = env->GetObjectClass(m_options->Activity);
         if (!cls) return 0;
-        if (!m_makeHudTextMid) {
-            m_makeHudTextMid =
-                env->GetMethodID(cls, "makeHudTextRgba", "(Ljava/lang/String;I[I)Ljava/nio/ByteBuffer;");
+        jmethodID& mid = title ? m_makeHudTitleMid : m_makeHudTextMid;
+        if (!mid) {
+            mid = title
+                      ? env->GetMethodID(cls, "makeHudTitleRgba",
+                                         "(Ljava/lang/String;II[I)Ljava/nio/ByteBuffer;")
+                      : env->GetMethodID(cls, "makeHudTextRgba",
+                                         "(Ljava/lang/String;I[I)Ljava/nio/ByteBuffer;");
         }
-        if (!m_makeHudTextMid) {
+        // A missing method leaves a pending NoSuchMethodError; clear it here instead of
+        // letting the next JNI call (or the VM on teardown) abort the process.
+        if (env->ExceptionCheck()) {
+            env->ExceptionClear();
+            env->DeleteLocalRef(cls);
+            return 0;
+        }
+        if (!mid) {
             env->DeleteLocalRef(cls);
             return 0;
         }
         jstring jtext = env->NewStringUTF(text.c_str());
         jintArray jwh = env->NewIntArray(2);
-        jobject jbuf = (jtext && jwh) ? env->CallObjectMethod(m_options->Activity, m_makeHudTextMid, jtext, (jint)px, jwh)
-                                      : nullptr;
+        jobject jbuf = nullptr;
+        if (jtext && jwh) {
+            jbuf = title ? env->CallObjectMethod(m_options->Activity, mid, jtext, (jint)px, (jint)maxWidthPx, jwh)
+                         : env->CallObjectMethod(m_options->Activity, mid, jtext, (jint)px, jwh);
+        }
         if (env->ExceptionCheck()) env->ExceptionClear();
         if (jtext) env->DeleteLocalRef(jtext);
 
@@ -2950,6 +2992,51 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
         const float bottom = anchorY - quadH * 0.5f;
         DrawUIElement(layerView, mvp, left, left + quadW, bottom, bottom + quadH, r, g, b, a, 12, 0, 0, tex);
         return true;
+    }
+
+    /**
+     * Cache the current media title (file name only). Called from the HUD draw path, so
+     * it must stay cheap after the first success; a failed lookup retries at most once a
+     * second instead of once per frame (activity/queue not ready yet).
+     */
+    void RefreshHudTitle(bool force) {
+        if (!force && !m_hudTitle.empty()) return;
+        const auto now = std::chrono::steady_clock::now();
+        if (!force && now < m_hudTitleRetryAt) return;
+        const std::string title =
+            FetchHudString("getHudMediaTitle", "()Ljava/lang/String;", m_getHudMediaTitleMid);
+        if (title.empty()) {
+            // The file changed but Java could not name it (yet): drop the stale name.
+            if (force) m_hudTitle.clear();
+            m_hudTitleRetryAt = now + std::chrono::milliseconds(1000);
+            return;
+        }
+        if (title != m_hudTitle) {
+            m_hudTitle = title;
+            Log::Write(Log::Level::Info, Fmt("hud title: %s", title.c_str()));
+        }
+        m_hudTitleRetryAt = {};
+    }
+
+    /**
+     * One-line file name centered above the progress bar. The Java rasterizer ellipsizes
+     * to kHudTitleMaxW, so the quad never grows past the strip however long the name is.
+     */
+    void DrawHudTitle(const XrCompositionLayerProjectionView& layerView, const XrMatrix4x4f& hudMvp,
+                      const HudPixelScale& ps, float progressT) {
+        if (m_hudTitle.empty() || ps.x <= 0.f || ps.y <= 0.f) return;
+        const int px = HudTextPixelSize(kHudTitleGlyphH, ps.y);
+        if (px <= 0) return;
+        const int maxWidthPx = std::max(64, (int)std::lround(kHudTitleMaxW * ps.x));
+        int tw = 0, th = 0;
+        const GLuint tex = AcquireHudTextTexture(m_hudTitle, px, tw, th, maxWidthPx);
+        if (tex == 0 || tw <= 0 || th <= 0) return;
+        const float quadW = (float)tw / ps.x;
+        const float quadH = (float)th / ps.y;
+        const float cx = (kHudProgressL + kHudProgressR) * 0.5f;
+        const float midY = progressT + kHudTitleGap + kHudTitleLineH * 0.5f;
+        DrawUIElement(layerView, hudMvp, cx - quadW * 0.5f, cx + quadW * 0.5f, midY - quadH * 0.5f,
+                      midY + quadH * 0.5f, 1.f, 1.f, 1.f, 0.94f, 12, 0, 0, tex);
     }
 
     void DrawMoreMenu(const XrCompositionLayerProjectionView& layerView, const XrMatrix4x4f& hudMvp,
@@ -3159,6 +3246,10 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
     void DrawHudBackdrop(const XrCompositionLayerProjectionView& layerView, const XrMatrix4x4f& hudMvp,
                          float progressT, float buttonT) {
         float top = progressT + kHudBackdropPadT;
+        // One extra row for the file name above the progress bar.
+        if (!m_hudTitle.empty()) {
+            top = std::max(top, progressT + kHudTitleGap + kHudTitleLineH + kHudTitlePadT);
+        }
         if (m_volumeSliderOpen) top = std::max(top, buttonT + 0.012f + 0.13f + 0.020f);
         if (m_moreMenuOpen) top = std::max(top, buttonT + 0.018f + 0.070f + 0.020f);
         const float bottom = -0.43f + kHudControlsDy - kHudBackdropPadB;
@@ -3169,6 +3260,13 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
     void DrawPhotoPlaybackHud(const XrCompositionLayerProjectionView& layerView, const XrMatrix4x4f& hudMvp) {
         RefreshPhotoQueueInfo();
         EnsureAdjacentAvailability();
+        // Browsing photos changes the file without restarting the session: refetch the
+        // HUD title whenever the queue index moves.
+        if (m_photoIndex >= 0 && m_photoIndex != m_hudTitlePhotoIndex) {
+            m_hudTitlePhotoIndex = m_photoIndex;
+            RefreshHudTitle(true);
+        }
+        RefreshHudTitle(false);
 
         const int count = m_photoCount;
         const int displayIdx = (m_pendingPhotoSeekIndex >= 0) ? m_pendingPhotoSeekIndex : m_photoIndex;
@@ -3179,11 +3277,13 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
             progress = std::max(0.f, std::min(1.f, (float)displayIdx / (float)(count - 1)));
         }
 
+        const HudPixelScale hudPx = HudPixelScaleFor(layerView, 1.5f, 1.5f);
         const float pB = -0.37f + kHudTransportDy;
         const float pT = -0.35f + kHudTransportDy;
         const float btnB = -0.43f + kHudControlsDy, btnT = -0.38f + kHudControlsDy;
 
         DrawHudBackdrop(layerView, hudMvp, pT, btnT);
+        DrawHudTitle(layerView, hudMvp, hudPx, pT);
 
         DrawUIElement(layerView, hudMvp, kHudProgressL, kHudProgressR, pB, pT, 0.08f, 0.08f, 0.1f, 0.7f, 0);
         const float fillR = kHudProgressL + (kHudProgressR - kHudProgressL) * progress;
@@ -3206,7 +3306,6 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
         const int cur = (displayIdx >= 0) ? (displayIdx + 1) : 0;
         const int total = std::max(0, count);
         // Left = current index (1-based), right = folder total — same slots as video times.
-        const HudPixelScale hudPx = HudPixelScaleFor(layerView, 1.5f, 1.5f);
         const float textMidY = (tB + tT) * 0.5f;
         const float glyphH = 0.030f;
         if (!DrawHudText(layerView, hudMvp, std::to_string(cur), hudPx, kHudProgressL, textMidY, glyphH, 0, wR, wG, wB,
@@ -3296,6 +3395,7 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
         }
         if (!m_player) return;
         RefreshHudShorts();
+        RefreshHudTitle(false);
         // Stick scrub uses the small hint instead of this bar and the transport buttons.
         if (IsScrubHintVisible()) return;
 
@@ -3309,12 +3409,14 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
             progress = std::max(0.f, std::min(1.f, (float)((double)pos / (double)dur)));
         }
 
+        const HudPixelScale hudPx = HudPixelScaleFor(layerView, 1.5f, 1.5f);
         const float pB = -0.37f + kHudTransportDy;
         const float pT = -0.35f + kHudTransportDy;
         const float btnB = -0.43f + kHudControlsDy, btnT = -0.38f + kHudControlsDy;
 
         // Translucent plate under the whole strip: keeps white glyphs readable on bright video.
         DrawHudBackdrop(layerView, hudMvp, pT, btnT);
+        DrawHudTitle(layerView, hudMvp, hudPx, pT);
 
         // Progress track + fill
         DrawUIElement(layerView, hudMvp, kHudProgressL, kHudProgressR, pB, pT, 0.08f, 0.08f, 0.1f, 0.7f, 0);
@@ -3369,7 +3471,6 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
         const float wR = 1.0f, wG = 1.0f, wB = 1.0f;
 
         // Left / right time — real font glyphs, rasterized at this eye buffer's pixel size.
-        const HudPixelScale hudPx = HudPixelScaleFor(layerView, 1.5f, 1.5f);
         const float textMidY = (tB + tT) * 0.5f;
         const float glyphH = 0.030f;
         const bool hms = (timeFmt == 1);
@@ -4282,6 +4383,9 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
 
     void SetPlayer(CPlayer* player) override {
         m_player = player;
+        m_hudTitle.clear();
+        m_hudTitlePhotoIndex = -1;
+        m_hudTitleRetryAt = {};
         m_hudShorts.clear();
         m_hudShortsRefreshAt = {};
         m_shortMarking = false;
@@ -4364,6 +4468,9 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
         m_photoMode = photo;
         m_moreMenuOpen = false;
         m_shortMarking = false;
+        m_hudTitle.clear();
+        m_hudTitlePhotoIndex = -1;
+        m_hudTitleRetryAt = {};
         m_hudShorts.clear();
         m_hudShortsRefreshAt = {};
         m_shortPlaybackEndUs = -1;
@@ -5389,6 +5496,13 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
     std::vector<HudTextTexture> m_hudTextCache;
     uint64_t m_hudTextTick{0};
     jmethodID m_makeHudTextMid{nullptr};
+    // HUD title: current file name above the progress bar. Cached for the session;
+    // photo browsing refreshes it whenever the queue index moves.
+    std::string m_hudTitle;
+    int m_hudTitlePhotoIndex{-1};
+    std::chrono::steady_clock::time_point m_hudTitleRetryAt{};
+    jmethodID m_makeHudTitleMid{nullptr};
+    jmethodID m_getHudMediaTitleMid{nullptr};
     jmethodID m_getHudDeleteLabelMid{nullptr};
     jmethodID m_getHudDeleteConfirmTextMid{nullptr};
     jmethodID m_getHudCancelLabelMid{nullptr};

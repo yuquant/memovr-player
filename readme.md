@@ -31,7 +31,6 @@ powershell -ExecutionPolicy Bypass -File .\scripts\release.ps1 -Version 1.29.0 -
 版本号只有一个来源（`android/build.gradle` 的 `def appVersionName`），`versionCode` 自动推导；两个平台共用同一个版本号。流程细节见 `开发环境.md` 与 `git相关命令.md`。
 
 ## TODO
-- 在HUD上显示文件名
 - pico4好像渲染分辨率不对导致不清晰
 - 增加手势，按住扳机向上滑动可以翻下一个视频，上一个视频反之
 - 照片缓存加载似乎没有生效
@@ -53,6 +52,10 @@ powershell -ExecutionPolicy Bypass -File .\scripts\release.ps1 -Version 1.29.0 -
 
 
 ## 版本更新记录
+- 1.31.0
+
+  HUD 进度条上方新增一行文件名：视频播放与照片浏览都显示当前正在看的那个文件的名字，随 HUD 一起出现、一起收起；名字过长时按 HUD 宽度自动省略（Android 的 ellipsize，中英文都处理），不会顶出灰色底板。文件名由 `VrActivity.getHudMediaTitle()` 提供——优先取播放队列里的 `entry.name`（SMB、外部 content URI 也只显示纯文件名），没有队列时回退 `videoPath` 的文件名，native 只缓存不变的名字；照片用摇杆翻页时按 `playQueueIndex` 变化自动重新取，不用退出 VR。灰色底板随之加高一行，音量条 / 删除菜单展开时仍不会露在板外。标题字号比时间码略小、常规字重（不抢进度条），与其它 HUD 数字一样按眼缓冲实际像素栅格化（1 texel = 1 像素），Pico / Quest 换分辨率不会发虚。
+
 - 1.30.2
 
   pico渲染分辨率问题解决，更清晰，摩尔纹消失。
