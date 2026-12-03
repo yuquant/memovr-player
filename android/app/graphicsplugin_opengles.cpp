@@ -141,6 +141,11 @@ constexpr float kShortMarkHeartHalf = 0.045f;
 constexpr float kShortRedR = 0.92f;
 constexpr float kShortRedG = 0.17f;
 constexpr float kShortRedB = 0.16f;
+// Red clip ranges on the progress bars. Half transparent: a long run of clips must
+// not hide the playhead or the track underneath it.
+constexpr float kShortRedAlpha = 0.20f;
+// The range currently being marked is drawn a little lighter than saved clips.
+constexpr float kShortMarkRedAlpha = kShortRedAlpha * 0.80f;
 
 XrVector3f QuatRotate(const XrQuaternionf& q, const XrVector3f& v) {
     const XrVector3f u{q.x, q.y, q.z};
@@ -3439,7 +3444,7 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
                 b = std::max(0.f, std::min(1.f, b));
                 if (b <= a + 0.0005f) continue;
                 DrawUIElement(layerView, hudMvp, kHudProgressL + span * a, kHudProgressL + span * b, pB, pT,
-                              kShortRedR, kShortRedG, kShortRedB, 0.96f, 0);
+                              kShortRedR, kShortRedG, kShortRedB, kShortRedAlpha, 0);
             }
             if (m_shortMarking && m_shortMarkCurrentUs > m_shortMarkStartUs) {
                 float a = (float)((double)m_shortMarkStartUs / (double)dur);
@@ -3448,7 +3453,7 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
                 b = std::max(0.f, std::min(1.f, b));
                 if (b > a + 0.0005f) {
                     DrawUIElement(layerView, hudMvp, kHudProgressL + span * a, kHudProgressL + span * b, pB, pT,
-                                  kShortRedR, kShortRedG, kShortRedB, 0.75f, 0);
+                                  kShortRedR, kShortRedG, kShortRedB, kShortMarkRedAlpha, 0);
                 }
             }
         }
@@ -3659,7 +3664,7 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
         // Same red clip ranges as the full HUD: during hold-to-mark this small bar is
         // the only progress display, so it must show which parts are curated shorts.
         if (dur > 0) {
-            const float redA = (overlay ? 0.96f : 0.90f) * hintAlpha;
+            const float redA = kShortRedAlpha * hintAlpha;
             for (const auto& r : m_hudShorts) {
                 float a = (float)((double)r.first / (double)dur);
                 float b = (float)((double)r.second / (double)dur);
@@ -3676,7 +3681,7 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
                 b = std::max(0.f, std::min(1.f, b));
                 if (b > a + 0.0005f) {
                     DrawUIElement(layerView, mvp, barL + barW * a, barL + barW * b, -barH * 0.5f, barH * 0.5f,
-                                  kShortRedR, kShortRedG, kShortRedB, redA * 0.80f, 0);
+                                  kShortRedR, kShortRedG, kShortRedB, kShortMarkRedAlpha * hintAlpha, 0);
                 }
             }
         }
