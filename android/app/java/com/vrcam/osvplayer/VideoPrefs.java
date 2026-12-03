@@ -304,6 +304,23 @@ public final class VideoPrefs {
         return FI_OFF.equals(loadSlowMoFi(ctx)) ? 0 : 1;
     }
 
+    /**
+     * Playback end behavior, toggled by the HUD (循环 / 连播):
+     * false = loop the current video / Shorts clip, true = auto-play the next one.
+     * Global (not per file), so the HUD button keeps its state across launches.
+     */
+    private static final String KEY_PLAY_AUTO_NEXT = "play_auto_next";
+
+    public static boolean loadPlayAutoNext(Context ctx) {
+        if (ctx == null) return false;
+        return sp(ctx).getBoolean(KEY_PLAY_AUTO_NEXT, false);
+    }
+
+    public static void savePlayAutoNext(Context ctx, boolean autoNext) {
+        if (ctx == null) return;
+        sp(ctx).edit().putBoolean(KEY_PLAY_AUTO_NEXT, autoNext).apply();
+    }
+
     public static void save(Context ctx, String key, State state) {
         if (ctx == null || key == null || key.isEmpty() || state == null) return;
         try {

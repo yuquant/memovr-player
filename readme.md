@@ -31,26 +31,18 @@ powershell -ExecutionPolicy Bypass -File .\scripts\release.ps1 -Version 1.29.0 -
 版本号只有一个来源（`android/build.gradle` 的 `def appVersionName`），`versionCode` 自动推导；两个平台共用同一个版本号。流程细节见 `开发环境.md` 与 `git相关命令.md`。
 
 ## TODO
+- 在HUD上显示文件名
+- pico4好像渲染分辨率不对导致不清晰
 - 增加手势，按住扳机向上滑动可以翻下一个视频，上一个视频反之
-
 - 照片缓存加载似乎没有生效
-
 - 羽化和智能遮罩
-
 - 建议收集
-
 - 增加校准支持
-
 - 增加360视频支持
-
 - 播放osv的时候，画面有时候会出现雪花一样的伪影，并且感觉有时候左右眼局部不同步
-
 - 行走过程中的抖动问题
-
 - 设置osv格式相机类型、qoocam 3 ultra相机类型
-
 - 打赏
-
 - 功能路线图
 
 ## 其他可能功能

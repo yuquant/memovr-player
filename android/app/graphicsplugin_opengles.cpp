@@ -55,6 +55,16 @@ constexpr float kHudMoreVideoR = 0.370f;
 constexpr float kHudMorePhotoL = 0.145f;
 constexpr float kHudMorePhotoR = 0.195f;
 
+// Play-mode toggle on the empty left end of the button row, between the start time
+// ("00:00" ends around -0.42) and the prev button (-0.115). One square button (same
+// size as prev/next) with a repeat glyph: "1" inside = loop the current video/clip,
+// no "1" = auto-play the next one. Tap the button to flip the state.
+constexpr float kHudPlayModeL = -0.400f;
+constexpr float kHudPlayModeR = -0.350f;
+// A normal video counts as finished a moment before its duration so the hand-off to the
+// next file happens before the decoder's own EOS loop snaps the playhead back to 0.
+constexpr int64_t kAutoNextLeadUs = 200000;
+
 // Translucent gray plate behind the transport strip. The HUD glyphs are white, so on a
 // bright video frame (snow, sky, white walls, a document) they were nearly invisible.
 // The plate spans the full strip (times at both ends of the progress bar) and stays
@@ -111,6 +121,9 @@ constexpr float kHudDialogPanelHitPad = 0.020f * kHudDialogScale;
 constexpr float kShortMarkHoldSec = 0.55f;
 constexpr int64_t kShortMinUs = 600000;  // shorter than this is a HUD tap, not a clip
 constexpr float kShortDeleteHoldSec = 0.55f;
+// Clip loop: rewind to the clip start instead of stopping. Ranges shorter than this
+// would seek almost every frame, so they keep the old pause-at-end behavior.
+constexpr int64_t kShortLoopMinRangeUs = 300000;
 constexpr float kShortMarkHeartHalf = 0.045f;
 constexpr float kShortRedR = 0.92f;
 constexpr float kShortRedG = 0.17f;
@@ -154,7 +167,7 @@ static const char* s_uiFragmentShader = R"_(
     uniform vec4 uRect; // L, R, B, T
     uniform float uRadius; // radius
     uniform float uAspect; // screen aspect
-    uniform int uMode; // 0=Rect … 9=Speaker, 10=MoreDots, 11=Trash, 12=LabelTex
+    uniform int uMode; // 0=Rect … 9=Speaker, 10=MoreDots, 11=Trash, 12=LabelTex, 13=Repeat
     // Heart (mode 6): uTimeFmt 1=filled, 0=outline
     uniform int uTimeSec; 
     uniform int uTimeFmt; // 0=MM:SS, 1=HH:MM:SS, 2=plain int / speed
@@ -516,6 +529,42 @@ static const char* s_uiFragmentShader = R"_(
             vec4 t = texture(uUiTex, vec2(uv.x, 1.0 - uv.y));
             if (t.a < 0.05) discard;
             outColor = vec4(uColor.rgb, uColor.a * t.a);
+        } else if (uMode == 13) {
+            // HUD play-mode button: a repeat (loop) glyph drawn as two arrow arcs.
+            // uTimeFmt == 1 adds a "1" in the middle (repeat the current video / clip);
+            // 0 leaves it out (auto-play the next one).
+            float s = max(min(halfSize.x, halfSize.y), 0.001);
+            vec2 q = p / s;                       // square icon space, |q| <= 1 at the rect edge
+            const float pi = 3.14159265;
+            float rc = 0.62;                      // ring radius
+            float st = 0.070;                     // stroke half-thickness
+            float gap = 0.32;                      // opening at each arrow (radians)
+            float r = length(q);
+            float ang = atan(q.y, q.x);
+            float d = 1e3;
+            if (ang > gap && ang < pi - gap) d = abs(r - rc) - st;           // top arc
+            else if (ang < -gap && ang > -(pi - gap)) d = abs(r - rc) - st;  // bottom arc
+            // Chevron arrowheads at the two open ends, both pointing the way the loop turns.
+            vec2 topEnd = rc * vec2(cos(pi - gap), sin(pi - gap));
+            vec2 botEnd = rc * vec2(cos(-gap), sin(-gap));
+            vec2 topDir = vec2(-sin(pi - gap), cos(pi - gap));
+            vec2 botDir = vec2(-sin(-gap), cos(-gap));
+            vec2 topTip = topEnd + topDir * 0.17;
+            vec2 botTip = botEnd + botDir * 0.17;
+            vec2 topN = vec2(-topDir.y, topDir.x);
+            vec2 botN = vec2(-botDir.y, botDir.x);
+            d = min(d, dSeg(q, topTip, topTip - topDir * 0.23 + topN * 0.16) - st);
+            d = min(d, dSeg(q, topTip, topTip - topDir * 0.23 - topN * 0.16) - st);
+            d = min(d, dSeg(q, botTip, botTip - botDir * 0.23 + botN * 0.16) - st);
+            d = min(d, dSeg(q, botTip, botTip - botDir * 0.23 - botN * 0.16) - st);
+            if (uTimeFmt == 1) {
+                d = min(d, dSeg(q, vec2(0.0, -0.30), vec2(0.0, 0.32)) - 0.060);       // stem
+                d = min(d, dSeg(q, vec2(-0.13, 0.175), vec2(0.0, 0.32)) - 0.060);     // flag
+                d = min(d, dSeg(q, vec2(-0.11, -0.30), vec2(0.11, -0.30)) - 0.060);   // base
+            }
+            float alpha = smoothstep(0.035, -0.010, d);
+            if (alpha < 0.01) discard;
+            outColor = vec4(uColor.rgb, uColor.a * alpha);
         }
     }
 )_";
@@ -3335,6 +3384,19 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
         int btnMode = isPaused ? 1 : 2;
         DrawUIElement(layerView, hudMvp, -0.025f, 0.025f, btnB, btnT, wR, wG, wB, 1.0f, btnMode);
 
+        // Play-mode toggle: repeat glyph with a "1" = loop this video / clip; plain
+        // repeat glyph = auto-play the next one. One square button, tap to flip.
+        {
+            const float iconCx = (kHudPlayModeL + kHudPlayModeR) * 0.5f;
+            const float iconHalf = (kHudPlayModeR - kHudPlayModeL) * 0.5f;
+            const float iconCy = (btnB + btnT) * 0.5f;
+            if (m_hudHoverPlayMode) {
+                DrawUIElement(layerView, hudMvp, kHudPlayModeL - 0.010f, kHudPlayModeR + 0.010f,
+                              btnB - 0.008f, btnT + 0.008f, wR, wG, wB, 0.18f, 0);
+            }
+            DrawUIElement(layerView, hudMvp, iconCx - iconHalf, iconCx + iconHalf, iconCy - iconHalf,
+                          iconCy + iconHalf, wR, wG, wB, 0.95f, 13, 0, m_playAutoNext ? 0 : 1);
+        }
         if (m_hudHoverPlayPause) {
             DrawUIElement(layerView, hudMvp, -0.04f, 0.04f, -0.44f + kHudControlsDy, -0.37f + kHudControlsDy, wR, wG, wB, 0.2f, 0);
         }
@@ -3609,6 +3671,63 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
             return false;
         }
         return ok == JNI_TRUE;
+    }
+
+    /**
+     * Shorts feed loop: advance the Java clip index (wrapping) and read the next range.
+     * Returns false when there is no clip queue. When the next clip lives in another
+     * source file, Java has already flagged {@code pendingShortLoopNext} for the
+     * launcher; the caller must then exit playback.
+     */
+    bool AdvanceShortClipViaJni(int64_t& startUs, int64_t& endUs, bool& sameFile) {
+        if (!m_options || !m_options->Activity) return false;
+        JNIEnv* env = GetJniEnv();
+        if (!env) return false;
+        if (!m_advanceShortLoopMid) {
+            jclass cls = env->GetObjectClass(m_options->Activity);
+            if (!cls) return false;
+            m_advanceShortLoopMid = env->GetMethodID(cls, "advanceShortClipForLoop", "()[J");
+            env->DeleteLocalRef(cls);
+            if (!m_advanceShortLoopMid) return false;
+        }
+        jlongArray arr = (jlongArray)env->CallObjectMethod(m_options->Activity, m_advanceShortLoopMid);
+        if (env->ExceptionCheck()) {
+            env->ExceptionClear();
+            return false;
+        }
+        if (!arr) return false;
+        bool ok = false;
+        if (env->GetArrayLength(arr) >= 4) {
+            jlong v[4] = {0, 0, 0, 0};
+            env->GetLongArrayRegion(arr, 0, 4, v);
+            if (env->ExceptionCheck()) {
+                env->ExceptionClear();
+            } else {
+                startUs = (int64_t)v[0];
+                endUs = (int64_t)v[1];
+                sameFile = v[2] != 0;
+                ok = true;
+            }
+        }
+        env->DeleteLocalRef(arr);
+        return ok;
+    }
+
+    /** Persist the HUD 循环 / 连播 toggle through VrActivity (VideoPrefs, global). */
+    void SetPlayAutoNextViaJni(bool autoNext) {
+        if (!m_options || !m_options->Activity) return;
+        JNIEnv* env = GetJniEnv();
+        if (!env) return;
+        if (!m_setPlayAutoNextMid) {
+            jclass cls = env->GetObjectClass(m_options->Activity);
+            if (!cls) return;
+            m_setPlayAutoNextMid = env->GetMethodID(cls, "setPlayAutoNext", "(Z)V");
+            env->DeleteLocalRef(cls);
+            if (!m_setPlayAutoNextMid) return;
+        }
+        env->CallVoidMethod(m_options->Activity, m_setPlayAutoNextMid,
+                            autoNext ? JNI_TRUE : JNI_FALSE);
+        if (env->ExceptionCheck()) env->ExceptionClear();
     }
 
     bool ConsumeExitPlaybackRequest() override {
@@ -4153,7 +4272,11 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
         m_shortDeleteConfirm = false;
         m_shortDeleteStartUs = -1;
         m_shortPlaybackEndUs = -1;
-        // Shorts page passes a clip end with the start override; read it once here.
+        m_shortPlaybackStartUs = -1;
+        m_playAutoNext = false;
+        m_autoNextRequested = false;
+        m_shortRewindPending = false;
+        // Shorts page passes a clip range with the start override; read it once here.
         if (player && m_options && m_options->Activity) {
             if (JNIEnv* env = GetJniEnv()) {
                 jclass cls = env->GetObjectClass(m_options->Activity);
@@ -4175,9 +4298,37 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
                             }
                         }
                     }
+                    if (!m_getPlaybackStartUsMid) {
+                        m_getPlaybackStartUsMid = env->GetMethodID(cls, "getPlaybackStartUs", "()J");
+                    }
+                    if (m_getPlaybackStartUsMid) {
+                        jlong start = env->CallLongMethod(m_options->Activity, m_getPlaybackStartUsMid);
+                        if (env->ExceptionCheck()) {
+                            env->ExceptionClear();
+                        } else if (start >= 0) {
+                            m_shortPlaybackStartUs = (int64_t)start;
+                        }
+                    }
+                    if (!m_getPlayAutoNextMid) {
+                        m_getPlayAutoNextMid = env->GetMethodID(cls, "getPlayAutoNext", "()Z");
+                    }
+                    if (m_getPlayAutoNextMid) {
+                        jboolean autoNext = env->CallBooleanMethod(m_options->Activity, m_getPlayAutoNextMid);
+                        if (env->ExceptionCheck()) {
+                            env->ExceptionClear();
+                        } else {
+                            m_playAutoNext = autoNext == JNI_TRUE;
+                        }
+                    }
                     env->DeleteLocalRef(cls);
                 }
             }
+        }
+        if (m_shortPlaybackEndUs > 0) {
+            Log::Write(Log::Level::Info,
+                       Fmt("short clip range [%lld, %lld] autoNext=%d",
+                           (long long)m_shortPlaybackStartUs, (long long)m_shortPlaybackEndUs,
+                           m_playAutoNext ? 1 : 0));
         }
         for (int i = 0; i < 2; i++) {
             m_markHoldActive[i] = false;
@@ -4197,6 +4348,8 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
         m_hudShorts.clear();
         m_hudShortsRefreshAt = {};
         m_shortPlaybackEndUs = -1;
+        m_shortPlaybackStartUs = -1;
+        m_shortRewindPending = false;
         for (int i = 0; i < 2; i++) {
             m_markHoldActive[i] = false;
             m_markHoldArmed[i] = false;
@@ -4245,13 +4398,69 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
         limitedExpand = m_limitedExpand;
     }
 
-    /** Shorts page playback: pause once the selected clip's end is reached. */
+    /**
+     * Shorts page playback: at the selected clip's end either repeat that clip or step to
+     * the next clip in the Shorts grid (HUD 连播). Both are in-session when
+     * the next clip is in the same file; crossing files exits VR and lets the launcher
+     * reopen the next clip. Ranges too short to loop fall back to pausing at the end.
+     */
     void TickShortPlaybackEnd() {
         if (m_shortPlaybackEndUs <= 0 || !m_player || m_photoMode) return;
         const int64_t pos = m_player->getPositionUs();
+        if (m_shortRewindPending) {
+            if (pos >= m_shortPlaybackEndUs) return;  // rewind has not landed yet
+            m_shortRewindPending = false;
+        }
         if (pos < m_shortPlaybackEndUs) return;
+
+        // 循环: repeat this clip from its own start.
+        if (!m_playAutoNext && m_shortPlaybackStartUs >= 0
+                && m_shortPlaybackEndUs - m_shortPlaybackStartUs >= kShortLoopMinRangeUs) {
+            m_shortRewindPending = true;
+            m_player->seekToUs(m_shortPlaybackStartUs);
+            if (m_player->isPaused()) m_player->togglePause();
+            Log::Write(Log::Level::Info,
+                       Fmt("short loop repeat from %lld us (clip end %lld)",
+                           (long long)m_shortPlaybackStartUs, (long long)m_shortPlaybackEndUs));
+            return;
+        }
+
+        // 连播: advance through the clip list, wrapping after the last one.
+        if (m_playAutoNext) {
+            int64_t nextStart = 0;
+            int64_t nextEnd = 0;
+            bool sameFile = false;
+            // Java skips ranges shorter than its MIN_SHORT_LOOP_US; keep a loose sanity
+            // check so a bad array can never drive an endless rewind.
+            if (AdvanceShortClipViaJni(nextStart, nextEnd, sameFile)
+                    && nextEnd > nextStart) {
+                // The clip index moved: prev/next availability changed.
+                m_adjacentAvailCached = false;
+                if (sameFile) {
+                    m_shortPlaybackStartUs = nextStart;
+                    m_shortPlaybackEndUs = nextEnd;
+                    m_shortRewindPending = true;
+                    m_player->seekToUs(nextStart);
+                    if (m_player->isPaused()) m_player->togglePause();
+                    Log::Write(Log::Level::Info,
+                               Fmt("short loop next clip (same file) [%lld, %lld]",
+                                   (long long)nextStart, (long long)nextEnd));
+                    return;
+                }
+                // Another source file: the launcher reopens the clip Java advanced to.
+                m_shortPlaybackEndUs = -1;
+                m_shortRewindPending = false;
+                m_wantsExitPlayback = true;
+                Log::Write(Log::Level::Info, Fmt("%s",
+                           "short loop next clip (other file), exiting playback"));
+                return;
+            }
+            // No usable next clip: fall through to the old pause-at-end behavior.
+        }
+
         const int64_t endUs = m_shortPlaybackEndUs;
         m_shortPlaybackEndUs = -1;
+        m_shortRewindPending = false;
         m_player->seekToUs(endUs);
         if (!m_player->isPaused()) m_player->togglePause();
         ShowPlaybackHud(5.0f);
@@ -4259,10 +4468,44 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
                    Fmt("short playback reached end %lld us (pos %lld)", (long long)endUs, (long long)pos));
     }
 
+    /**
+     * 连播 mode for whole videos: shortly before EOS, hand playback over to the next file
+     * in the folder queue instead of letting CPlayer loop to 0. Runs every frame, and at
+     * most once per playback ({@link #m_autoNextRequested}). The last file in the folder
+     * keeps looping (there is no next queue entry).
+     */
+    void TickAutoNext() {
+        if (!m_playAutoNext || m_photoMode || !m_player || m_autoNextRequested) return;
+        // Shorts clips have their own end handling (TickShortPlaybackEnd).
+        if (m_shortPlaybackEndUs > 0) return;
+        const int64_t dur = m_player->getDurationUs();
+        if (dur <= kAutoNextLeadUs * 2) return;  // too short to tell "near the end"
+        if (m_player->isPaused()) return;
+        // Never hand off while the user is scrubbing: dragging the bar to the end (or
+        // holding the stick forward) is not "the video finished".
+        if (m_pendingSeekTargetUs >= 0) return;
+        if (m_lastProgressSeekTimeValid &&
+            std::chrono::duration<float>(std::chrono::steady_clock::now() - m_lastProgressSeekTime)
+                    .count() < 2.0f) {
+            return;
+        }
+        const int64_t pos = m_player->getPositionUs();
+        if (pos < dur - kAutoNextLeadUs) return;
+        EnsureAdjacentAvailability();
+        if (!m_hasNextVideo) return;
+        if (RequestPlayAdjacentViaJni(1)) {
+            m_autoNextRequested = true;
+            m_wantsExitPlayback = true;
+            Log::Write(Log::Level::Info,
+                       Fmt("auto-next at EOS pos=%lld dur=%lld", (long long)pos, (long long)dur));
+        }
+    }
+
     void UpdateHudInteraction(const XrPosef& viewPose, const XrFovf& fov, const XrPosef* aimPose, const bool* aimValid,
                               int aimCount) override {
         m_lastViewPose = viewPose;
         TickShortPlaybackEnd();
+        TickAutoNext();
         const auto now = std::chrono::steady_clock::now();
         m_hudHoverProgress = false;
         m_hudHoverPlayPause = false;
@@ -4271,6 +4514,7 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
         m_hudHoverSlow = false;
         m_hudHoverVolume = false;
         m_hudHoverMore = false;
+        m_hudHoverPlayMode = false;
         m_hudHoverDelete = false;
         m_hudHoverDeleteYes = false;
         m_hudHoverDeleteNo = false;
@@ -4376,6 +4620,22 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
             const float btnT = -0.38f + kHudControlsDy;
 
             bool hitTransport = false;
+
+            // Play-mode toggle (repeat-one / repeat), video only, left end of the row.
+            if (!m_photoMode && hx >= kHudPlayModeL - 0.012f && hx <= kHudPlayModeR + 0.012f
+                    && hy >= tB && hy <= (tT + 0.02f)) {
+                hitTransport = true;
+                handHit = true;
+                m_hudHoverPlayMode = true;
+                if (pressedNow) {
+                    m_playAutoNext = !m_playAutoNext;
+                    SetPlayAutoNextViaJni(m_playAutoNext);
+                    Log::Write(Log::Level::Info,
+                               Fmt("HUD play mode -> %s", m_playAutoNext ? "auto-next" : "loop"));
+                    ShowPlaybackHud();
+                    pressedNow = false;
+                }
+            }
 
             // Previous (left of play/pause on video; same slot on photos)
             if (hx >= -0.13f && hx <= -0.055f && hy >= tB && hy <= (tT + 0.02f)) {
@@ -4935,6 +5195,7 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
     bool m_hudHoverSlow{false};
     bool m_hudHoverVolume{false};
     bool m_hudHoverMore{false};
+    bool m_hudHoverPlayMode{false};
     bool m_hudHoverDelete{false};
     bool m_moreMenuOpen{false};
     // HUD delete confirmation (modal panel with browser-dialog wording).
@@ -4954,8 +5215,18 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
     int m_shortMarkHand{-1};
     int64_t m_shortMarkStartUs{-1};
     int64_t m_shortMarkCurrentUs{-1};
-    /** Shorts page: pause once this media time is reached (-1 when not a clip). */
+    /** Shorts page: clip range; at the end see {@link #m_playAutoNext}. */
     int64_t m_shortPlaybackEndUs{-1};
+    int64_t m_shortPlaybackStartUs{-1};
+    /**
+     * HUD 循环 / 连播 toggle (VideoPrefs "play_auto_next", read in SetPlayer):
+     * false = loop the current video / clip, true = auto-play the next one.
+     */
+    bool m_playAutoNext{false};
+    /** One auto-next request per playback, so a failed hand-off cannot retrigger. */
+    bool m_autoNextRequested{false};
+    /** A rewind was issued; wait until the playhead is back inside the range. */
+    bool m_shortRewindPending{false};
     std::chrono::steady_clock::time_point m_shortMarkStartTime{};
     bool m_markHoldActive[2]{false, false};
     bool m_markHoldArmed[2]{false, false};
@@ -5043,6 +5314,10 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
     jmethodID m_getHudShortDeleteTitleMid{nullptr};
     jmethodID m_getHudShortDeleteConfirmTextMid{nullptr};
     jmethodID m_getPlaybackEndUsMid{nullptr};
+    jmethodID m_getPlaybackStartUsMid{nullptr};
+    jmethodID m_advanceShortLoopMid{nullptr};
+    jmethodID m_getPlayAutoNextMid{nullptr};
+    jmethodID m_setPlayAutoNextMid{nullptr};
     jmethodID m_hasPrevMid{nullptr};
     jmethodID m_hasNextMid{nullptr};
     jmethodID m_requestPlayAdjacentMid{nullptr};

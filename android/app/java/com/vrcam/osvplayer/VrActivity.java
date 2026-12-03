@@ -61,21 +61,58 @@ public class VrActivity extends NativeActivity {
      * Consumed by {@link #getResumePositionUs()} once.
      */
     public static volatile long pendingStartPositionUs = -1L;
-    /**
-     * When set (≥0) playback pauses at this media time. Set together with
-     * {@link #pendingStartPositionUs} when the Shorts page opens one clip, so the
-     * user watches that range instead of the whole video.
-     */
-    public static volatile long pendingEndPositionUs = -1L;
 
     /** Current-folder .osv playlist (browse order). Set by Launcher before VR. */
     public static final List<BrowserEntry> playQueue = new ArrayList<>();
     public static int playQueueIndex = -1;
+
+    /**
+     * One Shorts-page clip: the source video plus the media range it plays.
+     * {@link #uid} keeps cover-cache keys stable, {@link #host} remembers the SMB
+     * server so a later reconnect can find the file again.
+     */
+    public static final class ShortClip {
+        public final String uid;
+        public final BrowserEntry entry;
+        public final long startUs;
+        public final long endUs;
+        public final String host;
+
+        public ShortClip(String uid, BrowserEntry entry, long startUs, long endUs, String host) {
+            this.uid = uid != null ? uid : "";
+            this.entry = entry;
+            this.startUs = startUs;
+            this.endUs = endUs;
+            this.host = host != null ? host : "";
+        }
+    }
+
+    /**
+     * Shorts-page clip queue in grid order, set only when playback was opened from the
+     * Shorts page. While it is active the HUD prev/next buttons walk the clips
+     * ({@link #shortsQueueIndex} ± 1) instead of the folder the source file lives in.
+     */
+    public static final List<ShortClip> shortsQueue = new ArrayList<>();
+    /** Written from the VR (GL) thread by feed-loop advance, read by the launcher. */
+    public static volatile int shortsQueueIndex = -1;
+    /**
+     * True from the moment a Shorts clip is opened until a normal (folder / external)
+     * playback replaces it. Deliberately independent of {@link #shortsQueue} contents:
+     * if the queue were ever emptied by accident, the HUD prev/next buttons must merely
+     * go disabled — never fall through to the source file's folder queue.
+     */
+    public static volatile boolean shortsPlayback = false;
     /**
      * Non-zero after HUD prev/next: Launcher should play queue[index + delta].
      * Written from VR thread / UI; consumed on launcher resume.
      */
     public static final AtomicInteger pendingPlayDelta = new AtomicInteger(0);
+    /**
+     * Feed-loop hand-off: native reached the end of a clip and the next clip lives in
+     * another file, so playback must exit and the launcher should reopen
+     * {@code shortsQueue[shortsQueueIndex]} (the index was already advanced).
+     */
+    public static final AtomicBoolean pendingShortLoopNext = new AtomicBoolean(false);
     /**
      * After HUD delete of a video (or last photo): Launcher should open
      * {@link #playQueue}[{@link #playQueueIndex}] if the queue is non-empty.
@@ -578,9 +615,79 @@ public class VrActivity extends NativeActivity {
         }
     }
 
-    /** Shorts page: media time where this clip playback should pause (-1 = no limit). */
+    /**
+     * Clips shorter than this cannot be looped sanely (same value as native
+     * {@code kShortLoopMinRangeUs}); they are skipped by the feed loop.
+     */
+    private static final long MIN_SHORT_LOOP_US = 300_000L;
+
+    /** The Shorts clip being played, or null for normal (folder / external) playback. */
+    private static ShortClip currentShortClip() {
+        if (!isShortPlayback() || shortsQueueIndex < 0 || shortsQueueIndex >= shortsQueue.size()) {
+            return null;
+        }
+        return shortsQueue.get(shortsQueueIndex);
+    }
+
+    /** Shorts page: media time where this clip playback should stop (-1 = no clip). */
     public long getPlaybackEndUs() {
-        return pendingEndPositionUs;
+        ShortClip c = currentShortClip();
+        return c != null ? c.endUs : -1L;
+    }
+
+    /** Shorts page: media time where this clip starts (-1 = no clip / normal playback). */
+    public long getPlaybackStartUs() {
+        ShortClip c = currentShortClip();
+        return c != null ? c.startUs : -1L;
+    }
+
+    /** HUD 循环 / 连播 toggle: true = auto-play the next item at the end. */
+    public boolean getPlayAutoNext() {
+        return VideoPrefs.loadPlayAutoNext(this);
+    }
+
+    /** Persist the HUD toggle state (native keeps its own copy for the next frames). */
+    public void setPlayAutoNext(boolean autoNext) {
+        VideoPrefs.savePlayAutoNext(this, autoNext);
+        Log.i(TAG, "playAutoNext=" + autoNext);
+    }
+
+    /**
+     * Feed loop: step to the next Shorts clip, wrapping after the last one.
+     *
+     * <p>Called from native when a clip reaches its end. Returns
+     * {@code {startUs, endUs, sameSourceFile ? 1 : 0, index}}; null when no clip queue is
+     * active or every remaining clip is too short to loop. The index is advanced here
+     * (never before the caller can use it), and clips shorter than
+     * {@link #MIN_SHORT_LOOP_US} are skipped so a stunted range can never leave the
+     * HUD index pointing at a clip that is not playing.
+     * <p>Same file → the caller seeks inside the running player (no VR restart).
+     * Another file → {@link #pendingShortLoopNext} asks the launcher to open the index
+     * this method already advanced to.
+     */
+    public long[] advanceShortClipForLoop() {
+        if (!isShortPlayback() || shortsQueue.isEmpty()) return null;
+        final ShortClip prev = currentShortClip();
+        final int count = shortsQueue.size();
+        for (int step = 1; step <= count; step++) {
+            final int next = (shortsQueueIndex + step) % count;
+            final ShortClip clip = shortsQueue.get(next);
+            if (clip == null || clip.endUs - clip.startUs < MIN_SHORT_LOOP_US) continue;
+            shortsQueueIndex = next;
+            final boolean sameFile = prev != null && sameSourceFile(prev.entry, clip.entry);
+            if (!sameFile) pendingShortLoopNext.set(true);
+            Log.i(TAG, "short loop -> " + next + "/" + count
+                    + (sameFile ? " sameFile" : " nextFile")
+                    + " [" + clip.startUs + "," + clip.endUs + "] " + clip.entry.name);
+            return new long[]{clip.startUs, clip.endUs, sameFile ? 1L : 0L, next};
+        }
+        return null;
+    }
+
+    private static boolean sameSourceFile(BrowserEntry a, BrowserEntry b) {
+        if (a == null || b == null) return false;
+        return a.smb == b.smb && a.size == b.size
+                && a.path != null && a.path.equals(b.path);
     }
 
     /** Start/end pairs for the HUD progress bar (microseconds). Empty when none. */
@@ -605,11 +712,41 @@ public class VrActivity extends NativeActivity {
         return AppLang.of(this).hudShortDeleteConfirm();
     }
 
+    /** True while the current playback is one clip from the Shorts page. */
+    public static boolean isShortPlayback() {
+        return shortsPlayback;
+    }
+
+    /**
+     * Install (or clear, with {@code null} / an out-of-range index) the Shorts-page queue.
+     * Callers may pass {@link #shortsQueue} itself (HUD prev/next does), so the list is
+     * copied <b>before</b> the queue is cleared — clearing first would empty the source
+     * list and silently drop the queue, sending the next HUD press back to the folder.
+     */
+    public static void setShortsQueue(List<ShortClip> clips, int index) {
+        List<ShortClip> copy = (clips == null || clips.isEmpty())
+                ? null : new ArrayList<>(clips);
+        shortsQueue.clear();
+        shortsQueueIndex = -1;
+        shortsPlayback = copy != null;
+        if (copy == null || index < 0 || index >= copy.size()) {
+            Log.i(TAG, "shortsQueue cleared");
+            return;
+        }
+        shortsQueue.addAll(copy);
+        shortsQueueIndex = index;
+        Log.i(TAG, "shortsQueue size=" + shortsQueue.size() + " index=" + index);
+    }
+
     public boolean hasPrevVideo() {
+        if (isShortPlayback()) return shortsQueueIndex > 0;
         return playQueueIndex > 0 && playQueueIndex < playQueue.size();
     }
 
     public boolean hasNextVideo() {
+        if (isShortPlayback()) {
+            return shortsQueueIndex >= 0 && shortsQueueIndex + 1 < shortsQueue.size();
+        }
         return playQueueIndex >= 0 && playQueueIndex + 1 < playQueue.size();
     }
 
@@ -919,11 +1056,21 @@ public class VrActivity extends NativeActivity {
 
     /**
      * HUD prev/next: queue adjacent play then exit VR so Launcher opens the next file.
+     * From the Shorts page this walks the clip queue, not the source file's folder.
      * @param delta -1 previous, +1 next
      * @return false if no adjacent item
      */
     public boolean requestPlayAdjacent(int delta) {
         if (delta != -1 && delta != 1) return false;
+        if (isShortPlayback()) {
+            if (shortsQueueIndex < 0) return false;
+            int target = shortsQueueIndex + delta;
+            if (target < 0 || target >= shortsQueue.size()) return false;
+            pendingPlayDelta.set(delta);
+            Log.i(TAG, "requestPlayAdjacent delta=" + delta + " -> short " + target
+                    + " / " + shortsQueue.size());
+            return true;
+        }
         int next = playQueueIndex + delta;
         if (next < 0 || next >= playQueue.size()) return false;
         pendingPlayDelta.set(delta);

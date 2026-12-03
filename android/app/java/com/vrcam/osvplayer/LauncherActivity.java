@@ -163,6 +163,8 @@ public class LauncherActivity extends Activity {
     private final List<BrowserEntry> mLastOsvPlaylist = new ArrayList<>();
     /** .jpg / .png entries from the last directory listing. */
     private final List<BrowserEntry> mLastPhotoPlaylist = new ArrayList<>();
+    /** Shorts page: every clip in grid order (HUD prev/next walks this list). */
+    private final List<VrActivity.ShortClip> mShortsClips = new ArrayList<>();
     /** Current folder listing (for multi-select delete). */
     private final List<BrowserEntry> mVisibleEntries = new ArrayList<>();
     private boolean mSelecting;
@@ -1455,7 +1457,7 @@ public class LauncherActivity extends Activity {
         if (mDeferredDelete) return;
         if (consumePendingVrDelete()) return;
         final boolean reloadBrowse = VrActivity.pendingBrowseReload.getAndSet(false);
-        if (consumePendingAdjacentPlay() || consumePendingPlayCurrent()) {
+        if (consumePendingAdjacentPlay() || consumePendingShortLoopNext() || consumePendingPlayCurrent()) {
             return;
         }
         if (reloadBrowse) {
@@ -2134,13 +2136,20 @@ public class LauncherActivity extends Activity {
         });
     }
 
-    /** Grid of clip cards; each card's cover is the clip's opening frame. */
+    /**
+     * Grid of clip cells; each cell's cover is the clip's opening frame.
+     * <p>
+     * Cell geometry/typography mirrors {@link #makeGridCell} so the Shorts page reads
+     * exactly like the local video grid (square rounded thumb, name + meta below,
+     * ⋮ overlay on the thumb).
+     */
     private void showShorts(List<ShortsStore.Group> groups) {
         mVisibleEntries.clear();
         mSelectedPaths.clear();
         mSelecting = false;
         updateManageButtons();
         mFileList.removeAllViews();
+        mShortsClips.clear();
 
         int total = 0;
         if (groups != null) {
@@ -2160,13 +2169,18 @@ public class LauncherActivity extends Activity {
 
         final int gap = dp(10);
         final int usable = browseContentWidth();
-        final int cols = usable >= dp(620) ? 2 : 1;
-        final int cardW = Math.max(dp(250), (usable - gap * (cols - 1)) / cols);
+        final int icon = gridIconSize();
+        final int cols = gridColumnCount(usable, icon, gap);
+        final int cellW = Math.max(dp(72), (usable - gap * (cols - 1)) / cols);
+        final int thumbPx = Math.max(dp(56), Math.min(icon, cellW - dp(12)));
 
         LinearLayout row = null;
         int i = 0;
         for (ShortsStore.Group g : groups) {
             for (ShortsStore.Short s : g.shorts) {
+                final VrActivity.ShortClip clip = new VrActivity.ShortClip(
+                        g.uid, entryForGroup(g), s.startUs, s.endUs, g.host);
+                mShortsClips.add(clip);
                 if (i % cols == 0) {
                     row = new LinearLayout(this);
                     row.setOrientation(LinearLayout.HORIZONTAL);
@@ -2176,9 +2190,9 @@ public class LauncherActivity extends Activity {
                     row.setLayoutParams(rowLp);
                     mFileList.addView(row);
                 }
-                View card = makeShortCard(g, s, cardW);
+                View card = makeShortCard(clip, cellW, thumbPx);
                 LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
-                        cardW, ViewGroup.LayoutParams.WRAP_CONTENT);
+                        cellW, ViewGroup.LayoutParams.WRAP_CONTENT);
                 if (i % cols < cols - 1) lp.rightMargin = gap;
                 card.setLayoutParams(lp);
                 row.addView(card);
@@ -2187,103 +2201,91 @@ public class LauncherActivity extends Activity {
         }
     }
 
-    private View makeShortCard(ShortsStore.Group g, ShortsStore.Short s, int cardW) {
-        LinearLayout card = new LinearLayout(this);
-        card.setOrientation(LinearLayout.HORIZONTAL);
-        card.setGravity(Gravity.CENTER_VERTICAL);
-        card.setPadding(dp(8), dp(8), dp(6), dp(8));
+    /** Clip cell, laid out exactly like a local video cell in {@link #makeGridCell}. */
+    private View makeShortCard(final VrActivity.ShortClip clip, int cellW, int iconPx) {
+        LinearLayout cell = new LinearLayout(this);
+        cell.setOrientation(LinearLayout.VERTICAL);
+        cell.setGravity(Gravity.CENTER_HORIZONTAL);
+        cell.setPadding(dp(6), dp(6), dp(6), dp(6));
         GradientDrawable bg = new GradientDrawable();
         bg.setColor(0xFF1E1E28);
         bg.setCornerRadius(dp(12));
-        card.setBackground(bg);
+        cell.setBackground(bg);
 
-        final int cover = Math.max(dp(64), Math.min(dp(96), cardW / 3));
-        FrameLayout coverWrap = new FrameLayout(this);
-        coverWrap.setLayoutParams(new LinearLayout.LayoutParams(cover, cover));
+        FrameLayout thumbWrap = new FrameLayout(this);
+        thumbWrap.setLayoutParams(new LinearLayout.LayoutParams(iconPx, iconPx));
         GradientDrawable plate = new GradientDrawable();
         plate.setColor(0xFF2A2A36);
-        plate.setCornerRadius(dp(8));
-        coverWrap.setBackground(plate);
-        clipRound(coverWrap, dp(8));
+        plate.setCornerRadius(dp(10));
+        thumbWrap.setBackground(plate);
+        clipRound(thumbWrap, dp(10));
 
         ImageView iv = new ImageView(this);
         iv.setScaleType(ImageView.ScaleType.CENTER_CROP);
-        coverWrap.addView(iv, new FrameLayout.LayoutParams(
+        iv.setLayoutParams(new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
-        bindShortCover(iv, g, s);
-        card.addView(coverWrap);
-
-        LinearLayout textCol = new LinearLayout(this);
-        textCol.setOrientation(LinearLayout.VERTICAL);
-        LinearLayout.LayoutParams colLp = new LinearLayout.LayoutParams(
-                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-        colLp.leftMargin = dp(10);
-        card.addView(textCol, colLp);
+        thumbWrap.addView(iv);
+        bindShortCover(iv, clip);
+        addShortOverflowMenuButton(thumbWrap, clip);
+        cell.addView(thumbWrap);
 
         TextView name = new TextView(this);
-        name.setText(g.name != null && !g.name.isEmpty() ? g.name : g.path);
+        name.setText(clip.entry.name != null && !clip.entry.name.isEmpty()
+                ? clip.entry.name : clip.entry.path);
         name.setTextColor(Color.WHITE);
         name.setTextSize(14);
-        name.setTypeface(Typeface.DEFAULT_BOLD);
         name.setMaxLines(2);
         name.setEllipsize(android.text.TextUtils.TruncateAt.END);
-        textCol.addView(name);
-
-        TextView range = new TextView(this);
-        range.setText(ShortsStore.formatRange(s.startUs, s.endUs));
-        range.setTextColor(0xFFE8EAED);
-        range.setTextSize(12);
-        range.setPadding(0, dp(3), 0, 0);
-        textCol.addView(range);
+        name.setGravity(Gravity.CENTER_HORIZONTAL);
+        name.setPadding(0, dp(8), 0, 0);
+        cell.addView(name, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
         TextView meta = new TextView(this);
-        meta.setTextSize(11);
+        meta.setTextSize(12);
+        meta.setGravity(Gravity.CENTER_HORIZONTAL);
         meta.setPadding(0, dp(2), 0, 0);
-        if (!ShortsStore.localFileExists(g)) {
+        if (!shortSourceExists(clip)) {
             meta.setText(L.shortMissing());
             meta.setTextColor(0xFFFF8A80);
-        } else if (g.smb) {
-            meta.setText((g.host != null && !g.host.isEmpty()) ? ("SMB · " + g.host) : "SMB");
-            meta.setTextColor(0xFF9AA0A6);
         } else {
-            meta.setText(L.localLabel());
+            String range = ShortsStore.formatRange(clip.startUs, clip.endUs);
+            meta.setText(range + " · " + (clip.entry.smb ? "SMB" : L.localLabel()));
             meta.setTextColor(0xFF9AA0A6);
         }
-        textCol.addView(meta);
+        cell.addView(meta, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
-        TextView more = new TextView(this);
-        more.setText("⋮");
-        more.setTextColor(0xE6FFFFFF);
-        more.setTextSize(20);
-        more.setGravity(Gravity.CENTER);
-        more.setPadding(dp(8), dp(2), dp(8), dp(2));
-        more.setOnClickListener(v -> showShortOverflowMenu(v, g, s));
-        card.addView(more);
-
-        card.setOnClickListener(v -> playShort(g, s));
-        return card;
+        cell.setOnClickListener(v -> playShort(clip));
+        return cell;
     }
 
-    private void bindShortCover(ImageView view, ShortsStore.Group g, ShortsStore.Short s) {
-        final String tag = g.uid + "@" + s.startUs;
+    /** The clip's source file is still reachable (SMB paths are kept optimistically). */
+    private static boolean shortSourceExists(VrActivity.ShortClip clip) {
+        if (clip == null || clip.entry == null) return false;
+        if (clip.entry.path == null || clip.entry.path.isEmpty()) return false;
+        return clip.entry.smb || new File(clip.entry.path).isFile();
+    }
+
+    private void bindShortCover(ImageView view, VrActivity.ShortClip clip) {
+        final String tag = clip.uid + "@" + clip.startUs;
         view.setTag(tag);
         view.setImageBitmap(null);
-        final String name = g.name;
         mIo.execute(() -> {
             // Disk cache first; extract the clip's opening frame only when missing.
-            Bitmap b = mThumbs.loadCover(g.uid, s.startUs);
-            if (b == null && ShortsStore.localFileExists(g)) {
-                final BrowserEntry entry = entryForGroup(g);
+            Bitmap b = mThumbs.loadCover(clip.uid, clip.startUs);
+            if (b == null && shortSourceExists(clip)) {
+                final BrowserEntry entry = clip.entry;
                 try {
                     if (entry.smb) {
-                        if (g.host != null && !g.host.isEmpty()) ensureSmbConnected(g.host);
-                        b = SmbThumbFetcher.fetch(this, entry, mSmbCache, s.startUs);
+                        if (clip.host != null && !clip.host.isEmpty()) ensureSmbConnected(clip.host);
+                        b = SmbThumbFetcher.fetch(this, entry, mSmbCache, clip.startUs);
                     } else {
-                        b = ThumbnailCache.extractVideoAtFile(entry.path, s.startUs);
+                        b = ThumbnailCache.extractVideoAtFile(entry.path, clip.startUs);
                     }
-                    if (b != null) mThumbs.saveCover(g.uid, s.startUs, b);
+                    if (b != null) mThumbs.saveCover(clip.uid, clip.startUs, b);
                 } catch (Exception e) {
-                    android.util.Log.w("OsvShorts", "cover " + name + ": " + e.getMessage());
+                    android.util.Log.w("OsvShorts", "cover " + entry.name + ": " + e.getMessage());
                 }
             }
             final Bitmap fb = b;
@@ -2302,20 +2304,76 @@ public class LauncherActivity extends Activity {
         return new BrowserEntry(kind, g.name, g.path, g.size, 0, g.smb);
     }
 
-    private void playShort(ShortsStore.Group g, ShortsStore.Short s) {
-        if (g.path == null || g.path.isEmpty() || !ShortsStore.localFileExists(g)) {
+    /** Open the clip at its position in the current Shorts grid. */
+    private void playShort(VrActivity.ShortClip clip) {
+        if (clip == null) return;
+        int idx = -1;
+        for (int i = 0; i < mShortsClips.size(); i++) {
+            VrActivity.ShortClip c = mShortsClips.get(i);
+            if (c.uid.equals(clip.uid) && c.startUs == clip.startUs) {
+                idx = i;
+                break;
+            }
+        }
+        if (idx < 0) {
+            // Grid was rebuilt after this cell was bound; play just this clip.
+            List<VrActivity.ShortClip> one = new ArrayList<>();
+            one.add(clip);
+            playShortAt(one, 0);
+            return;
+        }
+        playShortAt(mShortsClips, idx);
+    }
+
+    /**
+     * Play {@code clips[index]} as a Shorts clip: start at its opening frame, pause at its
+     * end, and install the clip queue so HUD prev/next walk the clips instead of the
+     * folder that holds the source files.
+     */
+    private void playShortAt(List<VrActivity.ShortClip> clips, int index) {
+        if (clips == null || index < 0 || index >= clips.size()) return;
+        VrActivity.ShortClip clip = clips.get(index);
+        if (clip == null || clip.entry == null) return;
+        if (!shortSourceExists(clip)) {
             Toast.makeText(this, L.shortMissing(), Toast.LENGTH_LONG).show();
             return;
         }
-        BrowserEntry entry = entryForGroup(g);
-        if (g.smb && g.host != null && !g.host.isEmpty()) {
-            VideoPrefs.setSmbHost(this, entry.prefsKey(), g.host);
+        if (clip.entry.smb && clip.host != null && !clip.host.isEmpty()) {
+            VideoPrefs.setSmbHost(this, clip.entry.prefsKey(), clip.host);
         }
-        mStatus.setText(L.playing(g.name));
-        playEntry(entry, s.startUs, s.endUs);
+        VrActivity.setShortsQueue(clips, index);
+        if (!VrActivity.isShortPlayback()
+                || VrActivity.shortsQueue.size() != clips.size()
+                || VrActivity.shortsQueueIndex != index) {
+            // Would make the next HUD prev/next fall back to the source file's folder.
+            android.util.Log.w("OsvLauncher", "shorts queue not installed for "
+                    + clip.entry.name + " idx=" + index + "/" + clips.size()
+                    + " queue=" + VrActivity.shortsQueue.size()
+                    + " at=" + VrActivity.shortsQueueIndex);
+        }
+        mStatus.setText(L.playing(clip.entry.name));
+        playEntryInternal(clip.entry, clip.startUs, true);
     }
 
-    private void showShortOverflowMenu(View anchor, ShortsStore.Group g, ShortsStore.Short s) {
+    /** ⋮ overlay on the clip thumb, identical to the local video grid cells. */
+    private void addShortOverflowMenuButton(FrameLayout thumbWrap, VrActivity.ShortClip clip) {
+        TextView more = new TextView(this);
+        more.setText("⋮");
+        more.setTextColor(0xE6FFFFFF);
+        more.setTextSize(22);
+        more.setGravity(Gravity.CENTER);
+        more.setPadding(dp(8), dp(2), dp(6), dp(4));
+        more.setBackground(null);
+        more.setShadowLayer(3f, 0f, 1f, 0x99000000);
+        FrameLayout.LayoutParams moreLp = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        moreLp.gravity = Gravity.TOP | Gravity.END;
+        more.setLayoutParams(moreLp);
+        more.setOnClickListener(v -> showShortOverflowMenu(v, clip));
+        thumbWrap.addView(more);
+    }
+
+    private void showShortOverflowMenu(View anchor, VrActivity.ShortClip clip) {
         TextView item = new TextView(this);
         item.setText(L.delete());
         item.setTextColor(0xFFE8EAED);
@@ -2335,17 +2393,17 @@ public class LauncherActivity extends Activity {
         popup.setElevation(dp(6));
         item.setOnClickListener(v -> {
             popup.dismiss();
-            confirmDeleteShort(g, s);
+            confirmDeleteShort(clip);
         });
         popup.showAsDropDown(anchor, 0, dp(2), Gravity.END);
     }
 
-    private void confirmDeleteShort(ShortsStore.Group g, ShortsStore.Short s) {
+    private void confirmDeleteShort(VrActivity.ShortClip clip) {
         new android.app.AlertDialog.Builder(this)
                 .setTitle(L.hudShortDeleteTitle())
                 .setMessage(L.hudShortDeleteConfirm())
                 .setPositiveButton(L.delete(), (d, w) -> {
-                    boolean ok = ShortsStore.deleteShortFromGroup(this, g.uid, s.startUs);
+                    boolean ok = ShortsStore.deleteShortFromGroup(this, clip.uid, clip.startUs);
                     Toast.makeText(this, ok ? L.shortDeleted() : L.shortMissing(),
                             Toast.LENGTH_SHORT).show();
                     loadShorts();
@@ -3545,18 +3603,20 @@ public class LauncherActivity extends Activity {
     }
 
     private void playEntry(BrowserEntry entry) {
-        playEntry(entry, -1L, -1L);
+        playEntryInternal(entry, -1L, false);
     }
 
     /**
-     * @param startUs when ≥ 0, start playback at this media time (Shorts page) instead
-     *                of the saved resume point.
-     * @param endUs   when ≥ 0, pause playback once this media time is reached (Shorts
-     *                page plays just the selected range).
+     * Shared body of playback. {@code fromShorts} keeps the clip queue that
+     * {@link #playShortAt} installed, so the HUD prev/next buttons stay on Shorts clips
+     * instead of the folder playlist; {@code startUs} (≥0) overrides the saved resume
+     * point for a Shorts clip. The clip's end comes from that same queue
+     * ({@link VrActivity#getPlaybackEndUs()}).
      */
-    private void playEntry(BrowserEntry entry, long startUs, long endUs) {
+    private void playEntryInternal(BrowserEntry entry, long startUs,
+                                   boolean fromShorts) {
         VrActivity.pendingStartPositionUs = startUs;
-        VrActivity.pendingEndPositionUs = endUs;
+        if (!fromShorts) VrActivity.setShortsQueue(null, -1);
         VrActivity.contentUri = "";
         VrActivity.photoMode = entry.isPhoto();
         VrActivity.setPlayQueue(entry.isPhoto() ? mLastPhotoPlaylist : mLastOsvPlaylist, entry);
@@ -3739,9 +3799,9 @@ public class LauncherActivity extends Activity {
     private void playUri(Uri uri) {
         // External VIEW has no folder playlist and starts from the beginning.
         VrActivity.pendingStartPositionUs = -1L;
-        VrActivity.pendingEndPositionUs = -1L;
         VrActivity.playQueue.clear();
         VrActivity.playQueueIndex = -1;
+        VrActivity.setShortsQueue(null, -1);
         String path = tryResolvePath(uri);
         if (path != null && new File(path).exists()) {
             File f = new File(path);
@@ -3874,10 +3934,25 @@ public class LauncherActivity extends Activity {
         startActivity(intent);
     }
 
-    /** After HUD prev/next: open the adjacent .osv in the current folder queue. */
+    /**
+     * After HUD prev/next: open the adjacent item. Shorts playback walks the clip queue
+     * (same order as the Shorts grid); normal playback walks the current folder queue.
+     */
     private boolean consumePendingAdjacentPlay() {
         int delta = VrActivity.pendingPlayDelta.getAndSet(0);
         if (delta == 0) return false;
+        if (VrActivity.isShortPlayback()) {
+            int idx = VrActivity.shortsQueueIndex + delta;
+            if (idx < 0 || idx >= VrActivity.shortsQueue.size()) {
+                android.util.Log.w("OsvLauncher", "adjacent short out of range idx=" + idx);
+                return false;
+            }
+            List<VrActivity.ShortClip> clips = new ArrayList<>(VrActivity.shortsQueue);
+            VrActivity.ShortClip clip = clips.get(idx);
+            mStatus.setText(L.adjacentItem(delta > 0, clip.entry.name));
+            playShortAt(clips, idx);
+            return true;
+        }
         int idx = VrActivity.playQueueIndex + delta;
         if (idx < 0 || idx >= VrActivity.playQueue.size()) {
             android.util.Log.w("OsvLauncher", "adjacent play out of range idx=" + idx);
@@ -3886,6 +3961,23 @@ public class LauncherActivity extends Activity {
         BrowserEntry next = VrActivity.playQueue.get(idx);
         mStatus.setText(L.adjacentItem(delta > 0, next.name));
         playEntry(next);
+        return true;
+    }
+
+    /**
+     * Shorts feed loop: native reached a clip's end and the next clip lives in another
+     * file, so it exited VR after advancing {@link VrActivity#shortsQueueIndex}. Open
+     * that clip, which may wrap around to the first one.
+     */
+    private boolean consumePendingShortLoopNext() {
+        if (!VrActivity.pendingShortLoopNext.getAndSet(false)) return false;
+        if (!VrActivity.isShortPlayback()) return false;
+        List<VrActivity.ShortClip> clips = new ArrayList<>(VrActivity.shortsQueue);
+        int idx = VrActivity.shortsQueueIndex;
+        if (idx < 0 || idx >= clips.size()) return false;
+        VrActivity.ShortClip clip = clips.get(idx);
+        mStatus.setText(L.playing(clip.entry.name));
+        playShortAt(clips, idx);
         return true;
     }
 
@@ -3908,6 +4000,18 @@ public class LauncherActivity extends Activity {
                 }
             }
         }
+        // Shorts clips reference the same files; a deleted source drops its clips too.
+        for (int i = VrActivity.shortsQueue.size() - 1; i >= 0; i--) {
+            VrActivity.ShortClip c = VrActivity.shortsQueue.get(i);
+            if (c == null || c.entry == null || !path.equals(c.entry.path)) continue;
+            VrActivity.shortsQueue.remove(i);
+            if (VrActivity.shortsQueueIndex > i) {
+                VrActivity.shortsQueueIndex--;
+            } else if (VrActivity.shortsQueueIndex >= VrActivity.shortsQueue.size()) {
+                VrActivity.shortsQueueIndex = VrActivity.shortsQueue.size() - 1;
+            }
+        }
+        if (VrActivity.shortsQueue.isEmpty()) VrActivity.shortsQueueIndex = -1;
     }
 
     /**
@@ -4042,7 +4146,7 @@ public class LauncherActivity extends Activity {
         if (mDeferredDelete) return;
         if (consumePendingVrDelete()) return;
         final boolean reloadBrowse = VrActivity.pendingBrowseReload.getAndSet(false);
-        if (consumePendingAdjacentPlay() || consumePendingPlayCurrent()) {
+        if (consumePendingAdjacentPlay() || consumePendingShortLoopNext() || consumePendingPlayCurrent()) {
             return;
         }
         if (reloadBrowse) {
