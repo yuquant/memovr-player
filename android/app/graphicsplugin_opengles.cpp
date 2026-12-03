@@ -17,11 +17,13 @@
 #include <android/native_window_jni.h>
 #include <cstring>
 #include <cmath>
+#include <cstdio>
 #include <algorithm>
 #include <chrono>
 #include <string>
 #include <vector>
 #include <time.h>
+#include <sys/system_properties.h>
 #include <common/xr_linear.h>
 
 namespace {
@@ -1026,8 +1028,18 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
         (void)source;
         (void)type;
         (void)id;
-        (void)severity;
-        Log::Write(Log::Level::Info, "GLES Debug: " + std::string(message, 0, length));
+        // The Pico runtime emits a notification ("vr-marker,frame_end") on every single
+        // frame; logging that at Info cost a string alloc + logd write per frame and
+        // rotated the logcat ring buffer away within seconds, which hid the one-shot
+        // view / eye-buffer diagnostics. Notifications go to Verbose (dropped by the
+        // default Info threshold), real driver errors stay visible.
+        Log::Level level = Log::Level::Verbose;
+        if (severity == GL_DEBUG_SEVERITY_HIGH) {
+            level = Log::Level::Error;
+        } else if (severity == GL_DEBUG_SEVERITY_MEDIUM) {
+            level = Log::Level::Warning;
+        }
+        Log::Write(level, "GLES Debug: " + std::string(message, 0, length));
     }
 
     void InitializeDevice(XrInstance instance, XrSystemId systemId) override {
@@ -1835,7 +1847,7 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
                 float stabPrev[16];
                 bool stabOn = false;
                 bool stabPrevOn = false;
-                if (fisheye && m_player) {
+                if (fisheye && m_player && StabEnabled()) {
                     const int64_t shown = m_player->getPositionUs();
                     const int64_t queued = m_player->getSeekTargetUs();
                     const int64_t prefetch = m_pendingSeekTargetUs >= 0 ? m_pendingSeekTargetUs
@@ -1923,6 +1935,13 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
                        || m_options->VideoMode == "200-FISHEYE-TB"
                        || m_options->VideoMode == "SBS-ERP-VR180") {
                 glDrawElements(GL_TRIANGLES, m_indices.size(), GL_UNSIGNED_INT, 0);
+            }
+            // Video is on screen and the FBO/viewport are still ours: diagnostic dump point.
+            // Let the decoder/SurfaceTexture pipeline settle first (a seek or a loop right
+            // after start still holds a partially updated frame).
+            if (m_videoReady && ++m_dumpSettleFrames >= 240) {
+                MaybeDumpEyeBuffer((int)layerView.subImage.imageRect.extent.width,
+                                   (int)layerView.subImage.imageRect.extent.height, (int)eye);
             }
         }
 
@@ -5166,11 +5185,81 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
     };
 
    private:
+    /**
+     * Stabilizer switch: `setprop debug.player.stab 0` turns the .osv gyro warp off for
+     * one launch, which is how a stabilizer-matrix fault is told apart from a decode or
+     * projection fault when the picture looks warped or torn.
+     */
+    bool StabEnabled() {
+        if (m_stabOverride < 0) {
+            char value[PROP_VALUE_MAX] = {};
+            m_stabOverride = 1;
+            if (__system_property_get("debug.player.stab", value) > 0) {
+                m_stabOverride = (std::atoi(value) != 0) ? 1 : 0;
+            }
+        }
+        return m_stabOverride != 0;
+    }
+
+    /**
+     * Diagnostic: one-shot dump of the rendered eye buffer (video only, before the HUD)
+     * as a raw P6 PPM, enabled with `setprop debug.player.dump_eye <path prefix>`.
+     *
+     * The Pico runtime offers no VR screenshot through adb (the 2D mirror stays blank and
+     * both `screencap` and `screenrecord` return white), so this is the only way to see
+     * the pixels the app actually renders — used to compare eye-buffer sizes and to tell
+     * aliasing in our reprojection apart from aliasing already in the source.
+     */
+    void MaybeDumpEyeBuffer(int w, int h, int eye) {
+        if (!m_dumpEyeInit) {
+            m_dumpEyeInit = true;
+            char value[PROP_VALUE_MAX] = {};
+            if (__system_property_get("debug.player.dump_eye", value) > 0) {
+                m_dumpEyePath = value;
+            }
+        }
+        if (m_dumpEyePath.empty() || eye < 0 || eye > 1 || m_dumpEyeDone[eye] || w <= 0 || h <= 0) return;
+        m_dumpEyeDone[eye] = true;
+
+        std::vector<uint8_t> pixels((size_t)w * (size_t)h * 4);
+        glPixelStorei(GL_PACK_ALIGNMENT, 1);
+        glReadPixels(0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, pixels.data());
+        const GLenum err = glGetError();
+        if (err != GL_NO_ERROR) {
+            Log::Write(Log::Level::Warning, Fmt("eye dump readback gl error 0x%x", (unsigned)err));
+            return;
+        }
+
+        char path[1024];
+        snprintf(path, sizeof(path), "%s_e%d_%dx%d.ppm", m_dumpEyePath.c_str(), eye, w, h);
+        FILE* f = fopen(path, "wb");
+        if (!f) {
+            Log::Write(Log::Level::Warning, Fmt("eye dump open failed: %s", path));
+            return;
+        }
+        fprintf(f, "P6\n%d %d\n255\n", w, h);
+        for (int y = h - 1; y >= 0; --y) {
+            const uint8_t* row = pixels.data() + (size_t)y * (size_t)w * 4;
+            for (int x = 0; x < w; ++x) {
+                fwrite(row + (size_t)x * 4, 1, 3, f);
+            }
+        }
+        fclose(f);
+        Log::Write(Log::Level::Info, Fmt("eye dump %s (%dx%d)", path, w, h));
+    }
+
 #ifdef XR_USE_PLATFORM_ANDROID
     XrGraphicsBindingOpenGLESAndroidKHR m_graphicsBinding{XR_TYPE_GRAPHICS_BINDING_OPENGL_ES_ANDROID_KHR};
 #endif
 
     std::list<std::vector<XrSwapchainImageOpenGLESKHR>> m_swapchainImageBuffers;
+    /** debug.player.dump_eye: one-shot eye-buffer PPM dump (diagnostics only). */
+    bool m_dumpEyeInit{false};
+    bool m_dumpEyeDone[2]{false, false};
+    int m_dumpSettleFrames{0};
+    std::string m_dumpEyePath;
+    /** debug.player.stab: -1 = read on first use, 0 = forced off, 1 = default. */
+    int m_stabOverride{-1};
     CPlayer* m_player{nullptr};
     // Per hand: a press / hold belongs to the hand that produced it. Both rays may hover,
     // but only the squeezing hand's ray is allowed to click or drag HUD controls.

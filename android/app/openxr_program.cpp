@@ -13,6 +13,7 @@
 #include <array>
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include "player.h"
 #include "osv_stab.h"
 #include <sys/time.h>
@@ -21,6 +22,7 @@
 #include <jni.h>
 #include <android/native_window.h>
 #include <android/native_window_jni.h>
+#include <sys/system_properties.h>
 #endif
 
 namespace {
@@ -34,6 +36,21 @@ const int LEFT = 0;
 const int RIGHT = 1;
 const int COUNT = 2;
 }  // namespace Side
+
+// Debug knob for eye-buffer size: `adb shell setprop debug.player.eye_scale 0.8333`
+// (read at swapchain creation, so relaunch after changing it). 1 = build default,
+// 0.8333 = the old Pico fisheye size (1800x1980) for A/B comparisons.
+float EyeBufferScaleOverride() {
+    char value[PROP_VALUE_MAX] = {};
+    if (__system_property_get("debug.player.eye_scale", value) <= 0) {
+        return 1.f;
+    }
+    const float s = (float)std::atof(value);
+    if (!(s >= 0.25f && s <= 2.f)) {
+        return 1.f;
+    }
+    return s;
+}
 
 int mGsIndex = 0;
 inline std::string GetXrVersionString(XrVersion ver) {
@@ -954,31 +971,43 @@ struct OpenXrProgram : IOpenXrProgram {
             // Create a swapchain for each view.
             for (uint32_t i = 0; i < viewCount; i++) {
                 const XrViewConfigurationView& vp = m_configViews[i];
-                // Aim near panel native res: Pico 4 ~2160, Quest 3 ~2064x2208. Cap by maxImageRect*.
+                // Aim at panel native res: Pico 4 2160x2160 per eye, Quest 3 2064x2208.
+                // Always capped by vp.maxImageRect*.
                 //
-                // Sphere *video* keeps 1.25x recommended: the fisheye path re-projects it every
-                // frame and Pico 4 is the weaker GPU. Sphere *stills* instead go to panel native
-                // (`*3/2` with a 2160 floor, the same target as 2D). Pico 4 reports a recommended
-                // 1440x1584 for a 2160x2160-per-eye panel, so 1.25x recommended is only
-                // 1800x1980 — below the panel, which made the compositor upscale it. A 12K VR180
-                // still is ~21.6 px/deg per eye, so that buffer was a 1.15x *minification* with
-                // GL_LINEAR and no mipmap: the aliasing is what looked like moire. Photos cost
-                // nothing per frame, so they get the resolution.
-#if defined(VR_PLATFORM_QUEST)
-                const uint32_t targetW = (immersiveSphere && !m_options.PhotoMode)
-                                                 ? vp.recommendedImageRectWidth * 5u / 4u
-                                                 : std::max(vp.recommendedImageRectWidth * 7u / 4u, 2208u);
-                const uint32_t targetH = (immersiveSphere && !m_options.PhotoMode)
-                                                 ? vp.recommendedImageRectHeight * 5u / 4u
-                                                 : std::max(vp.recommendedImageRectHeight * 7u / 4u, 2208u);
-#else
-                const uint32_t targetW = (immersiveSphere && !m_options.PhotoMode)
-                                                 ? vp.recommendedImageRectWidth * 5u / 4u
-                                                 : std::max(vp.recommendedImageRectWidth * 3u / 2u, 2160u);
-                const uint32_t targetH = (immersiveSphere && !m_options.PhotoMode)
-                                                 ? vp.recommendedImageRectHeight * 5u / 4u
-                                                 : std::max(vp.recommendedImageRectHeight * 3u / 2u, 2160u);
+                // Quest keeps sphere *video* at 1.25x recommended: 2100x2200 is already ~1:1
+                // with the Q3 panel, so the compositor barely rescales it while the fisheye
+                // pass (re-projected every frame) stays the cheaper path. Sphere *stills* go
+                // to panel native (`*7/4`, 2208 floor).
+                //
+                // Pico 4 reports only 1440x1584 recommended for its 2160x2160-per-eye panel,
+                // so 1.25x recommended is 1800x1980: 17% under the panel in width, 8% under
+                // in height. The compositor then upscales by a non-integer, non-uniform
+                // 1.20x/1.09x — the worst case for a resample (texel grid beating against
+                // the panel grid), i.e. moire on fine detail, and the layer's quality
+                // sharpening makes it more visible. Pico therefore uses the stills/2D target
+                // for the fisheye video as well: 1.5x recommended, 2160 floor → 2160x2376,
+                // panel-native horizontally with a little vertical supersampling.
+#if defined(VR_PLATFORM_PICO)
+                (void)immersiveSphere;
 #endif
+                const float eyeScale = EyeBufferScaleOverride();
+#if defined(VR_PLATFORM_QUEST)
+                uint32_t targetW = (immersiveSphere && !m_options.PhotoMode)
+                                           ? vp.recommendedImageRectWidth * 5u / 4u
+                                           : std::max(vp.recommendedImageRectWidth * 7u / 4u, 2208u);
+                uint32_t targetH = (immersiveSphere && !m_options.PhotoMode)
+                                           ? vp.recommendedImageRectHeight * 5u / 4u
+                                           : std::max(vp.recommendedImageRectHeight * 7u / 4u, 2208u);
+#else
+                uint32_t targetW = std::max(vp.recommendedImageRectWidth * 3u / 2u, 2160u);
+                uint32_t targetH = std::max(vp.recommendedImageRectHeight * 3u / 2u, 2160u);
+#endif
+                // Debug knob: debug.player.eye_scale multiplies the target so one build can
+                // A/B render sizes on device (0.8333 = the old Pico 1800x1980).
+                if (eyeScale != 1.f) {
+                    targetW = (uint32_t)std::max(1.f, std::round((float)targetW * eyeScale));
+                    targetH = (uint32_t)std::max(1.f, std::round((float)targetH * eyeScale));
+                }
                 uint32_t width = vp.recommendedImageRectWidth;
                 uint32_t height = vp.recommendedImageRectHeight;
                 if (vp.maxImageRectWidth > 0) {
@@ -987,6 +1016,12 @@ struct OpenXrProgram : IOpenXrProgram {
                 if (vp.maxImageRectHeight > 0) {
                     height = std::min(vp.maxImageRectHeight, targetH);
                 }
+                Log::Write(Log::Level::Info,
+                           Fmt("view %u recommended=%ux%u maxImageRect=%ux%u target=%ux%u "
+                               "eyeScale=%.3f -> buffer %ux%u",
+                               i, vp.recommendedImageRectWidth, vp.recommendedImageRectHeight,
+                               vp.maxImageRectWidth, vp.maxImageRectHeight,
+                               targetW, targetH, eyeScale, width, height));
                 Log::Write(Log::Level::Info,
                            Fmt("Creating swapchain for view %d with dimensions Width=%d Height=%d SampleCount=%d", i,
                                width, height, vp.recommendedSwapchainSampleCount));
@@ -1781,6 +1816,26 @@ struct OpenXrProgram : IOpenXrProgram {
 
         projectionLayerViews.resize(viewCountOutput);
 
+        // One-shot: the view FOV is what converts eye-buffer pixels into degrees, i.e. how
+        // hard the 3840-wide / 195° fisheye source gets resampled. Log it next to the
+        // buffer so a "not sharp / moire" report can be checked against the source density
+        // (3840 / 195° = 19.7 source px per degree at the circle centre).
+        if (!m_loggedViewFov) {
+            m_loggedViewFov = true;
+            for (uint32_t i = 0; i < viewCountOutput; i++) {
+                const XrFovf& f = m_views[i].fov;
+                const float hDeg = (f.angleRight - f.angleLeft) * 57.29578f;
+                const float vDeg = (f.angleUp - f.angleDown) * 57.29578f;
+                const uint32_t bw = m_swapchains[i].width;
+                const uint32_t bh = m_swapchains[i].height;
+                Log::Write(Log::Level::Info,
+                           Fmt("view %u fov L=%.3f R=%.3f U=%.3f D=%.3f (%.1fx%.1f deg) buffer=%ux%u "
+                               "centre px/deg=%.1fx%.1f",
+                               i, f.angleLeft, f.angleRight, f.angleUp, f.angleDown, hDeg, vDeg, bw, bh,
+                               bw / hDeg, bh / vDeg));
+            }
+        }
+
         // HUD aim hit-test against head-locked progress/volume bars.
         {
             XrPosef aimPose[Side::COUNT]{};
@@ -2291,6 +2346,8 @@ struct OpenXrProgram : IOpenXrProgram {
     bool m_equirectLayerReady{false};
     float m_appliedRefreshHz{0.f};
     float m_refreshMatchedFps{0.f};
+    /** One-shot view-FOV / eye-buffer log (see RenderLayer). */
+    bool m_loggedViewFov{false};
     uint32_t m_registeredRenderTid{0};
     uint32_t m_registeredDecoderTid{0};
     uint32_t m_boostTriedTid{0};
