@@ -30,13 +30,52 @@ powershell -ExecutionPolicy Bypass -File .\scripts\release.ps1 -Version 1.29.0 -
 
 版本号只有一个来源（`android/build.gradle` 的 `def appVersionName`），`versionCode` 自动推导；两个平台共用同一个版本号。流程细节见 `开发环境.md` 与 `git相关命令.md`。
 
+## 已解决：Quest 3 播放 OSV 的斜条 / 雪花伪影（1.32.0）
+
+**现象**（原「难题」）：quest3播放osv的时候，画面有时候会出现雪花和水波一样的斜长条伪影，左右眼各一道，双眼叠加看上去有时候像X形的波纹，有时候像雪花（视频背景黑的地方容易出现）。伪影持续一秒左右，头转动时，条带钉在镜片上不动，本地文件、 SMB都有，出现时间很随机。pico4没有这种现象，quest3有时候出现。
+
+### 原因
+
+伪影**不在片源、解码或 app 画出来的眼缓冲里**，而在帧提交之后到面板之间的显示链路。逐项排除的证据：6 张眼缓冲 dump 干净、57MB 日志无 Codec2 / kgsl fault；app 侧参数 `eye_scale`、`layer_settings`、`gl_sync`（glFlush / glFinish）、`gpu_level`（GPU 降档）、`stab`（关陀螺防抖）全部实测无效。「转头时条带钉在镜片上」是最强约束——球面是世界锁定的，坏带若来自视频纹理会随画面滑走，钉住说明它是**屏幕空间**的，即合成器 warp / 重投影 / 面板链路。
+
+决定性变量是**播放期间的刷新率稳态**。旧版里 app 通过 `XR_FB_display_refresh_rate` 为 50fps 的 OSV 请求 **90 Hz**：`ChooseRefreshHz()` 按「最接近整数倍」选中 90（50×2≈90，误差 10%，代码里「No integer match」分支实际走不到），Quest 3 因此长时间停在 90 Hz，并由 `TrackingFidelityService / DisplaySyncGate` 在 72↔90 之间反复协商（4 分钟内 8 次模式切换，常「回落 72 后 1~2 秒又回 90」）。把刷新率锁到系统默认 **72 Hz** 后伪影完美解决。
+
+但复核日志发现**切换并没有消失**：锁 72 期间 `dsi_display_set_mode` 仍有 29 次，只是形态翻转——72 变成稳态，`DisplaySyncGate` 每隔十几秒短暂探到 90 Hz，0.2~1.5 秒后立刻回 72。所以致病条件不是「切换这一下」，而是 **90 Hz 稳态 / app 主动请求 90 Hz**：50fps 在 90 Hz 下是非整数重投影（90/50=1.8），ASW / PTW 补帧与 warp 网格的相位更不稳，同时 90 Hz 合成叠加双路 8K 10-bit 解码让 DSC / DSI 时序裕量更紧；短暂的 90 Hz 尖峰不足以触发。左右眼各一份镜像 warp 网格 ⇒ 各一道、叠成 X 形；未 resolve 的 tile / 未初始化显存 ⇒ 暗场雪花；畸变把 tile 边界弯成长斜带 ⇒ 水波斜带。日志里实证在跑的 ASW / `SpaceWarpDistortionMesh`（按眼镜像的屏幕空间畸变网格）解释了伪影形态。Pico 4 的运行时刷新率策略不同，从不进入 90 Hz 稳态，故无此现象。
+
+### 修改方法
+
+只改 `android/app/openxr_program.cpp`（`RequestDisplayRefresh()` 与新增 `NeedsRefreshLock()`），版本号改 `android/build.gradle`：
+
+- Quest 侧（`VR_PLATFORM_QUEST`）对重型鱼眼片源（`190-FISHEYE` OSV / `200-FISHEYE-TB` QooCam 3 Ultra）且片源帧率与 72/90 Hz 都不整除时，不再按「最接近整数倍」请求 90 Hz，改为选**最低可用档**（Quest 3 上即系统默认 72 Hz）并只请求一次，让显示稳态回到 72 Hz，不再由 app 主动拉到 90 Hz。
+- Pico flavor 不受影响（`NeedsRefreshLock()` 返回 false，仍走原来的 `ChooseRefreshHz()`）。
+- **1.32.0 起默认生效，不需要任何 `setprop`；装上新包后重启一次 app 即可**。
+
+保留 `debug.player.force_hz` 作为诊断覆盖，可在同一会话内热切换做 A/B、无需重装：
+
+| 值 | 行为 |
+|---|---|
+| 未设置 / `0` | 1.32.0 的修复行为（50fps 鱼眼锁最低档 72 Hz） |
+| `72` / `90` / `120` | 强制请求该档 |
+| `-1` | 完全不调用 `xrRequestDisplayRefreshRateFB` |
+| `-2` | 恢复 1.32.0 之前的 `ChooseRefreshHz` 行为（对照） |
+
+### 验证
+
+```
+adb shell dumpsys display | grep renderFrameRate               # 播放中稳态应为 72
+adb logcat -d -s player:V | grep -i "request refresh"          # 应看到 request refresh 72.0 Hz
+adb logcat -d | grep -E "dsi_display_set_mode|DisplaySyncGate" # 偶发 90 尖峰 0.2~1.5s 即回落属正常
+```
+
+注意：切换次数**不会**减少（实测锁 72 后仍有 29 次），判断依据是稳态帧率而不是切换次数。长播 ≥10 分钟并记出现次数——伪影是 <1 秒的稀疏随机事件，短时「没看到」没有统计效力。完整排查过程与逐轮证据见 `diag/osv-stripe-artifact.md`。
+
 ## TODO
+
 - 照片缓存加载似乎没有生效
 - 羽化和智能遮罩
 - 建议收集
 - 增加校准支持
 - 增加360视频支持
-- 播放osv的时候，画面有时候会出现雪花一样的伪影，并且感觉有时候左右眼局部不同步
 - 行走过程中的抖动问题
 - 设置osv格式相机类型、qoocam 3 ultra相机类型
 - 打赏
@@ -50,6 +89,10 @@ powershell -ExecutionPolicy Bypass -File .\scripts\release.ps1 -Version 1.29.0 -
 
 
 ## 版本更新记录
+- 1.32.0
+
+  修复 Quest 3 播放 OSV 时偶发的「雪花 + 水波斜长条」伪影（左右眼各一道、双眼叠加像 X 形、约 1 秒、头转动时钉在镜片上、暗场更明显；本地与 SMB 都出现，Pico 4 没有）。根因是 app 为 50fps 鱼眼片源请求 **90 Hz 稳态**：`ChooseRefreshHz()` 按「最接近整数倍」选中 90 Hz（50×2≈90），Quest 3 因此长时间停在 90 Hz 并由 `DisplaySyncGate` 在 72↔90 间反复协商，在合成器 warp / ASW 非整数重投影 / DSC 链路产生屏幕空间的条带与噪点（ASW / SpaceWarp 的镜像畸变网格解释了「各一道 / X 形」的形态）。锁 72 后的日志复核显示切换仍有 29 次、只是稳态翻转为 72 Hz 而伪影消失 ⇒ 致病条件是 90 Hz 稳态，不是切换瞬间。修复：`RequestDisplayRefresh()` 新增 `NeedsRefreshLock()`，Quest 侧对帧率与 72/90 都不整除的重型鱼眼片源改为锁定最低可用档（72 Hz）且只请求一次，不再追 90 Hz；Pico flavor 保持原逻辑。此前逐项实测排除了 `eye_scale`、`layer_settings`、`gl_sync`（glFlush / glFinish）、`gpu_level`（GPU 降档）、`stab`（关陀螺防抖）等 app 侧参数，以及片源 / 解码 / 眼缓冲 / 提交时序（6 张眼缓冲 dump 干净、57MB 日志无 Codec2 / kgsl fault）。1.32.0 起默认生效，不需要任何 `setprop`；保留 `debug.player.force_hz` 作为同一会话可热切的诊断覆盖（`0`=修复 / `72|90|120`=强制 / `-1`=不请求 / `-2`=旧逻辑 A/B）。现象、原因、修改方法与验证命令见开头「已解决」一节，完整排查证据见 `diag/osv-stripe-artifact.md`。
+
 - 1.31.0
 
   HUD 进度条上方新增一行文件名：视频播放与照片浏览都显示当前正在看的那个文件的名字，随 HUD 一起出现、一起收起；名字过长时按 HUD 宽度自动省略（Android 的 ellipsize，中英文都处理），不会顶出灰色底板。文件名由 `VrActivity.getHudMediaTitle()` 提供——优先取播放队列里的 `entry.name`（SMB、外部 content URI 也只显示纯文件名），没有队列时回退 `videoPath` 的文件名，native 只缓存不变的名字；照片用摇杆翻页时按 `playQueueIndex` 变化自动重新取，不用退出 VR。灰色底板随之加高一行，音量条 / 删除菜单展开时仍不会露在板外。标题与其它 HUD 数字一样按眼缓冲实际像素栅格化（1 texel = 1 像素），Pico / Quest 换分辨率不会发虚。

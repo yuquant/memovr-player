@@ -783,6 +783,37 @@ struct OpenXrProgram : IOpenXrProgram {
         return maxR > 0.f ? maxR : rates[0];
     }
 
+    /**
+     * Quest 3 only: OSV (190-FISHEYE) and QooCam 3 Ultra (200-FISHEYE-TB) run at
+     * 50 fps, which is not an integer divisor of any 72/90/120 Hz mode.
+     * ChooseRefreshHz() still picked 90 Hz as the "closest 2x" (50*2~=90, 10 %
+     * error), so the app held the runtime in a 90 Hz steady state with repeated
+     * 72 <-> 90 renegotiations. That state produced <1 s screen-space stripes /
+     * snow (one per eye, X-shaped, head locked, worst on dark backgrounds):
+     * 50 fps into 90 Hz is a non-integer ASW/PTW reprojection and leaves little
+     * DSC/DSI margin. Locking to the default 72 Hz steady state removes the
+     * artifacts even though DisplaySyncGate still probes 90 Hz briefly. Pico 4
+     * never enters a 90 Hz steady state, so it is unaffected.
+     */
+    bool NeedsRefreshLock(const std::vector<float>& rates, float contentFps) const {
+#if defined(VR_PLATFORM_QUEST)
+        const bool heavyFisheye = m_options.VideoMode == "200-FISHEYE-TB" ||
+                                  m_options.VideoMode == "190-FISHEYE";
+        if (!heavyFisheye || contentFps < 10.f) return false;
+        for (float r : rates) {
+            // Only modes ChooseRefreshHz() actually considers for fisheye (<= 90 Hz).
+            if (r < 60.f || r > 90.f) continue;
+            const float ratio = r / contentFps;
+            if (std::fabs(ratio - std::round(ratio)) < 0.02f) return false;
+        }
+        return true;
+#else
+        (void)rates;
+        (void)contentFps;
+        return false;
+#endif
+    }
+
     void RequestDisplayRefresh(float contentFps) {
         if (!m_pfnEnumRefreshRates || !m_pfnRequestRefreshRate || m_session == XR_NULL_HANDLE) return;
         uint32_t count = 0;
@@ -797,7 +828,29 @@ struct OpenXrProgram : IOpenXrProgram {
             for (float r : rates) rateList += Fmt(" %.0f", r);
             Log::Write(Log::Level::Info, Fmt("available refresh rates:%s", rateList.c_str()));
         }
-        const float want = ChooseRefreshHz(rates, contentFps);
+        // Shipping fix (1.32.0): `debug.player.force_hz` is retained only as a
+        // diagnostic override, so the behavior can be A/B compared against the old
+        // logic inside one session without relaunching:
+        //   unset / 0  = fixed behavior (never chase 90 Hz for 50 fps fisheye)
+        //   72/90/120  = request exactly that rate
+        //   -1         = never call xrRequestDisplayRefreshRateFB at all
+        //   -2         = old ChooseRefreshHz behavior (pre-1.32.0 A/B reference)
+        char value[PROP_VALUE_MAX] = {};
+        const float force = (__system_property_get("debug.player.force_hz", value) > 0)
+                                ? (float)std::atof(value) : 0.f;
+        if (force < -0.5f && force > -1.5f) return;  // -1: leave the runtime alone
+        float want = ChooseRefreshHz(rates, contentFps);
+        if (force >= 60.f && force <= 120.f) {
+            want = force;
+        } else if (force > -1.5f && NeedsRefreshLock(rates, contentFps)) {
+            // Hold the lowest available mode (the runtime default, 72 Hz on Quest 3)
+            // as the steady state instead of the app-driven 90 Hz state.
+            float lowest = 0.f;
+            for (float r : rates) {
+                if (r >= 60.f && (lowest <= 0.f || r < lowest)) lowest = r;
+            }
+            if (lowest > 0.f) want = lowest;
+        }
         if (m_appliedRefreshHz > 0.f && std::fabs(want - m_appliedRefreshHz) < 0.2f) return;
         const XrResult rr = m_pfnRequestRefreshRate(m_session, want);
         if (XR_SUCCEEDED(rr)) m_appliedRefreshHz = want;
@@ -824,7 +877,25 @@ struct OpenXrProgram : IOpenXrProgram {
 #endif
     }
 
+    /**
+     * Keep `debug.player.force_hz` hot-swappable so the fix can be A/B compared inside
+     * one session without relaunching. The shipping default (no prop) already applies
+     * the fix in RequestDisplayRefresh(); this only re-issues the request when the
+     * override value changes, and RequestDisplayRefresh() dedupes identical rates.
+     */
+    void MaybeApplyForceHz() {
+        static float s_lastForceHz = -1.f;
+        char value[PROP_VALUE_MAX] = {};
+        const float force = (__system_property_get("debug.player.force_hz", value) > 0)
+                                ? (float)std::atof(value) : 0.f;
+        if (std::fabs(force - s_lastForceHz) < 0.01f) return;
+        s_lastForceHz = force;
+        Log::Write(Log::Level::Info, Fmt("refresh hz override=%.1f", force));
+        if (m_refreshMatchedFps >= 10.f) RequestDisplayRefresh(m_refreshMatchedFps);
+    }
+
     void SyncPlaybackScheduling() {
+        MaybeApplyForceHz();
 #ifdef XR_USE_PLATFORM_ANDROID
         if (m_pfnSetAndroidThread && m_session != XR_NULL_HANDLE) {
             RegisterAndroidThread(XR_ANDROID_THREAD_TYPE_RENDERER_MAIN_KHR, (uint32_t)gettid(),
