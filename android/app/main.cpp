@@ -68,7 +68,9 @@ static void PumpEvents(android_app* app) {
     for (;;) {
         int events;
         struct android_poll_source* source;
-        if (ALooper_pollAll(0, nullptr, &events, (void**)&source) < 0) {
+        // NDK 27 marks ALooper_pollAll unavailable (it may ignore wakes).
+        // In this drain loop pollOnce is equivalent: one event per iteration.
+        if (ALooper_pollOnce(0, nullptr, &events, (void**)&source) < 0) {
             break;
         }
         if (source != nullptr) {
@@ -216,7 +218,9 @@ void android_main(struct android_app* app) {
         while (app->destroyRequested == 0 && !appState.Resumed) {
             int events;
             struct android_poll_source* source;
-            if (ALooper_pollAll(-1, nullptr, &events, (void**)&source) < 0) {
+            // NDK 27: pollOnce is the supported API; this loop processes one
+            // event at a time and re-checks destroyRequested/Resumed each pass.
+            if (ALooper_pollOnce(-1, nullptr, &events, (void**)&source) < 0) {
                 break;
             }
             if (source != nullptr) {

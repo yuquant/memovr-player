@@ -4259,7 +4259,9 @@ ksGpuWindowEvent ksGpuWindow_ProcessEvents(ksGpuWindow *window) {
         int events;
         struct android_poll_source *source;
         const int timeoutMilliseconds = (window->windowActive == false && window->app->destroyRequested == 0) ? -1 : 0;
-        if (ALooper_pollAll(timeoutMilliseconds, NULL, &events, (void **)&source) < 0) {
+        // NDK 27 marks ALooper_pollAll unavailable (it may ignore wakes).
+        // This loop drains one event per pass, so pollOnce is equivalent.
+        if (ALooper_pollOnce(timeoutMilliseconds, NULL, &events, (void **)&source) < 0) {
             break;
         }
 
