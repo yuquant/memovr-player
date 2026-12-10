@@ -314,6 +314,24 @@ public final class Mp4Probe {
      */
     static String detectFromBytes(byte[] buf, int[] preferredSize) {
         if (buf == null || buf.length < 16) return MODE_2D;
+        // Authoritative coded size: a clear 2:1 packing decides the projection before any
+        // fourcc heuristic. KAVR-524 PART4 (8192×4096 SBS ERP) has the literal bytes
+        // "djmd" inside its chunk-offset table; the old djmd check forced 190-FISHEYE and
+        // native ReclassifyVideoModeBySize() skips OSV, so the SBS video played as fisheye.
+        // Real DJI .osv reports a square per-lens size and still reaches the djmd branch.
+        if (preferredSize != null && preferredSize.length >= 2
+                && preferredSize[0] >= 16 && preferredSize[1] >= 16) {
+            int pw = preferredSize[0];
+            int ph = preferredSize[1];
+            if (isApproxTbFisheyeAspect(pw, ph)) {
+                Log.i(TAG, "mode=" + MODE_TB_FISHEYE_200 + " mmr-size=" + pw + "x" + ph);
+                return MODE_TB_FISHEYE_200;
+            }
+            if (isApproxSbsErpAspect(pw, ph)) {
+                Log.i(TAG, "mode=" + MODE_SBS_ERP_VR180 + " mmr-size=" + pw + "x" + ph);
+                return MODE_SBS_ERP_VR180;
+            }
+        }
         // DJI .osv: dual fisheye + djmd. Without this, a square HEVC sample
         // looks like flat 2D when the file browser omits the .osv name.
         if (hasDjmdTrack(buf)) {
@@ -408,7 +426,16 @@ public final class Mp4Probe {
         return new int[]{w, h};
     }
 
-    /** True when an stsd / sample entry fourcc {@code djmd} appears in the scan window. */
+    /**
+     * True when a DJI {@code djmd} box header appears in the scan window.
+     * <p>
+     * The fourcc alone is not evidence: 8K SBS MP4s carry the bytes "djmd" inside their
+     * chunk-offset tables (KAVR-524 PART4 hits at moov+3.3MB) and a bare match used to be
+     * enough to tag the file 190-FISHEYE. Require a plausible box header (size field right
+     * before the fourcc) and a payload that starts like a real box body — DJI writes a
+     * full-box version/flags of 0 (prev size 20) or a child box such as {@code dinf}
+     * (prev size 8). All sampled .osv files show exactly those two shapes.
+     */
     private static boolean hasDjmdTrack(byte[] buf) {
         int i = 0;
         while (i + 8 <= buf.length) {
@@ -416,12 +443,27 @@ public final class Mp4Probe {
             if (idx < 0) return false;
             if (idx >= 4) {
                 long size = u32be(buf, idx - 4);
-                if (size >= 8 && size < Integer.MAX_VALUE) return true;
+                if (size >= 8L && size < Integer.MAX_VALUE && djmdBodyLooksLikeBox(buf, idx + 4)) {
+                    return true;
+                }
             }
-            if (idx >= 8 && idx + 4 <= buf.length) return true;
             i = idx + 4;
         }
         return false;
+    }
+
+    /** Body of a real {@code djmd} box: version/flags 0, or a printable child box header. */
+    private static boolean djmdBodyLooksLikeBox(byte[] buf, int body) {
+        if (body + 4 > buf.length) return false;
+        if (u32be(buf, body) == 0L) return true;
+        if (body + 8 > buf.length) return false;
+        long child = u32be(buf, body);
+        if (child < 8L || child > 1024L * 1024L) return false;
+        for (int k = 0; k < 4; k++) {
+            int c = buf[body + 4 + k] & 0xff;
+            if (c < 0x20 || c > 0x7e) return false;
+        }
+        return true;
     }
 
     /** Width ≈ 2×height → VR180 side-by-side equirect. */

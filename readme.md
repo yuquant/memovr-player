@@ -71,6 +71,7 @@ adb logcat -d | grep -E "dsi_display_set_mode|DisplaySyncGate" # 偶发 90 尖�
 
 ## TODO
 
+- 视频切换过场
 - 照片缓存加载似乎没有生效
 - 羽化和智能遮罩
 - 建议收集
