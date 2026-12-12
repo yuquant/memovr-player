@@ -1,9 +1,12 @@
-# Build APK and install to a connected Pico over ADB.
-# Usage:  powershell -ExecutionPolicy Bypass -File D:\projects\vr_cam_player\install.ps1
+# Build APK and install to a connected headset over ADB.
+# Usage:  powershell -ExecutionPolicy Bypass -File .\install.ps1
+#         $env:VR_FLAVOR = 'quest'; .\install.ps1        # Quest 3 / 3S
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $MyInvocation.MyCommand.Path
-$env:JAVA_HOME = 'C:\Program Files\Microsoft\jdk-17.0.20.101-hotspot'
-$env:ANDROID_SDK_ROOT = 'C:\Android\Sdk'
+# Use the toolchain already configured in this shell; only fall back to the
+# defaults below when JAVA_HOME / ANDROID_SDK_ROOT are not set.
+if (-not $env:JAVA_HOME) { $env:JAVA_HOME = 'C:\Program Files\Microsoft\jdk-17.0.20.101-hotspot' }
+if (-not $env:ANDROID_SDK_ROOT) { $env:ANDROID_SDK_ROOT = 'C:\Android\Sdk' }
 $adb = Join-Path $env:ANDROID_SDK_ROOT 'platform-tools\adb.exe'
 $apk = Join-Path $root 'MemoVR.apk'
 
@@ -15,24 +18,20 @@ $flavor = if ($env:VR_FLAVOR) { $env:VR_FLAVOR } else { 'pico' }
 $assembleTask = "assemble$($flavor.Substring(0,1).ToUpper() + $flavor.Substring(1))Debug"
 $builtApk = Join-Path $root "android\build\outputs\apk\$flavor\debug\MemoVR-$flavor-debug.apk"
 
-# Keep in-app About page in sync with the repo guide before compile.
-# Build the Chinese filename via code points so the .ps1 need not be UTF-8 with BOM.
-$guideName = -join ([char[]]@(0x8F6F, 0x4EF6, 0x4F7F, 0x7528, 0x8BF4, 0x660E)) + '.md'
-$guideSrc = Join-Path $root $guideName
+# Keep the in-app About page in sync with the repo guide before compiling.
+# docs/user-guide.md and docs/user-guide.en.md are the single source of truth.
+$guideSrc = Join-Path $root 'docs\user-guide.md'
+$guideEnSrc = Join-Path $root 'docs\user-guide.en.md'
 $guideDstDir = Join-Path $root 'android\app\assets'
-$guideDst = Join-Path $guideDstDir 'user_guide.md'
 if (-not (Test-Path -LiteralPath $guideSrc)) {
-    # Fallback: any root *.md other than readme.md
-    $guideSrc = Get-ChildItem -LiteralPath $root -File -Filter '*.md' |
-        Where-Object { $_.Name -notin @('readme.md', 'README.md') } |
-        Select-Object -First 1 -ExpandProperty FullName
-}
-if (-not $guideSrc -or -not (Test-Path -LiteralPath $guideSrc)) {
-    throw "guide md not found under $root"
+    throw "guide md not found: $guideSrc"
 }
 New-Item -ItemType Directory -Force -Path $guideDstDir | Out-Null
-Copy-Item -LiteralPath $guideSrc -Destination $guideDst -Force
-Write-Host "Synced guide -> $guideDst"
+Copy-Item -LiteralPath $guideSrc -Destination (Join-Path $guideDstDir 'user_guide.md') -Force
+if (Test-Path -LiteralPath $guideEnSrc) {
+    Copy-Item -LiteralPath $guideEnSrc -Destination (Join-Path $guideDstDir 'user_guide_en.md') -Force
+}
+Write-Host "Synced guide -> $guideDstDir"
 
 Set-Location (Join-Path $root 'android')
 & .\gradlew.bat $assembleTask --no-daemon

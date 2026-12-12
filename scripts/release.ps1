@@ -144,4 +144,4 @@ Write-Host ''
 Write-Host "Release v$Version ready." -ForegroundColor Green
 Write-Host "  Pico Store : dist\MemoVR-$Version-pico-release.apk"
 Write-Host "  Meta Quest : dist\MemoVR-$Version-quest-release.apk"
-Write-Host '  Remember to add the version entry to readme.md if you have not already.'
+Write-Host '  Remember to add the version entry to CHANGELOG.md if you have not already.'

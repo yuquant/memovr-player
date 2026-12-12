@@ -34,8 +34,17 @@ Thumbs.db
 # Local logcat / memory captures (adb dumps, bugreports)
 logs/
 /test_file
-/scripts
 /diag
+# scripts/ is tracked (build-all.ps1, release.ps1, git-push.ps1) but the adb dumps
+# and bugreport extractions that pile up next to them are not.
+scripts/*.zip
+scripts/*.txt
+scripts/bugreport_extract/
 沉浸式山湖VR徽标.png
 MemoVR未来视界徽标-removebg-preview.png
 /.workbuddy
+# Third-party helper (APKTool based), kept local only
+scripts/Remove-APK-Permissions.ps1
+
+# Stray decompiled / build residue
+/com/

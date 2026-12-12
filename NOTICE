@@ -1,0 +1,57 @@
+MemoVR Player
+Copyright 2026 memovr
+
+This product is licensed under the Apache License, Version 2.0 (see LICENSE).
+
+This product includes software developed by third parties. The notices below
+are provided in accordance with their respective licenses. Full license texts
+ship with each upstream project.
+
+
+1. Khronos Group OpenXR SDK / hello_xr sample (Apache-2.0)
+   Portions of the native renderer, platform layer and OpenXR program are
+   derived from the OpenXR SDK sample code:
+   Copyright (c) 2017-2022 The Khronos Group Inc.
+   SPDX-License-Identifier: Apache-2.0
+   The derived source files retain their original copyright headers.
+
+2. Oboe (Apache-2.0)
+   Copyright 2015-2021 Google Inc.
+   Bundled as android/libs/oboe-1.6.0.aar.
+
+3. Khronos OpenXR Android Loader (Apache-2.0)
+   org.khronos.openxr:openxr_loader_for_android, used by the "quest" flavor.
+
+4. smbj (Apache-2.0)
+   Copyright Jeroen van Erp and contributors (com.hierynomus:smbj:0.11.5).
+
+5. dcerpc (BSD-3-Clause)
+   Copyright Rapid7 (com.rapid7.client:dcerpc:0.12.13).
+
+6. Bouncy Castle (Bouncy Castle License, MIT-style)
+   Copyright The Legion of the Bouncy Castle Inc.
+   (org.bouncycastle:bcprov-jdk15to18:1.78.1).
+
+7. SLF4J (MIT)
+   Copyright QOS.ch (org.slf4j:slf4j-nop:1.7.36).
+
+8. Guava (Apache-2.0)
+   Copyright Google LLC (com.google.guava:guava:31.1-android).
+
+9. PICO OpenXR SDK
+   The "pico" flavor bundles a prebuilt libopenxr_loader.so and the OpenXR
+   headers from the PICO OpenXR SDK, redistributed under the terms shipped
+   with that SDK. PICO, PICO 4 and PICO OS are trademarks of ByteDance /
+   PICO Immersive.
+
+
+TRADEMARKS
+
+The "MemoVR" name, the application icon and the project logo are trademarks
+of the project author. They are NOT licensed under the Apache License 2.0:
+do not use them to promote or name derived products without permission.
+
+Meta Quest, Quest 3 and Quest 3S are trademarks of Meta Platforms, Inc.
+Android is a trademark of Google LLC. All other trademarks are the property
+of their respective owners. This project is not affiliated with, endorsed by
+or sponsored by any of the companies above.

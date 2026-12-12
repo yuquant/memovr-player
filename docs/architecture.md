@@ -1,35 +1,43 @@
 # MemoVR Player — 代码结构说明
 
-面向后期维护。工程从 Pico `OpenXR_VideoPlayer_Demo` 改来，目标是在 **Pico 4** 上直接播放改装版大疆 Osmo 360 的 `.osv`（195° 鱼眼双目，模式名仍叫 `190-FISHEYE`）。
+面向后期维护。工程从 Pico `OpenXR_VideoPlayer_Demo`（OpenXR SDK 示例）改来，目标是在 **PICO 4 / PICO OS 6 /
+Quest 3** 上直接播放改装版大疆 Osmo 360 的 `.osv`（195° 鱼眼双目，模式名仍叫 `190-FISHEYE`）。
 
 包名：`com.vrcam.osvplayer`  
 成品 APK：项目根目录 `MemoVR.apk`  
-Native 库：`libplayer.so` + Pico `libopenxr_loader.so`
+Native 库：`libplayer.so` + PICO `libopenxr_loader.so`（Quest flavor 用 Khronos loader）
+
+> 相关文档：[构建与安装](build.md) · [发版与分支](release.md) · [使用说明](user-guide.md) ·
+> [案例：Quest 3 播放伪影](case-studies/quest3-osv-stripe-artifact.md) · [变更记录](../CHANGELOG.md)
 
 ---
 
 ## 1. 目录
 
 ```
-vr_cam_player/
-├── 需求文档.md              原始需求
-├── readme.md                版本记录 / 待办
-├── 开发环境.md              工具链版本 / 本机安装清单
-├── 代码结构.md              本文
-├── install.ps1              编译并 adb install
-├── MemoVR.apk               最近一次 debug 包
-├── *.osv                    本地测试片源（不要提交大文件）
+vr-player/
+├── README.md                项目说明 / 路线图
+├── README.en.md             英文说明
+├── CHANGELOG.md             版本记录
+├── CONTRIBUTING.md          贡献指南
+├── LICENSE / NOTICE         许可与第三方组件归属
+├── install.ps1              编译并 adb install（单平台调试）
 ├── android/                 真正的工程（Gradle + CMake）
+│   ├── build.gradle         版本号唯一来源 / flavor / 签名 / 依赖
 │   ├── app/
-│   │   ├── AndroidManifest.xml
 │   │   ├── java/com/vrcam/osvplayer/   Java 启动层
 │   │   ├── *.cpp / *.h                 Native 播放 / 渲染
+│   │   ├── manifests/{pico,quest}/AndroidManifest.xml
+│   │   ├── assets/                     内置使用说明（构建时从 docs/ 同步）
 │   │   └── CMakeLists.txt              上游 Demo 残留，实际不用
 │   ├── CMakeLists.txt                  真正参与编译的 CMake
-│   ├── build.gradle
-│   ├── openxr_loader/                  Pico OpenXR loader（预编译 so + 头文件）
+│   ├── openxr_loader/                  PICO OpenXR loader（预编译 so + 头文件）
+│   ├── jniLibs_quest/                  Quest 侧 loader 依赖
 │   └── libs/oboe-1.6.0.aar             音频
-└── third_party/OpenXR_VideoPlayer_Demo 上游参考，不要改这里当产品代码
+├── scripts/                 build-all.ps1 / release.ps1 / git-push.ps1
+├── docs/                    本文 + 构建 / 发版 / 使用说明 / 案例
+├── tools/vibelab/           PICO Vibe Lab 提交仓库同步工具
+└── .github/workflows/build.yml  CI：pico/quest × debug/release
 ```
 
 日常只动 `android/app/`。`graphicsplugin_d3d*`、`graphicsplugin_vulkan*`、桌面 platform 插件仍在目录里，但 **CMake 已排除**，Pico 上只走 OpenGL ES。
@@ -238,7 +246,9 @@ EndVideoFrame()         // inStereoRender = false
 | `debug.player.dump_eye <前缀>` | 渲染约 240 帧后把**左右眼缓冲**各存一张 P6 PPM（视频画面，未叠 HUD）到 `<前缀>_e{0,1}_{w}x{h}.ppm`，每进程一次。Pico 的 `screencap`/`screenrecord` 拿不到 VR 层（白屏），这是唯一能看真实渲染像素的办法；用完记得 `setprop debug.player.dump_eye ''` 并把文件删掉（每张 15 MB，路径要可写，例如 `/data/data/com.vrcam.osvplayer/files/eye`，用 `run-as` 取回） |
 | `debug.player.stab` | `0` = 关掉 `.osv` 的陀螺仪稳定（`uStab` 恒 identity），用来区分「稳定矩阵算错」和「解码/投影问题」 |
 
-读 PPM 的脚本在 `diag/eye_dump_ppm.py`（PPM→PNG，并把 sRGB 缓冲被 `glReadPixels` 解成线性的值重新编码回来）和 `diag/eye_crop_compare.py`（按同一视角裁两张图并排，比较不同分辨率）。
+读 PPM 的脚本是作者本地的排障工具（`diag/eye_dump_ppm.py` 把 PPM 转 PNG、并把 sRGB 缓冲被 `glReadPixels`
+解成线性的值重新编码回来；`diag/eye_crop_compare.py` 按同一视角裁两张图并排比较分辨率），
+`diag/` 目录不随仓库发布。
 
 ### 7.1 HUD 文字（时间 / 缓冲速度 / 慢放标签）
 
@@ -390,7 +400,7 @@ logcat：`adb logcat -s player:E`
 
 ## 11. 编译与安装
 
-依赖版本、安装清单与环境变量见 **`开发环境.md`**。
+依赖版本、安装清单与环境变量见 **[build.md](build.md)**。
 
 一键（头显需开 USB 调试）：
 
@@ -424,7 +434,7 @@ CMake 产物名是 `player`（`libplayer.so`），`VrActivity` 的 `android.app.
 | CMake 宏 | `-DVR_PLATFORM=PICO` → `VR_PLATFORM_PICO=1`（默认分支） | `-DVR_PLATFORM=QUEST` → `VR_PLATFORM_QUEST=1` |
 | OpenXR loader | 仓库内 `openxr_loader/arm64-v8a/libopenxr_loader.so` | Maven `org.khronos.openxr:openxr_loader_for_android`（`OpenXR::openxr_loader`） |
 | 头文件 | `openxr_loader/include`（Pico SDK，1.0.24） | 同一个目录优先，因此也按 1.0.24 编译 |
-| minSdk / targetSdk | 26 / 29 | 29 / 34 |
+| minSdk / targetSdk | 26 / 35（一个 APK 覆盖 PICO OS 5 与 OS 6） | 29 / 34 |
 | 清单 | `app/manifests/pico/AndroidManifest.xml`（传统存储权限、`pvr.app.type`） | `app/manifests/quest/AndroidManifest.xml`（Khronos OpenXR 权限） |
 | 色彩 | 眼缓冲都优先 `GL_SRGB8_ALPHA8`，默认档位由 `ConfigureColorPipeline()` 按实际格式决定（D-Log=2，Q3U/SBS/2D 直出=0；仅线性缓冲时回退 1） |
 | 眼缓冲 | 约 2160，超采样 1.5× | 约 2208，超采样 1.75× |
@@ -440,12 +450,12 @@ CMake 产物名是 `player`（`libplayer.so`），`VrActivity` 的 `android.app.
 一次发版：
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File .\scripts\release.ps1 -Version 1.29.0 -NotesFile 发布说明.md
+powershell -ExecutionPolicy Bypass -File .\scripts\release.ps1 -Version 1.33.1 -NotesFile 发布说明.md
 ```
 
-它会改版本号 → 构建 pico/quest release → 验签 → 提交 → 打 `v1.29.0` → 推送 → `gh release`（两个 APK 都挂上）。工作区有其它改动默认拒绝执行，避免脏改动进 tag；`-DryRun` / `-SkipPush` / `-SkipUpload` 可按需拆步。CI 见 `.github/workflows/build.yml`，每次 push/PR 都会构建 pico/quest × debug/release 四个变体。
+它会改版本号 → 构建 pico/quest release → 验签 → 提交 → 打 `v1.33.1` → 推送 → `gh release`（两个 APK 都挂上）。工作区有其它改动默认拒绝执行，避免脏改动进 tag；`-DryRun` / `-SkipPush` / `-SkipUpload` 可按需拆步。CI 见 `.github/workflows/build.yml`，每次 push/PR 都会构建 pico/quest × debug/release 四个变体。
 
-完整流程与参数见 **`开发环境.md`** 和 **`git相关命令.md`**。
+完整流程与参数见 **[release.md](release.md)** 与 **[build.md](build.md)**。
 
 ---
 
@@ -471,4 +481,4 @@ powershell -ExecutionPolicy Bypass -File .\scripts\release.ps1 -Version 1.29.0 -
 | 循环播放 | `player.cpp` EOS 分支 |
 | 浏览页已播进度条 | `LauncherActivity.addWatchedProgressBar()`；`VideoPrefs.progressFraction()`（读 `maxpos` 高水位）；`CPlayer::getMaxPositionUs()` / `notePositionUs()` |
 
-产品化时建议：去掉左下角色块、把手柄调色收进正式菜单（见 `readme.md` 待办：进度条、LUT、校准）。
+产品化时建议：去掉左下角色块、把手柄调色收进正式菜单（见 [README 路线图](../README.md#路线图--todo)：LUT、校准）。
