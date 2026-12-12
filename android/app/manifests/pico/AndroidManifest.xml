@@ -1,7 +1,9 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
-    <!-- Pico runs Android 10 (API 29) and has no all-files access path: legacy runtime
-         storage permissions are required for local browse/play/delete. -->
+    <!-- One PICO APK covers both OS 5 (PICO 4 / Android 10) and OS 6 (Space Pro / Android 15):
+         - OS 5: these legacy runtime permissions grant local browse/play/delete.
+         - OS 6: they are inert; MANAGE_EXTERNAL_STORAGE in the main manifest takes over.
+         maxSdkVersion caps keep them from affecting newer platforms. -->
     <uses-permission
         android:name="android.permission.READ_EXTERNAL_STORAGE"
         android:maxSdkVersion="32" />

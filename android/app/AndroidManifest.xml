@@ -16,10 +16,10 @@
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
-    <!-- Legacy shared-storage permissions live in manifests/pico only: the Pico flavor
-         targets API 29 and still needs the runtime grant. Quest targets API 34, so both
-         are inert there (maxSdkVersion caps them below the OS level) and local access
-         goes through MANAGE_EXTERNAL_STORAGE. -->
+    <!-- All-files access for Android 11+ (PICO OS 6 / Space Pro, Quest). Legacy
+         READ/WRITE_EXTERNAL_STORAGE for PICO OS 5 (PICO 4) live in manifests/pico,
+         capped by maxSdkVersion so they do not leak onto newer platforms.
+         The app picks the right path at runtime via SDK_INT in LauncherActivity. -->
     <uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE" />
     <!-- 播放器不需要媒体库/照片位置权限。按 Meta 官方清单收敛做法
          (https://developers.meta.com/vr/resources/permissions-remove/)：

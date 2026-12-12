@@ -1,6 +1,6 @@
 def OBOE_SDK_ROOT = file("${buildDir}/Oboe")
 
-// Release signing: copy keystore.properties.example 闁?keystore.properties (gitignored).
+// Release signing: copy keystore.properties.example -> keystore.properties (gitignored).
 def keystorePropertiesFile = rootProject.file("keystore.properties")
 def keystoreProperties = new Properties()
 if (keystorePropertiesFile.exists()) {
@@ -15,7 +15,7 @@ buildscript {
         mavenCentral()
     }
     dependencies {
-        classpath 'com.android.tools.build:gradle:7.2.2'
+        classpath 'com.android.tools.build:gradle:8.13.0'
     }
 }
 
@@ -31,8 +31,9 @@ allprojects {
 apply plugin: 'com.android.application'
 
 android {
-    compileSdkVersion 34
-    ndkVersion "25.2.9519653"
+    namespace 'com.vrcam.osvplayer'
+
+    compileSdk 35
 
     // Single source of truth for the app version. Bump only this line when cutting a
     // release; versionCode is derived so the two can never drift.
@@ -49,17 +50,15 @@ android {
 
     defaultConfig {
         applicationId "com.vrcam.osvplayer"
-        minSdkVersion 26
+        minSdk 26
         // Keep the highest targetSdk here: lint's ExpiredTargetSdkVersion check reads
-        // defaultConfig only, so a flavor-only 34 makes lintVitalQuestRelease fail.
-        // Pico overrides this down to 29 in its flavor below.
-        targetSdkVersion 34
+        // defaultConfig only, so a flavor-only value makes lintVital fail.
+        // Pico targets 35 (OS5 legacy storage still works via maxSdkVersion-capped
+        // permissions; OS6 uses MANAGE_EXTERNAL_STORAGE). Quest overrides to 34 below.
+        targetSdk 35
         versionCode appVersionCode
         versionName appVersionName
 
-        shaders {
-            glslcArgs.addAll(['-c', '-g'])
-        }
         externalNativeBuild {
             cmake {
                 abiFilters "arm64-v8a"
@@ -68,11 +67,13 @@ android {
         }
     }
 
-    flavorDimensions "device"
+    flavorDimensions += ['device']
     productFlavors {
         pico {
             dimension "device"
-            targetSdkVersion 29
+            // One PICO APK covers both PICO 4 (OS5 / API 29) and Space Pro (OS6 / API 35).
+            // Storage access is chosen at runtime by SDK_INT in LauncherActivity.
+            targetSdk 35
             externalNativeBuild {
                 cmake {
                     arguments '-DVR_PLATFORM=PICO'
@@ -81,8 +82,8 @@ android {
         }
         quest {
             dimension "device"
-            minSdkVersion 29
-            targetSdkVersion 34
+            minSdk 29
+            targetSdk 34
             versionNameSuffix "-quest3"
             externalNativeBuild {
                 cmake {
@@ -107,7 +108,7 @@ android {
         release {
             minifyEnabled false
             // Prefer upload keystore; fall back to debug only when properties are absent
-            // (e.g. fresh clone without secrets 闁?not for store upload).
+            // (e.g. fresh clone without secrets -> not for store upload).
             if (keystorePropertiesFile.exists()) {
                 signingConfig signingConfigs.release
             } else {
@@ -120,12 +121,13 @@ android {
     }
 
     compileOptions {
-        sourceCompatibility JavaVersion.VERSION_11
-        targetCompatibility JavaVersion.VERSION_11
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
     }
 
     buildFeatures {
         prefab true
+        buildConfig false
     }
 
     sourceSets {
@@ -147,22 +149,24 @@ android {
         }
     }
 
-    packagingOptions {
+    packaging {
         jniLibs {
-            useLegacyPackaging true
+            useLegacyPackaging = true
+            pickFirsts += ['lib/arm64-v8a/libopenxr_loader.so',
+                           'lib/arm64-v8a/liboboe.so']
+            // Quest store: 64-bit only. OpenXR AAR also ships 32-bit / desktop ABIs -> strip.
+            excludes += ['lib/armeabi/**',
+                         'lib/armeabi-v7a/**',
+                         'lib/x86/**',
+                         'lib/x86_64/**']
         }
-        pickFirst 'lib/arm64-v8a/libopenxr_loader.so'
-        pickFirst 'lib/arm64-v8a/liboboe.so'
-        // Quest store: 64-bit only. OpenXR AAR also ships 32-bit / desktop ABIs 闁?strip them.
-        exclude 'lib/armeabi/**'
-        exclude 'lib/armeabi-v7a/**'
-        exclude 'lib/x86/**'
-        exclude 'lib/x86_64/**'
-        exclude 'META-INF/DEPENDENCIES'
-        exclude 'META-INF/LICENSE'
-        exclude 'META-INF/LICENSE.txt'
-        exclude 'META-INF/NOTICE'
-        exclude 'META-INF/NOTICE.txt'
+        resources {
+            excludes += ['META-INF/DEPENDENCIES',
+                         'META-INF/LICENSE',
+                         'META-INF/LICENSE.txt',
+                         'META-INF/NOTICE',
+                         'META-INF/NOTICE.txt']
+        }
     }
 
     externalNativeBuild {
@@ -179,12 +183,18 @@ dependencies {
     questImplementation 'org.khronos.openxr:openxr_loader_for_android:1.1.63'
     // 0.11.5: auth/open stable on Android (0.14 unsigned-SMB2 path can hang on some NAS/Windows)
     implementation('com.hierynomus:smbj:0.11.5') {
+        // Gradle 8 conflict resolution may promote smbj to 0.12.2 via dcerpc, which
+        // pulls bcprov-jdk18on; exclude both legacy variants so only the explicit
+        // bcprov-jdk15to18:1.78.1 below is on the classpath.
         exclude group: 'org.bouncycastle', module: 'bcprov-jdk15on'
+        exclude group: 'org.bouncycastle', module: 'bcprov-jdk18on'
     }
     implementation 'org.bouncycastle:bcprov-jdk15to18:1.78.1'
     implementation 'org.slf4j:slf4j-nop:1.7.36'
     // Share enumeration (NetShareEnum via SRVSVC)
     implementation('com.rapid7.client:dcerpc:0.12.13') {
+        // dcerpc brings smbj 0.12.2 + bcprov-jdk18on; we pin smbj 0.11.5 and
+        // bcprov-jdk15to18 above, so drop dcerpc's copies to avoid duplicate classes.
         exclude group: 'com.hierynomus', module: 'smbj'
         exclude group: 'org.bouncycastle', module: 'bcprov-jdk18on'
         exclude group: 'com.google.guava', module: 'guava'
