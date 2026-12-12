@@ -34,3 +34,25 @@ git rev-parse HEAD                 # 40 位 commit id，填到 Vibe Lab 平台
 
 > **红线**：提交给平台的 commit 不要 force push 或删除分支；每次更新都要新 commit
 > 并重新审核。
+
+## 编译带证书的包（真机测试用）
+
+VibeLab 提交仓库的 release 包**故意不签名**（平台统一签名），所以那个 unsigned APK
+不能直接装到真机。给朋友/真机测试时，用下面的脚本签名：
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\tools\vibelab\sign-release.ps1
+```
+
+脚本会：
+
+1. 读 `android/keystore.properties` 里的正式 keystore（`memovr-release.jks`，alias `memovr`）；
+2. 在 `vr-player-psp` 执行 `assembleRelease` 产出 unsigned 包（加 `-SkipBuild` 可跳过）；
+3. 用正式证书做 v1+v2+v3 签名，输出到 `tools/vibelab/dist/MemoVR-<版本>-signed.apk`（已 gitignore）；
+4. 验证签名并打印 `adb install` 命令。
+
+因为用的是**正式 keystore**，这个包和你现有的正式版是同一证书，朋友覆盖升级不会冲突。
+如果设备上装过不同证书的包（如 debug 包），需要先 `adb uninstall com.vrcam.osvplayer` 再装。
+
+> 注意：这个带证书的包**只用于真机测试**，不要提交给 Vibe Lab 平台；平台要的是
+> unsigned 包 + GitHub 仓库地址和 commit SHA，由平台自己签名。
