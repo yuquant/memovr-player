@@ -3938,24 +3938,32 @@ public class LauncherActivity extends Activity {
         Intent intent = new Intent(this, VrActivity.class);
         intent.putExtra(VrActivity.EXTRA_VIDEO_PATH, VrActivity.videoPath);
         startActivity(intent);
-        // PICO OS 5 hides the 2D launcher automatically once the VR session takes
-        // over the compositor. The OS 6 emulator has no such handoff: both the XR
-        // layer and this 2D window stay visible, so the browse window floats on
-        // top of the playing video. Hide our own window here; onResume() restores
-        // it when the user exits VR (VrActivity.exitToLauncher -> CLEAR_TOP).
-        // Harmless on real devices, where the 2D layer is already hidden.
+        // PICO OS 5 (Android 10) hides the 2D launcher automatically once the VR
+        // session takes over the compositor — do NOT finish it there (see
+        // hideBrowseWindowForVr). OS 6+ has no such handoff and needs the manual hide.
         hideBrowseWindowForVr();
     }
 
     /**
-     * Remove the 2D browse window while a VR session owns the display.
-     * On real PICO devices the system drops the 2D layer automatically; the OS 6
-     * emulator keeps compositing it on top of the XR frame, and even View.GONE
-     * leaves the Window's surface (and its last frame) visible. Finishing this
-     * activity removes the window entirely. VrActivity.exitToLauncher() brings a
-     * fresh instance back via CLEAR_TOP when VR exits.
+     * Remove the 2D browse window while a VR session owns the display, on OS 6+ only.
+     *
+     * On OS 6 (API 30+) the system keeps compositing the 2D window over the XR
+     * frame, and even View.GONE leaves the Window's surface (and its last frame)
+     * visible, so finishing the activity is the only way to hide it.
+     *
+     * On OS 5 / Android 10 (API 29, PICO 4) the system already drops the 2D layer.
+     * Finishing here destroys the task's root/LAUNCHER activity: then
+     * VrActivity.exitToLauncher()'s CLEAR_TOP|SINGLE_TOP can no longer bring the
+     * root back, and the native loop's 1500ms force-finish (main.cpp) tears down
+     * the now-empty task — pressing B quits the whole app instead of returning to
+     * browse. Keeping the activity merely stopped in the task restores the
+     * pre-OS6 behaviour, which worked correctly on PICO 4.
      */
     private void hideBrowseWindowForVr() {
+        if (Build.VERSION.SDK_INT < 30) {
+            android.util.Log.i("OsvLauncher", "OS5: keep browse window (system hides 2D layer)");
+            return;
+        }
         android.util.Log.i("OsvLauncher", "finish browse window for VR");
         finish();
     }

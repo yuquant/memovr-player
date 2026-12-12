@@ -90,6 +90,14 @@ adb logcat -d | grep -E "dsi_display_set_mode|DisplaySyncGate" # 偶发 90 尖�
 
 
 ## 版本更新记录
+- 1.33.1
+
+  修复 Pico 4（PICO OS 5 / Android 10）按 B 键退出播放时连同 App 一起退出、回不到浏览页的问题。原因是 1.33.0 为兼容 Space Pro（OS 6）在 `LauncherActivity.launchVrNow()` 里新增 `hideBrowseWindowForVr()`，**无条件 `finish()` 掉浏览页**——而浏览页是 task 的根 / LAUNCHER Activity。OS 5 上系统进入 VR 时本就会自动隐藏 2D 层、不需要这个 finish；finish 掉根 Activity 后，`exitToLauncher()` 的 `CLEAR_TOP|SINGLE_TOP` 再也找不到可复用的实例，加上 native 侧 1500ms 超时强制 `ANativeActivity_finish`（`main.cpp`），整个 task 被清空 → 直接退回桌面；Space Pro 上因系统本身就需要手动隐藏 2D 层、重建路径正常，故没暴露。`hideBrowseWindowForVr()` 改为只在 `SDK_INT >= 30`（OS 6+）执行 finish，OS 5 仅记录日志并保留浏览页在栈中（stop 状态），恢复 1.32.0 的返回行为。版本号 1.33.0 → 1.33.1。
+
+- 1.33.0
+
+  兼容 PICO OS 6 / Space Pro：升级 AGP 8.13 / compileSdk 35 / JDK 17 / NDK 27，Pico flavor 的 targetSdk 由 29 提到 35，一个 PICO APK 同时覆盖 OS 5（PICO 4）与 OS 6（Space Pro），按 `SDK_INT` 在运行时选择传统存储权限或 `MANAGE_EXTERNAL_STORAGE`；OS 6 上进入 VR 时主动 finish 2D 浏览窗口、退出时再恢复，避免浏览窗浮在视频上。
+
 - 1.32.0
 
   修复 Quest 3 播放 OSV 时偶发的「雪花 + 水波斜长条」伪影（左右眼各一道、双眼叠加像 X 形、约 1 秒、头转动时钉在镜片上、暗场更明显；本地与 SMB 都出现，Pico 4 没有）。根因是 app 为 50fps 鱼眼片源请求 **90 Hz 稳态**：`ChooseRefreshHz()` 按「最接近整数倍」选中 90 Hz（50×2≈90），Quest 3 因此长时间停在 90 Hz 并由 `DisplaySyncGate` 在 72↔90 间反复协商，在合成器 warp / ASW 非整数重投影 / DSC 链路产生屏幕空间的条带与噪点（ASW / SpaceWarp 的镜像畸变网格解释了「各一道 / X 形」的形态）。锁 72 后的日志复核显示切换仍有 29 次、只是稳态翻转为 72 Hz 而伪影消失 ⇒ 致病条件是 90 Hz 稳态，不是切换瞬间。修复：`RequestDisplayRefresh()` 新增 `NeedsRefreshLock()`，Quest 侧对帧率与 72/90 都不整除的重型鱼眼片源改为锁定最低可用档（72 Hz）且只请求一次，不再追 90 Hz；Pico flavor 保持原逻辑。此前逐项实测排除了 `eye_scale`、`layer_settings`、`gl_sync`（glFlush / glFinish）、`gpu_level`（GPU 降档）、`stab`（关陀螺防抖）等 app 侧参数，以及片源 / 解码 / 眼缓冲 / 提交时序（6 张眼缓冲 dump 干净、57MB 日志无 Codec2 / kgsl fault）。1.32.0 起默认生效，不需要任何 `setprop`；保留 `debug.player.force_hz` 作为同一会话可热切的诊断覆盖（`0`=修复 / `72|90|120`=强制 / `-1`=不请求 / `-2`=旧逻辑 A/B）。现象、原因、修改方法与验证命令见开头「已解决」一节，完整排查证据见 `diag/osv-stripe-artifact.md`。
