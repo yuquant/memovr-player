@@ -1452,6 +1452,12 @@ public class LauncherActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
+        // Only restore the 2D browse window after a real exit from VR. The extra
+        // onResume that fires while the XR session is still starting must NOT
+        // bring it back, otherwise the browse window floats over the video on OS 6.
+        if (VrActivity.returnedFromVr.getAndSet(false)) {
+            showBrowseWindowAfterVr();
+        }
         if (mThumbs != null) mThumbs.resumeAfterPlayback();
         refreshUsbSideNav();
         if (mDeferredDelete) return;
@@ -3932,6 +3938,39 @@ public class LauncherActivity extends Activity {
         Intent intent = new Intent(this, VrActivity.class);
         intent.putExtra(VrActivity.EXTRA_VIDEO_PATH, VrActivity.videoPath);
         startActivity(intent);
+        // PICO OS 5 hides the 2D launcher automatically once the VR session takes
+        // over the compositor. The OS 6 emulator has no such handoff: both the XR
+        // layer and this 2D window stay visible, so the browse window floats on
+        // top of the playing video. Hide our own window here; onResume() restores
+        // it when the user exits VR (VrActivity.exitToLauncher -> CLEAR_TOP).
+        // Harmless on real devices, where the 2D layer is already hidden.
+        hideBrowseWindowForVr();
+    }
+
+    /**
+     * Remove the 2D browse window while a VR session owns the display.
+     * On real PICO devices the system drops the 2D layer automatically; the OS 6
+     * emulator keeps compositing it on top of the XR frame, and even View.GONE
+     * leaves the Window's surface (and its last frame) visible. Finishing this
+     * activity removes the window entirely. VrActivity.exitToLauncher() brings a
+     * fresh instance back via CLEAR_TOP when VR exits.
+     */
+    private void hideBrowseWindowForVr() {
+        android.util.Log.i("OsvLauncher", "finish browse window for VR");
+        finish();
+    }
+
+    /** Restore the 2D browse window when returning from VR. */
+    private void showBrowseWindowAfterVr() {
+        try {
+            android.view.View decor = getWindow().getDecorView();
+            if (decor != null && decor.getVisibility() != android.view.View.VISIBLE) {
+                android.util.Log.i("OsvLauncher", "show browse window (VISIBLE)");
+                decor.setVisibility(android.view.View.VISIBLE);
+            }
+        } catch (Throwable t) {
+            android.util.Log.w("OsvLauncher", "show browse window: " + t);
+        }
     }
 
     /**

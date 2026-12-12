@@ -43,8 +43,12 @@ if (-not (Test-Path $builtApk)) {
 Copy-Item -Force $builtApk $apk
 
 $devices = & $adb devices
-$ready = $devices | Select-String -Pattern 'device$'
-if (-not $ready) {
+# Keep only the serial of rows whose state is exactly "device" (skip offline /
+# unauthorized). A row looks like "PA811...  device  product:Phoenix ...".
+$serials = @($devices | ForEach-Object {
+    if ($_ -match '^(\S+)\s+device\b') { $Matches[1] }
+})
+if ($serials.Count -eq 0) {
     Write-Host ''
     Write-Host 'No Pico on ADB. Enable developer mode + USB debugging, then:'
     Write-Host "  $adb devices"
@@ -55,7 +59,35 @@ if (-not $ready) {
     exit 1
 }
 
-& $adb install -r $apk
+# Pick a target when several devices are attached (e.g. a headset plus the OS6
+# emulator, which is exactly what caused "more than one device/emulator").
+# Explicit ADB_SERIAL wins; otherwise prefer a real headset over an emulator.
+# If still ambiguous, ask instead of guessing.
+$serial = $env:ADB_SERIAL
+if ($serial -and $serials -notcontains $serial) {
+    throw "ADB_SERIAL='$serial' is not connected. Connected: $($serials -join ', ')"
+}
+if (-not $serial) {
+    if ($serials.Count -eq 1) {
+        $serial = $serials[0]
+    } else {
+        $physical = @($serials | Where-Object { $_ -notlike 'emulator-*' })
+        if ($physical.Count -eq 1) {
+            $serial = $physical[0]
+            Write-Host "Multiple ADB devices; picked headset $serial (set ADB_SERIAL to override)."
+        } else {
+            Write-Host ''
+            Write-Host 'Multiple ADB devices; cannot pick one automatically:'
+            $serials | ForEach-Object { Write-Host "  $_" }
+            Write-Host 'Re-run with:  $env:ADB_SERIAL = "<serial>"; .\install.ps1'
+            throw 'Ambiguous ADB device target'
+        }
+    }
+}
+$adbAt = @('-s', $serial)
+Write-Host "Target device: $serial"
+
+& $adb @adbAt install -r $apk
 if ($LASTEXITCODE -ne 0) {
     # The headset often still carries a locally built debug package with a higher
     # versionCode (a temporary version bump, an older checkout). adb then refuses with
@@ -64,9 +96,9 @@ if ($LASTEXITCODE -ne 0) {
     Write-Host ''
     Write-Host 'Install refused (usually INSTALL_FAILED_VERSION_DOWNGRADE: headset has a newer build).'
     Write-Host 'Retrying with --downgrade; app data is preserved...'
-    & $adb install -r -d $apk
+    & $adb @adbAt install -r -d $apk
 }
-if ($LASTEXITCODE -ne 0) { throw "adb install failed" }
+if ($LASTEXITCODE -ne 0) { throw "adb install failed on $serial" }
 Write-Host "Installed. Color debug: adb logcat -s player:E"
 Write-Host "A cycle mode  B reset knobs  X limited  Y hide patch"
 Write-Host "Right stick Y=exposure X=contrast  Left stick Y=gamma X=sat"
