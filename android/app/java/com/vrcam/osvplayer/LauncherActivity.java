@@ -98,6 +98,15 @@ public class LauncherActivity extends Activity {
     /** Last {@code versionCode} for which About was auto-opened (first install / upgrade). */
     private static final String PREF_LAST_SEEN_VERSION = "last_seen_version_code";
 
+    /**
+     * Set when this activity finishes only to hand the 2D window over to VrActivity
+     * (OS 6+). In that case the SMB session/fd already opened for playback belongs
+     * to VrActivity, which peekCurrent()'d it and will releaseOwned() on its own.
+     * onDestroy() must NOT releaseCurrent() here, or it closes the proxy fd before
+     * the native player can call setDataSourceFd() -> black screen.
+     */
+    private boolean mHandoffSmbToVr;
+
     /** Removable / secondary volume shown as a left-nav entry. */
     private static final class ExtVolume {
         final String id;
@@ -1673,13 +1682,19 @@ public class LauncherActivity extends Activity {
         unregisterStorageReceiver();
         if (isFinishing()) {
             mRebuildIo.shutdownNow();
-            try {
-                SmbStreamingSession.releaseCurrent();
-            } catch (Exception ignored) {
-            }
-            try {
-                if (mSmbCache != null) mSmbCache.clearAll();
-            } catch (Exception ignored) {
+            if (mHandoffSmbToVr) {
+                // Playback fd/session was handed to VrActivity; it owns the release.
+                // Releasing here races with native setDataSourceFd() and blacks out.
+                android.util.Log.i("OsvLauncher", "onDestroy: SMB session handed to VR, skip releaseCurrent");
+            } else {
+                try {
+                    SmbStreamingSession.releaseCurrent();
+                } catch (Exception ignored) {
+                }
+                try {
+                    if (mSmbCache != null) mSmbCache.clearAll();
+                } catch (Exception ignored) {
+                }
             }
         }
         super.onDestroy();
@@ -3965,6 +3980,9 @@ public class LauncherActivity extends Activity {
             return;
         }
         android.util.Log.i("OsvLauncher", "finish browse window for VR");
+        // Keep the SMB playback session alive across this finish(): VrActivity has
+        // already taken ownership via peekCurrent() and will release it on exit.
+        mHandoffSmbToVr = true;
         finish();
     }
 

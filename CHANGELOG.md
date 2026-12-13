@@ -5,6 +5,14 @@ Quest 包仅在显示名上带 `-quest3` 后缀。
 
 排序为从新到旧。发版流程见 [docs/release.md](docs/release.md)。
 
+## [1.33.3]
+
+修复两处会让 OSV 打不开 / 出现雪花的问题，版本号 1.33.2 → 1.33.3。
+
+Quest 3：1.32.0 的刷新率锁只覆盖了「帧率已知」的稳态。开场 Session READY/FOCUSED 时 native 还没探测到片源帧率（`contentFps == 0`），`ChooseRefreshHz()` 的 `<10fps` 兜底会选中 90 Hz 并维持约 7 秒，直到探测到 50 fps 才降回 72 Hz——这段开场 90 Hz 稳态正是雪花伪影的致病条件。`NeedsRefreshLock()` 现在对重型鱼眼（`190-FISHEYE` / `200-FISHEYE-TB`）在帧率未知时也锁最低可用档 72 Hz，不再追 90 Hz；PICO 平台不受影响，`debug.player.force_hz` 诊断开关保持原行为（含 `-2` 旧逻辑 A/B）。
+
+修复「打开 SMB 上的 OSV 全黑、无法播放」。1.33.1 为兼容 OS 6 在 `LauncherActivity.launchVrNow()` 新增 `hideBrowseWindowForVr()` → `finish()`，触发 `onDestroy()` 的 `isFinishing()` 分支 `releaseCurrent()`，把刚由 VrActivity `peekCurrent()` 接管的 SMB 会话与代理 fd 提前关掉；native 播放器随后 `setDataSourceFd(fd)` 读到失效 fd，`failed to open osv file` → 结束活动 → 全黑（日志特征：`session released filled=16/16419` 紧接 `open osv from fd=155` 失败）。新增 `mHandoffSmbToVr` 标志：仅为移交 VR 而 finish 时跳过 `releaseCurrent()` / `clearAll()`，会话改由 VrActivity 退出时 `releaseOwned()`；真正退出 App 仍照常清理。
+
 ## [1.33.2]
 
 手动添加 SMB 主机时支持自定义端口：还是同一个「主机 IP」输入框，填 `192.168.3.20:4450` 就按 4450 连接，只填 IP 仍走默认 445，界面没有任何改动。主机字符串（含端口）原样保留，继续作为凭据、收藏、浏览进度和路径栏的标识，`ip:端口` 与同 IP 的默认端口互不覆盖；只在建立 TCP 连接时拆成地址与端口，浏览会话、播放会话与额外播放管道三处连接统一使用解析后的端口。局域网扫描后的「已保存主机」探测也按解析后的端口判断在线，手动添加过自定义端口的主机不会再因 445 探测失败而从主机列表里消失。解析容错：带 `smb://` 前缀或后面粘了共享路径都能识别，`[IPv6]:端口` 与裸 IPv6 字面量可用，端口非数字或超出 1–65535 时回退 445。版本号 1.33.1 → 1.33.2。
