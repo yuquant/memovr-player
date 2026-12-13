@@ -5,6 +5,10 @@ Quest 包仅在显示名上带 `-quest3` 后缀。
 
 排序为从新到旧。发版流程见 [docs/release.md](docs/release.md)。
 
+## [1.33.2]
+
+手动添加 SMB 主机时支持自定义端口：还是同一个「主机 IP」输入框，填 `192.168.3.20:4450` 就按 4450 连接，只填 IP 仍走默认 445，界面没有任何改动。主机字符串（含端口）原样保留，继续作为凭据、收藏、浏览进度和路径栏的标识，`ip:端口` 与同 IP 的默认端口互不覆盖；只在建立 TCP 连接时拆成地址与端口，浏览会话、播放会话与额外播放管道三处连接统一使用解析后的端口。局域网扫描后的「已保存主机」探测也按解析后的端口判断在线，手动添加过自定义端口的主机不会再因 445 探测失败而从主机列表里消失。解析容错：带 `smb://` 前缀或后面粘了共享路径都能识别，`[IPv6]:端口` 与裸 IPv6 字面量可用，端口非数字或超出 1–65535 时回退 445。版本号 1.33.1 → 1.33.2。
+
 ## [1.33.1]
 
 修复 Pico 4（PICO OS 5 / Android 10）按 B 键退出播放时连同 App 一起退出、回不到浏览页的问题。原因是 1.33.0 为兼容 Space Pro（OS 6）在 `LauncherActivity.launchVrNow()` 里新增 `hideBrowseWindowForVr()`，**无条件 `finish()` 掉浏览页**——而浏览页是 task 的根 / LAUNCHER Activity。OS 5 上系统进入 VR 时本就会自动隐藏 2D 层、不需要这个 finish；finish 掉根 Activity 后，`exitToLauncher()` 的 `CLEAR_TOP|SINGLE_TOP` 再也找不到可复用的实例，加上 native 侧 1500ms 超时强制 `ANativeActivity_finish`（`main.cpp`），整个 task 被清空 → 直接退回桌面；Space Pro 上因系统本身就需要手动隐藏 2D 层、重建路径正常，故没暴露。`hideBrowseWindowForVr()` 改为只在 `SDK_INT >= 30`（OS 6+）执行 finish，OS 5 仅记录日志并保留浏览页在栈中（stop 状态），恢复 1.32.0 的返回行为。版本号 1.33.0 → 1.33.1。
