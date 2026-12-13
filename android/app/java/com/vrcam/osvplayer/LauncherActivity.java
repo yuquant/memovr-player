@@ -3640,7 +3640,15 @@ public class LauncherActivity extends Activity {
         if (!fromShorts) VrActivity.setShortsQueue(null, -1);
         VrActivity.contentUri = "";
         VrActivity.photoMode = entry.isPhoto();
-        VrActivity.setPlayQueue(entry.isPhoto() ? mLastPhotoPlaylist : mLastOsvPlaylist, entry);
+        final List<BrowserEntry> queueSource =
+                entry.isPhoto() ? mLastPhotoPlaylist : mLastOsvPlaylist;
+        // A queue handoff (HUD prev/next, delete → autoplay) can reach a re-created
+        // Launcher before its async folder scan fills the playlist above. Rebuilding
+        // from that empty list would wipe VrActivity.playQueue and disable the HUD
+        // prev/next for the next session, so keep the queue this handoff walks.
+        if (!queueSource.isEmpty() || !VrActivity.keepPlayQueueFor(entry)) {
+            VrActivity.setPlayQueue(queueSource, entry);
+        }
         VrActivity.videoKey = entry.prefsKey();
         // Stop gallery thumb SMB so the play stream keeps the link.
         if (mThumbs != null) mThumbs.pauseForPlayback();

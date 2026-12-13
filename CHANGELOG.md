@@ -5,6 +5,14 @@ Quest 包仅在显示名上带 `-quest3` 后缀。
 
 排序为从新到旧。发版流程见 [docs/release.md](docs/release.md)。
 
+## [1.33.4]
+
+修复「用 HUD 切到下一个视频后，再次召唤 HUD 时上一个 / 下一个按钮双双变灰失效（视频仍正常播放）」，版本号 1.33.3 → 1.33.4。
+
+根因是 `VrActivity.setPlayQueue()` 先 `playQueue.clear()` + `playQueueIndex = -1`，再在列表为空时直接 `return`；而 `LauncherActivity.playEntryInternal()` 用 `mLastOsvPlaylist` 重建队列。1.33.0 为兼容 OS 6 新增的 `hideBrowseWindowForVr()` → `finish()` 使 API ≥ 30 设备（Quest 3 / Pico OS 6）在进 VR 时销毁浏览页，切片返回时是全新实例，`mLastOsvPlaylist` 需等异步扫描目录才填充——扫描慢于 `onResume` 的 `consumePendingAdjacentPlay()` 时就会拿空列表去重建，队列被清空且索引归 -1，`hasPrevVideo()` / `hasNextVideo()` 双双为 false，按钮置灰（日志特征：`shortsQueue cleared` 之后紧跟的 `playQueue size=…` 不再打印）。该写法自 1.6.0 就存在，但 1.32.0 及以前浏览页常驻内存、不会走到空列表分支，1.33.0 起才真正可达。
+
+修复：新增 `VrActivity.keepPlayQueueFor(entry)`，沿用内存中的队列、只把 `playQueueIndex` 移到当前片源（抽出 `indexInPlayQueue()` 复用匹配逻辑，文件名 + 大小 + SMB 来源判定）；`playEntryInternal()` 仅在浏览列表为空时才走它，非空仍按原逻辑重建。HUD 上下切换、删除后自动播下一条、按 B 退出再进都不再清空队列，而队列确实只有一个文件时按钮仍正确置灰。Quest 3 与 PICO OS 6 模拟器均已验证可连续切换。
+
 ## [1.33.3]
 
 修复两处会让 OSV 打不开 / 出现雪花的问题，版本号 1.33.2 → 1.33.3。
