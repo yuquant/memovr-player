@@ -7,32 +7,23 @@ files your VR camera just shot into the headset and watch them — no export, no
 [![Platform](https://img.shields.io/badge/platform-PICO%20%7C%20Quest-lightgrey.svg)](#requirements)
 [![Version](https://img.shields.io/badge/version-1.33.1-green.svg)](CHANGELOG.md)
 
-- Package: `com.vrcam.osvplayer` · Native library: `libplayer.so` (OpenXR + OpenGL ES)
 - [中文](README.md) | English
 
-## The problem
+## RoadMap / TODO
 
-VR cameras shoot **dual-fisheye stereo video**: the raw file has no stitched sphere, so ordinary players show
-two circles. The usual workflow is to export, stitch and transcode on a desktop into SBS/ERP, then copy the
-result back to the headset — tens of minutes per clip, which makes a large library unusable.
-
-MemoVR Player parses the raw footage on the headset itself and does **per-pixel fisheye reprojection plus
-real-time gyro stabilization** while it plays.
+- [Roadmap and feedback](https://memovr.featurebase.app/zh-CN/roadmap)
 
 ## Features
 
 - **Plays camera originals** — `.osv` (195° dual fisheye, dual HEVC Main 10) and QooCam 3 Ultra top/bottom
   fisheye (200°) straight from the file; no proxy, no intermediate render.
-- **Real-time stabilization** — reads the camera's recorded gyro (`djmd` / `kfix`) and cancels walking shake
+- **Real-time stabilization** — reads the camera's recorded gyro and cancels walking shake
   with a speed-adaptive bidirectional smoother; long clips can pre-compute the first seconds before playback.
 - **Three sources** — on-device storage, USB drives, and LAN SMB shares (read/write, so footage can be deleted
   from the headset; streamed on demand).
 - **VR180 photos** — JPG / PNG, SBS ERP VR180 or flat 2D chosen by aspect ratio; prefetches the next frames on SMB.
 - **Shorts** — hold the trigger during playback to mark a range; ranges are shown in red on the scrubber and get
   their own browse page. Clips are keyed by the MD5 of the first 128 KB, so moves/renames can be re-linked.
-- **Complete in-headset UI** — ray-interaction transport bar, font-rasterized timecodes and file names, media
-  volume of the headset itself, two-step delete, loop / auto-next, 0.2x slow motion with cross-fade frames,
-  per-file playback position and brightness.
 - **Browsing** — thumbnail grid with sortable order, favorites, batch delete, Chinese / English UI.
 
 ## Supported formats
@@ -52,7 +43,7 @@ real-time gyro stabilization** while it plays.
 | PICO OS 6 (Space Pro) | `pico` | Same APK covers OS 5 and OS 6; storage permission picked by `SDK_INT` |
 | Meta Quest 3 / 3S | `quest` | Android 12 (API 32)+, Khronos OpenXR Loader |
 
-`arm64-v8a` only. Rendering is OpenGL ES only.
+
 
 ## Getting started
 

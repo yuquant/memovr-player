@@ -1,43 +1,33 @@
 # MemoVR Player
 
-**让 VR 更简单地记录生活。** 一个跑在 VR 一体机上的本地 / 局域网 VR 视频播放器：把 VR 相机拍完的原片
-直接扔进头显就能看，不导出、不转码、不拼接。
+**让 VR 更简单地记录生活。** 一个跑在 VR 一体机上的本地 / 局域网 VR 视频播放器：把 VR 相机拍完的原片直接扔进头显就能看，不剪辑、不转码、不拼接。
 
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 [![Platform](https://img.shields.io/badge/platform-PICO%20%7C%20Quest-lightgrey.svg)](#设备与系统要求)
 [![Version](https://img.shields.io/badge/version-1.33.1-green.svg)](CHANGELOG.md)
 
-- 包名：`com.vrcam.osvplayer` · 原生库：`libplayer.so`（OpenXR + OpenGL ES）
 - 中文 | [English](README.en.md)
 
-## 它解决什么问题
 
-VR 相机（DJI Osmo 360 魔改版、QooCam 3 Ultra 魔改版）拍出来的原片是**双鱼眼双目视频**，
-里面没有拼好的球面画面，普通播放器放出来就是两个圆。常规做法是在电脑上导出、拼接、转码成 SBS/ERP 再塞回头显，
-一次要几十分钟，素材多的时候基本没法用。
+## 路线图 / TODO
 
-MemoVR Player 直接解析相机原片，在头显里**逐像素做鱼眼反投影 + 实时陀螺防抖**，
-拍完拷进去就能看。播放、进度、收藏、精选片段这些日常操作也都在头显里完成。
+- [功能开发路线图和建议反馈](https://memovr.featurebase.app/zh-CN/roadmap)
 
 ## 特性
 
 - **原片直读**：`.osv`（195° 双鱼眼、双路 HEVC Main 10）与 QooCam 3 Ultra 上下双鱼眼（200°）直接播放，
   不需要导出或代理文件。
-- **实时防抖**：读取相机记录的陀螺姿态（`djmd` / `kfix`），用速度自适应的双向平滑抵消行走抖动；
-  长片可以先算好开头几秒再起播，避免一上来就晃。
+- **实时防抖**：读取相机记录的陀螺姿态，用速度自适应的双向平滑抵消行走抖动
 - **三种片源**：本机存储、USB 外接盘、局域网 SMB 共享（可开读写，直接删素材；按需流式读取，边下边播）。
 - **VR180 照片**：JPG / PNG，按宽高比自动识别 SBS ERP VR180 或平面 2D；SMB 下自动预加载后续几张。
-- **精选片段（Shorts）**：播放中按住扳机即标记一段，进度条上以红色区间显示，可单独浏览与播放；
-  片段按视频前 128 KB 的 MD5 关联，移动或改名后可用「重建视频索引」重新挂回。
-- **完整的头显内操作**：射线交互的控制条、字体栅格化的时间码与文件名、直接调节头显媒体音量、
-  删除二次确认、循环 / 连播、0.2x 慢放（带叠化插帧）、按文件记住进度与亮度。
+- **精选片段（Shorts）**：播放中按住扳机即标记一段，进度条上以红色区间显示，可单独浏览与播放。
 - **浏览与管理**：缩略图网格（按创建 / 修改 / 访问时间、大小、名称排序）、收藏夹、批量删除、中英双语界面。
 
 ## 支持格式
 
 | 类型 | 处理方式 |
 |------|----------|
-| `.osv` | DJI 等双鱼眼原片，按 195° 鱼眼播放，支持实时防抖 |
+| `.osv` | DJI osmo 360双鱼眼原片，按 195° 鱼眼播放，支持实时防抖 |
 | QooCam 3 Ultra 上下双鱼眼 | 宽高比约 1:2 → 上下鱼眼（200°），支持实时防抖 |
 | 其他 `.mp4` | 宽高比约 2:1 → 左右并排 SBS ERP VR180；其余按平面 2D |
 | `.jpg` / `.jpeg` / `.png` | 宽高比约 2:1 → 左右并排 SBS ERP VR180；其余按平面 2D |
@@ -50,11 +40,13 @@ MemoVR Player 直接解析相机原片，在头显里**逐像素做鱼眼反投�
 | PICO OS 6（Space Pro） | `pico` | 同一个 APK 覆盖 OS 5 与 OS 6，按 `SDK_INT` 选择存储权限 |
 | Meta Quest 3 / 3S | `quest` | Android 12（API 32）及以上，Khronos OpenXR Loader |
 
-只支持 `arm64-v8a`，渲染只走 OpenGL ES 路径。
 
 ## 快速开始
 
-### 直接用
+### quest3/3s用户
+商店搜索“memovr”可以直接免费安装并自动更新
+
+### pico用户暂时手动下载（上架中）
 
 1. 在 [Releases](https://github.com/yuquant/vr-player/releases) 下载对应平台的 APK
    （`MemoVR-<版本>-pico-release.apk` / `-quest-release.apk`）。
@@ -117,24 +109,6 @@ vr-player/
 └── .github/workflows/build.yml   CI：pico/quest × debug/release 矩阵
 ```
 
-## 路线图 / TODO
-
-- insta360 视频支持
-- 视频切换过场；照片缓存加载
-- 羽化与智能遮罩、LUT 还原
-- 增加校准支持与 360° 视频支持
-- 行走过程中的抖动优化
-- VR 格式自动识别、VR 片段剪辑
-- 设置里可选 OSV / QooCam 3 Ultra 相机类型
-- 功能路线图
-
-（欢迎在 Issues 里提需求或认领其中一项。）
-
-## 已知限制
-
-- 只支持 `arm64-v8a`，没有 32 位与 x86 变体（Quest 商店要求 64 位）。
-- 自研渲染只走 OpenGL ES；Vulkan / D3D 图形插件是上游示例残留，未参与编译。
-- 相机原片（`.osv`）的解析依赖各厂商的私有封装，新机型需要单独适配。
 
 ## 许可
 
@@ -144,4 +118,4 @@ vr-player/
 ## 联系
 
 - 作者：memovr · memovr180@gmail.com
-- 问题与建议：[GitHub Issues](https://github.com/yuquant/vr-player/issues)
+
