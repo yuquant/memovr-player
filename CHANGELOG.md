@@ -7,11 +7,23 @@ Quest 包仅在显示名上带 `-quest3` 后缀。
 
 ## [1.33.5]
 
-修复 Pico 4（PICO OS 5 / XRT 3.0.1）播放 8K SBS-ERP VR180 视频时画面上下颠倒、左右正常的问题（Quest 3 不受影响），版本号 1.33.4 → 1.33.5。
+修复 Pico 4（PICO OS 5 / XRT 3.0.1）播放 8K SBS-ERP VR180 视频时画面上下颠倒、左右正常的问题（Quest 3 不受影响），并修复 SMB 在 Wi-Fi 重连 / 连接失效后一直连不上的问题，版本号 1.33.4 → 1.33.5。
+
+### Pico 4 8K ERP 上下颠倒
 
 根因在 8K ERP 的 `compositor-direct` 路径：解码器直接把 Android Surface 交给 Equirect2 合成层采样，而这条路径上的解码缓冲是上下颠倒存放的（top-down），要靠 `XR_FB_composition_layer_image_layout` 的 `VERTICAL_FLIP` 位翻正。Quest 3 的 OpenXR 运行时实现了这个结构体；PICO 运行时虽然枚举到了该扩展（日志 `imageLayout=1`），但反汇编 `com.pico.xr.openxr_runtime` 全部原生库均找不到 `XR_TYPE_COMPOSITION_LAYER_IMAGE_LAYOUT_FB`（1000040000）常量，实际从不读取翻转结构体，flip 位是空操作。Quest 3 上 8K ERP 内存充足走的是 GL blit 路径（着色器里已翻正），所以没问题。
 
 修复：`OpenXrProgram` 记录 `xrGetInstanceProperties` 的 `runtimeName`，新增 `CanFlipDecoderSurface()` 对 Pico 运行时返回 false，无法翻转时禁用 compositor-direct；8K+ ERP 改走**投影路径**（ERP 半球网格直接把 8K 解码纹理画进眼缓冲，省掉一张 8K 交换链和约 3 倍填充率，Pico 4 的 GPU 才有余量），4K ERP 仍走原 GL blit，Quest 3 行为完全不变。切透视恢复播放走同一套判断；`OpenXR extras` 日志增加 `imageLayout` 字段；新增诊断开关 `debug.player.erp_path=projection|blit|compositor`（重启生效，供 A/B 对比）。已在 Pico 4 真机验证 8K ERP 方向正确、播放正常。
+
+### SMB 重连与失效恢复
+
+修复 SMB 偶发「连不上、退出重开也不行」的一组问题：
+
+- **Wi-Fi 重连后仍绑定旧 Network**：`SmbNetwork` 缓存的 Wi-Fi `Network` 在 Wi-Fi 重连 / VPN 切换后失效，再 `bindSocket` 报 `ENONET`，所有连接持续失败直到某条 UI 路径重新刷新 Wi-Fi。新增 `ensureFreshWifi()` 每次使用前校验缓存 Network 仍是可用的 Wi-Fi/以太网（非 VPN），否则重新选取并重绑进程；`bindSocket` 失败时刷新后重试一次；本地 IP 绑定失败不再抛出 `ENONET` 掩盖真实错误；`keepWifiRequest` 注册失败时清空回调槽位以便之后重试。
+- **已关闭 / 半开的 SMB 会话不重建**：`SmbRepository` 缓存已关闭的 `DiskShare`，或死连接（`isConnected()` 仍为 true）时，`list()` 不清缓存也不重连，反复失败。拆出 `connectBrowseLocked()` / `closeBrowseLocked()`，`ensureSession()` 只重建浏览会话、不影响播放会话；`list()` 全程持锁，识别传输类失败（`already been closed`、Timeout、`STATUS_IO_TIMEOUT` 等，新增 `isTransportFailure`）后自动重建浏览会话并重试一次；`listShares()` / `delete()` 同样重试一次；浏览超时 30s → 15s，半开连接不再让首次列目录卡满 30 秒。
+- **浏览页生命周期竞争**：`LauncherActivity` 的 `mIo` 在 `onDestroy()` 里 `shutdownNow()`，旧实例排队中的任务不再继续操作单例仓库；退出 App 的 `disconnect()` 改到独立线程执行，避免任务随 `mIo` 关闭被丢弃；`connectAndShowShares()` 增加 `mConnectingHost` 防止连点叠加连接互相拆掉会话；`saveBrowseState()` 及列表 / 连接回调在 Activity 已销毁时不再写状态或更新界面。
+
+Quest 3 上已用 Wi-Fi 开关重连验证恢复连接（日志 `wifi network refreshed` 后紧跟 `connected to …`，浏览路径保留）。
 
 ## [1.33.4]
 

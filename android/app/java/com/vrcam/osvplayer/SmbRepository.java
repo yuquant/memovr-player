@@ -103,12 +103,15 @@ public final class SmbRepository {
         // soTimeout 0: the packet reader treats a read timeout as a dead socket.
         // Playback uses other TCP pipes, so this browse socket sits idle; a 30s
         // timeout was closing it mid-video and the next open looked like a disconnect.
+        // 15s: a half-open stale socket (VR playback → return) otherwise stalls the
+        // first listing for 30s before the reconnect+retry can kick in. LAN listings
+        // answer in well under a second.
         return SmbConfig.builder()
                 .withSocketFactory(SmbNetwork.lanSocketFactory(8000))
                 .withBufferSize(1024 * 1024)
                 .withEncryptData(false)
                 .withSigningRequired(false)
-                .withTimeout(30, TimeUnit.SECONDS)
+                .withTimeout(15, TimeUnit.SECONDS)
                 .withSoTimeout(0, TimeUnit.MILLISECONDS)
                 .build();
     }
@@ -141,28 +144,41 @@ public final class SmbRepository {
             this.domain = domain != null ? domain.trim() : "";
             this.sessionWanted = true;
             try {
-                client = new SMBClient(browseConfig());
-                connection = client.connect(this.address, this.port);
-                AuthenticationContext auth = new AuthenticationContext(
-                        this.username, this.password.toCharArray(), this.domain);
-                session = connection.authenticate(auth);
-                try {
-                    maxReadSize = connection.getNegotiatedProtocol().getMaxReadSize();
-                } catch (Exception e) {
-                    maxReadSize = 1024 * 1024;
-                }
-                if (maxReadSize <= 0) maxReadSize = 1024 * 1024;
-                // Browse pipe uses 1MB; play session may still negotiate up to 8MB
-                playMaxReadSize = Math.min(8 * 1024 * 1024, Math.max(maxReadSize, 1024 * 1024));
-                Log.i(TAG, "connected to " + this.address + ":" + this.port
-                        + " as " + this.username
-                        + " browseMaxRead=" + maxReadSize
-                        + " dialect=" + connection.getNegotiatedProtocol().getDialect());
+                connectBrowseLocked();
+            } catch (RuntimeException e) {
+                closeBrowseLocked();
+                throw new IOException(e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName(), e);
             } catch (IOException e) {
-                closeSocketsLocked();
+                closeBrowseLocked();
                 throw e;
             }
         }
+    }
+
+    /**
+     * Open the browse (1MB) TCP connection + authenticate with the identity
+     * fields already stored. Caller holds {@link #lock}; on failure the browse
+     * sockets are closed and the exception is rethrown.
+     */
+    private void connectBrowseLocked() throws IOException {
+        closeBrowseLocked();
+        client = new SMBClient(browseConfig());
+        connection = client.connect(this.address, this.port);
+        AuthenticationContext auth = new AuthenticationContext(
+                this.username, this.password.toCharArray(), this.domain);
+        session = connection.authenticate(auth);
+        try {
+            maxReadSize = connection.getNegotiatedProtocol().getMaxReadSize();
+        } catch (Exception e) {
+            maxReadSize = 1024 * 1024;
+        }
+        if (maxReadSize <= 0) maxReadSize = 1024 * 1024;
+        // Browse pipe uses 1MB; play session may still negotiate up to 8MB
+        playMaxReadSize = Math.min(8 * 1024 * 1024, Math.max(maxReadSize, 1024 * 1024));
+        Log.i(TAG, "connected to " + this.address + ":" + this.port
+                + " as " + this.username
+                + " browseMaxRead=" + maxReadSize
+                + " dialect=" + connection.getNegotiatedProtocol().getDialect());
     }
 
     /** Fat-pipe session for streaming reads only. */
@@ -241,6 +257,15 @@ public final class SmbRepository {
     private void closeSocketsLocked() {
         closePlayLocked();
         playPipeConfig = null;
+        closeBrowseLocked();
+    }
+
+    /**
+     * Tear down only the browse share/session/socket (keeps credentials, host and
+     * the play session). Used when a stale browse handle/timeout must be replaced
+     * before retrying, so browsing a dead session never blocks playback setup.
+     */
+    private void closeBrowseLocked() {
         // Wait out an in-flight list() so the share is not closed under its RPC.
         // Callers on the UI thread must not invoke disconnect() directly.
         synchronized (browseIo) {
@@ -272,72 +297,139 @@ public final class SmbRepository {
 
     public DiskShare openShare(String shareName) throws IOException {
         synchronized (lock) {
-            ensureSession();
-            if (openShare != null && shareName.equalsIgnoreCase(openShareName)) {
-                return openShare;
-            }
-            if (openShare != null) {
-                try {
-                    openShare.close();
-                } catch (Exception ignored) {
-                }
-                openShare = null;
-                openShareName = null;
-            }
-            openShare = (DiskShare) session.connectShare(shareName);
-            openShareName = shareName;
+            return openShareLocked(shareName);
+        }
+    }
+
+    /** Caller holds {@link #lock}. */
+    private DiskShare openShareLocked(String shareName) throws IOException {
+        ensureSession();
+        if (openShare != null && shareName.equalsIgnoreCase(openShareName)) {
             return openShare;
         }
+        if (openShare != null) {
+            try {
+                openShare.close();
+            } catch (Exception ignored) {
+            }
+            openShare = null;
+            openShareName = null;
+        }
+        openShare = (DiskShare) session.connectShare(shareName);
+        openShareName = shareName;
+        return openShare;
+    }
+
+    /**
+     * True when a browse/list failure points at a dead, half-open or already
+     * closed connection (so a fresh login + retry can fix it) rather than a
+     * missing path / permission error that will fail again on retry.
+     */
+    private static boolean isTransportFailure(Throwable t) {
+        int guard = 0;
+        while (t != null && guard++ < 8) {
+            if (t instanceof java.net.SocketException
+                    || t instanceof java.net.SocketTimeoutException) {
+                return true;
+            }
+            boolean smbStatus = t instanceof SMBApiException;
+            if (smbStatus) {
+                long code = ((SMBApiException) t).getStatusCode();
+                if (code == 0xC00000B5L   // STATUS_IO_TIMEOUT
+                        || code == 0xC00000C9L // STATUS_NETWORK_NAME_DELETED
+                        || code == 0xC0000203L // STATUS_USER_SESSION_DELETED
+                        || code == 0xC000020CL // STATUS_CONNECTION_DISCONNECTED
+                        || code == 0xC000020DL) { // STATUS_CONNECTION_RESET
+                    return true;
+                }
+            }
+            String m = t.getMessage();
+            if (m != null) {
+                String l = m.toLowerCase(Locale.US);
+                if (l.contains("already been closed") || l.contains("timeout")
+                        || l.contains("timed out") || l.contains("transport")
+                        || l.contains("socket") || l.contains("connection")
+                        || l.contains("broken pipe") || l.contains("closed")
+                        || l.contains("not connected") || l.contains("未连接")
+                        || l.contains("network is unreachable") || l.contains("no route")) {
+                    return true;
+                }
+            }
+            // Access denied / missing file / sharing violation etc. are real SMB statuses.
+            if (smbStatus) return false;
+            t = t.getCause();
+        }
+        return false;
     }
 
     /**
      * List disk shares on the connected host (hides IPC$/ADMIN$/C$/…).
      * Uses SRVSVC NetShareEnum on the browse (1MB) session.
+     * A dead/closed browse session is replaced and retried once.
      */
     public List<BrowserEntry> listShares() throws IOException {
         synchronized (lock) {
-            ensureSession();
-            List<BrowserEntry> out = new ArrayList<>();
-            Exception last = null;
-            try {
-                RPCTransport transport = SMBTransportFactories.SRVSVC.getTransport(session);
-                ServerService serverService = new ServerService(transport);
+            for (int attempt = 0; ; attempt++) {
+                ensureSession();
                 try {
-                    for (NetShareInfo1 info : serverService.getShares1()) {
-                        addShareIfVisible(out, info.getNetName(), info.getType());
+                    return listSharesOnceLocked();
+                } catch (RuntimeException | IOException e) {
+                    if (attempt == 0 && isTransportFailure(e)) {
+                        Log.w(TAG, "listShares transport failure, reconnecting: " + e.getMessage());
+                        closeBrowseLocked();
+                        continue;
                     }
-                } catch (Exception e1) {
-                    last = e1;
-                    Log.w(TAG, "getShares1 failed: " + e1.getMessage());
-                    for (NetShareInfo0 info : serverService.getShares0()) {
-                        addShareIfVisible(out, info.getNetName(), 0);
-                    }
-                    last = null;
-                }
-            } catch (Exception e) {
-                last = e;
-                Log.w(TAG, "listShares RPC failed: " + e.getMessage());
-            }
-            if (out.isEmpty() && last != null) {
-                for (String name : new String[]{"vr_cam_player", "3ERP", "share", "public", "videos", "media", "Users", "Shared"}) {
-                    try {
-                        DiskShare s = (DiskShare) session.connectShare(name);
-                        s.close();
-                        out.add(new BrowserEntry(BrowserEntry.Kind.SHARE, name, name, 0, 0, true));
-                    } catch (Exception ignored) {
-                    }
-                }
-                if (out.isEmpty()) {
-                    throw new IOException("无法枚举共享: " + last.getMessage());
+                    if (isTransportFailure(e)) closeBrowseLocked();
+                    if (e instanceof IOException) throw (IOException) e;
+                    throw new IOException(e.getMessage() != null
+                            ? e.getMessage() : e.getClass().getSimpleName(), e);
                 }
             }
-            Collections.sort(out, (a, b) -> a.name.compareToIgnoreCase(b.name));
-            Log.i(TAG, "shares=" + out.size());
-            for (BrowserEntry e : out) {
-                Log.i(TAG, "share visible: " + e.name);
-            }
-            return out;
         }
+    }
+
+    /** Caller holds {@link #lock}. */
+    private List<BrowserEntry> listSharesOnceLocked() throws IOException {
+        List<BrowserEntry> out = new ArrayList<>();
+        Exception last = null;
+        try {
+            RPCTransport transport = SMBTransportFactories.SRVSVC.getTransport(session);
+            ServerService serverService = new ServerService(transport);
+            try {
+                for (NetShareInfo1 info : serverService.getShares1()) {
+                    addShareIfVisible(out, info.getNetName(), info.getType());
+                }
+            } catch (Exception e1) {
+                last = e1;
+                Log.w(TAG, "getShares1 failed: " + e1.getMessage());
+                for (NetShareInfo0 info : serverService.getShares0()) {
+                    addShareIfVisible(out, info.getNetName(), 0);
+                }
+                last = null;
+            }
+        } catch (Exception e) {
+            last = e;
+            Log.w(TAG, "listShares RPC failed: " + e.getMessage());
+        }
+        if (out.isEmpty() && last != null) {
+            for (String name : new String[]{"vr_cam_player", "3ERP", "share", "public", "videos", "media", "Users", "Shared"}) {
+                try {
+                    DiskShare s = (DiskShare) session.connectShare(name);
+                    s.close();
+                    out.add(new BrowserEntry(BrowserEntry.Kind.SHARE, name, name, 0, 0, true));
+                } catch (Exception ignored) {
+                }
+            }
+            if (out.isEmpty()) {
+                throw new IOException("无法枚举共享: " + last.getMessage(), last);
+            }
+        }
+        Collections.sort(out, (a, b) -> a.name.compareToIgnoreCase(b.name));
+        Log.i(TAG, "shares=" + out.size());
+        for (BrowserEntry e : out) {
+            Log.i(TAG, "share visible: " + e.name);
+        }
+        return out;
     }
 
     private static void addShareIfVisible(List<BrowserEntry> out, String name, long type) {
@@ -353,14 +445,42 @@ public final class SmbRepository {
         out.add(new BrowserEntry(BrowserEntry.Kind.SHARE, name, name, 0, 0, true));
     }
 
+    /**
+     * List a directory in a share. Holds {@link #lock} for the whole call so a
+     * concurrent reconnect/disconnect can never close the cached DiskShare under
+     * an in-flight RPC (which surfaced as "DiskShare has already been closed").
+     * A dead/closed browse session is replaced and the listing retried once.
+     */
     public List<BrowserEntry> list(String shareName, String path) throws IOException {
-        DiskShare share = openShare(shareName);
-        String dir = normalizeDir(path);
-        List<BrowserEntry> out = new ArrayList<>();
-        List<FileIdBothDirectoryInformation> files;
-        synchronized (browseIo) {
-            files = new ArrayList<>(share.list(dir));
+        final String dir = normalizeDir(path);
+        synchronized (lock) {
+            for (int attempt = 0; ; attempt++) {
+                ensureSession();
+                try {
+                    DiskShare share = openShareLocked(shareName);
+                    List<FileIdBothDirectoryInformation> files;
+                    synchronized (browseIo) {
+                        files = new ArrayList<>(share.list(dir));
+                    }
+                    return toEntries(shareName, dir, files);
+                } catch (RuntimeException | IOException e) {
+                    if (attempt == 0 && isTransportFailure(e)) {
+                        Log.w(TAG, "list transport failure, reconnecting: " + e.getMessage());
+                        closeBrowseLocked();
+                        continue;
+                    }
+                    if (isTransportFailure(e)) closeBrowseLocked();
+                    if (e instanceof IOException) throw (IOException) e;
+                    throw new IOException(e.getMessage() != null
+                            ? e.getMessage() : e.getClass().getSimpleName(), e);
+                }
+            }
         }
+    }
+
+    private static List<BrowserEntry> toEntries(String shareName, String dir,
+                                                List<FileIdBothDirectoryInformation> files) {
+        List<BrowserEntry> out = new ArrayList<>();
         for (FileIdBothDirectoryInformation f : files) {
             String name = f.getFileName();
             if (name == null || name.equals(".") || name.equals("..")) continue;
@@ -465,6 +585,7 @@ public final class SmbRepository {
             throw new IOException("不能删除共享根目录");
         }
         final long startNs = System.nanoTime();
+        boolean transportRetried = false;
         for (int attempt = 0; ; attempt++) {
             try {
                 deleteOnce(p, filePath, directory);
@@ -476,6 +597,16 @@ public final class SmbRepository {
             } catch (AccessDeniedException denied) {
                 throw denied;
             } catch (IOException e) {
+                // Stale/closed browse session: reconnect once and retry before
+                // treating the failure as a real error.
+                if (!transportRetried && isTransportFailure(e) && !isSharingViolation(e)) {
+                    transportRetried = true;
+                    Log.w(TAG, "delete transport failure, reconnecting: " + e.getMessage());
+                    synchronized (lock) {
+                        closeBrowseLocked();
+                    }
+                    continue;
+                }
                 // STATUS_SHARING_VIOLATION: another handle still holds the file. The play
                 // pipes are closed on helper threads right after the player stops, and the
                 // server may also hold it briefly (thumbnail handler, indexer). Marking the
@@ -969,7 +1100,15 @@ public final class SmbRepository {
             throw new IOException("未连接 SMB");
         }
         Log.i(TAG, "browse session dropped, reconnecting to " + host);
-        connect(host, username, password, domain);
+        try {
+            connectBrowseLocked();
+        } catch (RuntimeException e) {
+            closeBrowseLocked();
+            throw new IOException(e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName(), e);
+        } catch (IOException e) {
+            closeBrowseLocked();
+            throw e;
+        }
     }
 
     private static String normalizeDir(String path) {

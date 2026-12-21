@@ -168,6 +168,8 @@ public class LauncherActivity extends Activity {
     /** Long index scans must not block browsing / cover loads on {@link #mIo}. */
     private final ExecutorService mRebuildIo = Executors.newSingleThreadExecutor();
     private volatile boolean mScanning;
+    /** Host with a connect task already queued/running; blocks stacked reconnects. */
+    private String mConnectingHost;
     /** .osv / .mp4 entries from the last directory listing (browse order). */
     private final List<BrowserEntry> mLastOsvPlaylist = new ArrayList<>();
     /** .jpg / .png entries from the last directory listing. */
@@ -1325,6 +1327,9 @@ public class LauncherActivity extends Activity {
 
     /** Persist current browse location for next launch. */
     private void saveBrowseState() {
+        // A stale callback from a destroyed instance must not overwrite the
+        // location saved by the live instance.
+        if (isDestroyed()) return;
         getPrefs().edit()
                 .putInt("browse_mode", mMode)
                 .putString("browse_local_root",
@@ -1641,12 +1646,16 @@ public class LauncherActivity extends Activity {
             SmbStreamingSession.releaseCurrent();
         } catch (Exception ignored) {
         }
-        mIo.execute(() -> {
+        // Dedicated thread: this activity's mIo is shut down in onDestroy(), so a
+        // task queued there could be dropped before it closed the session.
+        Thread t = new Thread(() -> {
             try {
                 SmbRepository.get().disconnect();
             } catch (Exception ignored) {
             }
-        });
+        }, "osv-smb-exit-release");
+        t.setDaemon(true);
+        t.start();
         try {
             if (mSmbCache != null) mSmbCache.clearAll();
         } catch (Exception ignored) {
@@ -1680,6 +1689,10 @@ public class LauncherActivity extends Activity {
     protected void onDestroy() {
         saveBrowseState();
         unregisterStorageReceiver();
+        // The repository is a process-wide singleton: queued browse/connect tasks
+        // from a finished instance must not keep running against the next instance
+        // (they reconnected over each other and closed each other's DiskShare).
+        mIo.shutdownNow();
         if (isFinishing()) {
             mRebuildIo.shutdownNow();
             if (mHandoffSmbToVr) {
@@ -1921,6 +1934,11 @@ public class LauncherActivity extends Activity {
     }
 
     private void connectAndShowShares(String host) {
+        if (isFinishing() || isDestroyed()) return;
+        // Repeated taps while a connect is queued used to stack connects; each new
+        // connect() tore down the previous session (and its DiskShare) mid-use.
+        if (host != null && host.equals(mConnectingHost)) return;
+        mConnectingHost = host;
         SharedPreferences sp = getPrefs();
         final String user = SmbCredentials.user(sp, host);
         final String pass = SmbCredentials.pass(sp, host);
@@ -1936,9 +1954,11 @@ public class LauncherActivity extends Activity {
                     SmbCredentials.markUsed(sp, host);
                 }
                 List<BrowserEntry> shares = SmbRepository.get().listShares();
-                mSmbHost = host;
-                mSmbPath = "";
                 runOnUiThread(() -> {
+                    if (host.equals(mConnectingHost)) mConnectingHost = null;
+                    if (isFinishing() || isDestroyed()) return;
+                    mSmbHost = host;
+                    mSmbPath = "";
                     mAddHostBtn.setVisibility(View.GONE);
                     saveBrowseState();
                     showEntries(shares, L.shareCount(host, shares.size()));
@@ -1947,6 +1967,8 @@ public class LauncherActivity extends Activity {
             } catch (Exception e) {
                 android.util.Log.e("OsvSmb", "connect failed", e);
                 runOnUiThread(() -> {
+                    if (host.equals(mConnectingHost)) mConnectingHost = null;
+                    if (isFinishing() || isDestroyed()) return;
                     mStatus.setText(L.connectFailed(e.getMessage()));
                     Toast.makeText(this, L.toastConnectFailed(), Toast.LENGTH_LONG).show();
                     // Allow re-entering credentials (previous save is kept until overwritten)
@@ -2538,9 +2560,13 @@ public class LauncherActivity extends Activity {
             mIo.execute(() -> {
                 try {
                     List<BrowserEntry> shares = SmbRepository.get().listShares();
-                    runOnUiThread(() -> showEntries(shares, L.shareCount(mSmbHost, shares.size())));
+                    runOnUiThread(() -> {
+                        if (isFinishing() || isDestroyed()) return;
+                        showEntries(shares, L.shareCount(mSmbHost, shares.size()));
+                    });
                 } catch (Exception e) {
                     runOnUiThread(() -> {
+                        if (isFinishing() || isDestroyed()) return;
                         if (isSmbLinkError(e)) {
                             // Dropped browse socket, not a missing share. Stay on this host.
                             mStatus.setText(L.smbInterrupted());
@@ -2574,9 +2600,13 @@ public class LauncherActivity extends Activity {
                 }
                 SmbRepository.Parsed p = SmbRepository.parse(path);
                 List<BrowserEntry> entries = SmbRepository.get().list(p.share, p.relative);
-                runOnUiThread(() -> showEntries(entries, L.smbListStatus(entries.size())));
+                runOnUiThread(() -> {
+                    if (isFinishing() || isDestroyed()) return;
+                    showEntries(entries, L.smbListStatus(entries.size()));
+                });
             } catch (Exception e) {
                 runOnUiThread(() -> {
+                    if (isFinishing() || isDestroyed()) return;
                     android.util.Log.w("OsvSmb", "list failed, fallback: " + e.getMessage());
                     if (isSmbLinkError(e)) {
                         // Reconnect already ran inside list/ensureSession. Do not
@@ -2645,6 +2675,7 @@ public class LauncherActivity extends Activity {
             }
             mScanning = false;
             runOnUiThread(() -> {
+                if (isFinishing() || isDestroyed()) return;
                 if (entries.isEmpty()) {
                     String hint = L.noOnlineHostsHint();
                     mStatus.setText(hint);
@@ -4273,7 +4304,12 @@ public class LauncherActivity extends Activity {
                     || m.contains("Broken pipe")
                     || m.contains("Software caused connection abort")
                     || m.contains("timed out")
-                    || m.contains("Timeout")) {
+                    || m.contains("Timeout")
+                    || m.contains("already been closed")
+                    || m.contains("Transport")
+                    || m.contains("Connection closed")
+                    || m.contains("network is unreachable")
+                    || m.contains("No route to host")) {
                 return true;
             }
             e = e.getCause();

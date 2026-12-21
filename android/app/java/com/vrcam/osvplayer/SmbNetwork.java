@@ -94,6 +94,7 @@ public final class SmbNetwork {
     private static final AtomicReference<Network> WIFI = new AtomicReference<>();
     private static final AtomicReference<InetAddress> WIFI_IPV4 = new AtomicReference<>();
     private static ConnectivityManager.NetworkCallback sKeepWifiCb;
+    private static volatile Context sAppCtx;
     private static volatile boolean sBindOk;
     private static volatile String sLastError;
 
@@ -117,6 +118,7 @@ public final class SmbNetwork {
 
     /** Refresh Wi‑Fi Network + IPv4, bind process, keep a strong NetworkRequest. */
     public static void bindProcessToWifi(Context context) {
+        if (context != null) sAppCtx = context.getApplicationContext();
         ConnectivityManager cm = (ConnectivityManager) context.getSystemService(Context.CONNECTIVITY_SERVICE);
         if (cm == null) {
             sBindOk = false;
@@ -220,8 +222,53 @@ public final class SmbNetwork {
                 cm.requestNetwork(req, sKeepWifiCb);
             }
         } catch (Exception e) {
+            // Without CHANGE_NETWORK_STATE requestNetwork throws; keep the slot empty
+            // instead of caching a callback that was never registered, so a later
+            // call (after a Wi-Fi change) can try again.
             Log.w(TAG, "keepWifiRequest: " + e.getMessage());
+            sKeepWifiCb = null;
         }
+    }
+
+    /**
+     * A Wi-Fi reconnect (or a VPN toggle) replaces the Network object; binding a
+     * socket to the old, dead instance fails with ENONET and every SMB connect
+     * keeps failing until something refreshes it. Validate the cached Network
+     * before each use and re-pick the current Wi-Fi / IPv4 if it is gone.
+     */
+    private static void ensureFreshWifi() {
+        Context ctx = sAppCtx;
+        if (ctx == null) return;
+        ConnectivityManager cm;
+        try {
+            cm = (ConnectivityManager) ctx.getSystemService(Context.CONNECTIVITY_SERVICE);
+        } catch (Exception e) {
+            return;
+        }
+        if (cm == null) return;
+        Network cur = WIFI.get();
+        boolean ok = false;
+        if (cur != null) {
+            try {
+                NetworkCapabilities caps = cm.getNetworkCapabilities(cur);
+                ok = caps != null
+                        && caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+                        && (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
+                        || caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET));
+            } catch (Exception ignored) {
+            }
+        }
+        if (ok) return;
+        refreshWifi(cm);
+        Network fresh = WIFI.get();
+        if (fresh != null) {
+            try {
+                cm.bindProcessToNetwork(fresh);
+            } catch (Exception e) {
+                Log.w(TAG, "rebind fresh wifi: " + e.getMessage());
+            }
+        }
+        Log.i(TAG, "wifi network refreshed -> " + fresh + " ipv4=" + WIFI_IPV4.get());
     }
 
     /**
@@ -229,6 +276,7 @@ public final class SmbNetwork {
      * @return true if a bypass method was applied
      */
     public static boolean prepareLanSocket(Socket socket) throws IOException {
+        ensureFreshWifi();
         Network wifi = WIFI.get();
         if (wifi != null) {
             try {
@@ -237,12 +285,39 @@ public final class SmbNetwork {
             } catch (IOException e) {
                 Log.w(TAG, "bindSocket: " + e.getMessage());
                 sLastError = "bindSocket: " + e.getMessage();
+                // The cached Network may have just been replaced by a Wi-Fi
+                // reconnect between the check above and bindSocket().
+                Context ctx = sAppCtx;
+                if (ctx != null) {
+                    ConnectivityManager cm = (ConnectivityManager) ctx
+                            .getSystemService(Context.CONNECTIVITY_SERVICE);
+                    if (cm != null) {
+                        refreshWifi(cm);
+                        Network fresh = WIFI.get();
+                        if (fresh != null && fresh != wifi) {
+                            try {
+                                fresh.bindSocket(socket);
+                                return true;
+                            } catch (IOException e2) {
+                                Log.w(TAG, "bindSocket(fresh): " + e2.getMessage());
+                                sLastError = "bindSocket: " + e2.getMessage();
+                            }
+                        }
+                    }
+                }
             }
         }
         InetAddress local = WIFI_IPV4.get();
         if (local != null) {
-            socket.bind(new InetSocketAddress(local, 0));
-            return true;
+            try {
+                socket.bind(new InetSocketAddress(local, 0));
+                return true;
+            } catch (IOException e) {
+                // Stale local IP or socket already torn down: let the caller's
+                // connect() report the real error instead of masking it with ENONET.
+                Log.w(TAG, "local bind: " + e.getMessage());
+                sLastError = "local bind: " + e.getMessage();
+            }
         }
         return false;
     }
