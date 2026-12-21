@@ -198,6 +198,7 @@ EndVideoFrame()         // inStereoRender = false
 - 整帧解码结果 blit 一次进高分辨率 swapchain，左右眼各一层（`eyeVisibility` + `subImage` 裁 SBS 两半），合成器做球面采样（纹理只采一次）
 - 眼缓冲投影层只画 HUD/射线（透明 alpha），叠在 Equirect2 之上
 - `XR_FB_composition_layer_settings`：Quality Super Sampling + Sharpening（有扩展才加）
+- **8K+ 的 `compositor-direct` 路径**（`CreateAndroidVideoSurface` + `XR_KHR_android_surface_swapchain`，解码器 Surface 直接当 Equirect2 层采样，不占 GL 拷贝和 8K 交换链）要求运行时**真正实现** `XR_FB_composition_layer_image_layout` 的 `VERTICAL_FLIP`：解码器缓冲是 top-down 的，不翻转画面就上下颠倒。Quest 3 实现了；PICO XRT 3.0.1 枚举到扩展但从不读 `XrCompositionLayerImageLayoutFB`（`XR_TYPE_COMPOSITION_LAYER_IMAGE_LAYOUT_FB` 常量不存在于其任何原生库），flip 是空操作。`CanFlipDecoderSurface()` 按 `runtimeName` 排除 Pico，此时禁用 compositor-direct：4K ERP 走 GL blit（着色器翻正），8K+ ERP 走投影路径（见下）；`ResumeSuspendedPlayback` 同一判断。诊断开关 `debug.player.erp_path=projection|blit|compositor` 可强制选路（重启生效）。
 
 **投影路径（鱼眼，以及没有 equirect2 时的回退）**
 

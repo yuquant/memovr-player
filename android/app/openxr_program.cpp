@@ -206,6 +206,7 @@ struct OpenXrProgram : IOpenXrProgram {
         CHECK(m_instance != XR_NULL_HANDLE);
         XrInstanceProperties instanceProperties{XR_TYPE_INSTANCE_PROPERTIES};
         CHECK_XRCMD(xrGetInstanceProperties(m_instance, &instanceProperties));
+        m_runtimeName = instanceProperties.runtimeName;
         Log::Write(Log::Level::Info, Fmt("Instance RuntimeName=%s RuntimeVersion=%s", instanceProperties.runtimeName,
                                          GetXrVersionString(instanceProperties.runtimeVersion).c_str()));
     }
@@ -262,10 +263,10 @@ struct OpenXrProgram : IOpenXrProgram {
         }
 
         Log::Write(Log::Level::Info,
-                   Fmt("OpenXR extras: colorSpace=%d layerSettings=%d equirect2=%d perf=%d refresh=%d thread=%d surface=%d",
-                       m_hasColorSpaceExt ? 1 : 0, m_hasLayerSettingsExt ? 1 : 0, m_hasEquirect2Ext ? 1 : 0,
-                       m_hasPerfSettingsExt ? 1 : 0, m_hasDisplayRefreshExt ? 1 : 0, m_hasAndroidThreadExt ? 1 : 0,
-                       m_hasAndroidSurfaceExt ? 1 : 0));
+                   Fmt("OpenXR extras: colorSpace=%d layerSettings=%d imageLayout=%d equirect2=%d perf=%d refresh=%d thread=%d surface=%d",
+                       m_hasColorSpaceExt ? 1 : 0, m_hasLayerSettingsExt ? 1 : 0, m_hasImageLayoutExt ? 1 : 0,
+                       m_hasEquirect2Ext ? 1 : 0, m_hasPerfSettingsExt ? 1 : 0, m_hasDisplayRefreshExt ? 1 : 0,
+                       m_hasAndroidThreadExt ? 1 : 0, m_hasAndroidSurfaceExt ? 1 : 0));
 
         XrInstanceCreateInfo createInfo{XR_TYPE_INSTANCE_CREATE_INFO};
         createInfo.next = m_platformPlugin->GetInstanceCreateExtension();
@@ -2092,7 +2093,7 @@ struct OpenXrProgram : IOpenXrProgram {
         ANativeWindow* leftWin = nullptr;
         ANativeWindow* rightWin = nullptr;
         const bool preferGlBlitForInterp = PreferGlBlitInterp();
-        if (!preferGlBlitForInterp && m_suspendAndroidSurface &&
+        if (!preferGlBlitForInterp && CanFlipDecoderSurface() && m_suspendAndroidSurface &&
             CreateAndroidVideoSurface(m_videoWidth, m_videoHeight)) {
             m_useVideoEquirect = true;
             leftWin = m_androidWindow;
@@ -2106,7 +2107,7 @@ struct OpenXrProgram : IOpenXrProgram {
                     Log::Write(Log::Level::Error, "resume CreateVideoSurfaces failed");
                     return;
                 }
-                if (m_graphicsPlugin->WantsVideoEquirectLayer()) {
+                if (m_graphicsPlugin->WantsVideoEquirectLayer() && !ErpLargeNeedsProjection()) {
                     CreateVideoEquirectSwapchains(m_videoWidth, m_videoHeight);
                 }
                 leftWin = m_graphicsPlugin->GetVideoWindow(0);
@@ -2198,9 +2199,11 @@ struct OpenXrProgram : IOpenXrProgram {
         ANativeWindow* rightWin = nullptr;
         // SBS ERP wants the GL blit path for slow-mo interpolation when memory
         // allows it; PreferGlBlitInterp() decides per video (size + MemAvailable)
-        // and otherwise lets the compositor sample the decoder surface directly.
+        // and otherwise lets the compositor sample the decoder surface directly —
+        // but only on runtimes that can flip that surface (CanFlipDecoderSurface).
         const bool preferGlBlitForInterp = PreferGlBlitInterp();
-        if (!preferGlBlitForInterp && CreateAndroidVideoSurface(m_videoWidth, m_videoHeight)) {
+        if (!preferGlBlitForInterp && CanFlipDecoderSurface() &&
+            CreateAndroidVideoSurface(m_videoWidth, m_videoHeight)) {
             m_useVideoEquirect = true;
             leftWin = m_androidWindow;
             m_player->setCompositorPaced(true);
@@ -2208,7 +2211,7 @@ struct OpenXrProgram : IOpenXrProgram {
                        Fmt("video path: compositor-direct %dx%d (no GL copy, slow-mo interp off)",
                            m_videoWidth, m_videoHeight));
         } else {
-            if (m_options.VideoMode == "SBS-ERP-VR180" && !preferGlBlitForInterp) {
+            if (m_options.VideoMode == "SBS-ERP-VR180" && !preferGlBlitForInterp && CanFlipDecoderSurface()) {
                 Log::Write(Log::Level::Warning,
                            Fmt("compositor-direct unavailable for %dx%d — falling back to GL blit; "
                                "memory use will be high", m_videoWidth, m_videoHeight));
@@ -2218,7 +2221,13 @@ struct OpenXrProgram : IOpenXrProgram {
                 Log::Write(Log::Level::Error, "CreateVideoSurfaces failed");
                 return false;
             }
-            if (CreateVideoEquirectSwapchains(m_videoWidth, m_videoHeight)) {
+            const bool projectionForLargeErp = ErpLargeNeedsProjection();
+            if (projectionForLargeErp) {
+                m_useVideoEquirect = false;
+                Log::Write(Log::Level::Info,
+                           Fmt("8K ERP: runtime cannot flip the decoder surface — projection path %dx%d",
+                               m_videoWidth, m_videoHeight));
+            } else if (CreateVideoEquirectSwapchains(m_videoWidth, m_videoHeight)) {
                 Log::Write(Log::Level::Info, Fmt("using Equirect2 compositor layers for %s", m_options.VideoMode.c_str()));
             } else {
                 Log::Write(Log::Level::Info, "Equirect2 video layers unavailable — projection path");
@@ -2322,10 +2331,67 @@ struct OpenXrProgram : IOpenXrProgram {
     static constexpr int64_t kMaxGlBlitPixels = 16LL * 1024 * 1024;   // 4K SBS and below
     static constexpr int64_t kMinMemFor8KBlitKb = 3584LL * 1024;      // 3.5GB MemAvailable for 8K
 
+    /** Diagnostic override (restart to apply): debug.player.erp_path = projection | blit | compositor. */
+    static std::string ErpPathOverride() {
+#ifdef XR_USE_PLATFORM_ANDROID
+        char value[PROP_VALUE_MAX] = {};
+        if (__system_property_get("debug.player.erp_path", value) > 0) return std::string(value);
+#endif
+        return std::string();
+    }
+
+    /**
+     * The compositor-direct path hands the decoder's Android surface straight to an
+     * Equirect2 layer. That surface is stored top-down while Equirect2 images are
+     * sampled bottom-up, so the layer must carry XR_FB_composition_layer_image_layout's
+     * XR_COMPOSITION_LAYER_IMAGE_LAYOUT_VERTICAL_FLIP_BIT_FB to come out upright.
+     *
+     * Quest implements that struct. PICO's XRT (RuntimeName "Pico(XRT) ...", XRT 3.0.1
+     * on PICO 4) advertises XR_FB_composition_layer_image_layout too, but never reads
+     * XrCompositionLayerImageLayoutFB — XR_TYPE_COMPOSITION_LAYER_IMAGE_LAYOUT_FB
+     * (1000040000) does not occur in any library of com.pico.xr.openxr_runtime — so
+     * the flip bit is a no-op and the video shows up upside down (left/right fine).
+     * Runtimes that cannot actually flip must stay off compositor-direct for ERP.
+     */
+    bool CanFlipDecoderSurface() const {
+        const std::string forced = ErpPathOverride();
+        if (forced == "compositor") return m_hasImageLayoutExt;  // A/B test the flip bit
+        if (forced == "blit" || forced == "projection") return false;
+        if (!m_hasImageLayoutExt) return false;
+        std::string runtime = m_runtimeName;
+        for (char& c : runtime) {
+            if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
+        }
+        return runtime.find("pico") == std::string::npos;
+    }
+
+    /**
+     * 8K+ SBS ERP on a runtime that cannot flip the decoder surface: draw the ERP
+     * hemisphere straight into the eye buffers (projection path). The alternative —
+     * a full-frame 8K GL blit — needs an 8K equirect swapchain (~130MB per image)
+     * and about three times the fill of both eye buffers, which Pico 4's GPU has no
+     * headroom for.
+     */
+    bool ErpLargeNeedsProjection() const {
+        if (m_options.VideoMode != "SBS-ERP-VR180") return false;
+        const std::string forced = ErpPathOverride();
+        if (forced == "projection") return true;
+        if (forced == "blit" || forced == "compositor" || CanFlipDecoderSurface()) return false;
+        const int64_t pixels = (int64_t)m_videoWidth * (int64_t)m_videoHeight;
+        return pixels > kMaxGlBlitPixels;
+    }
+
     bool PreferGlBlitInterp() const {
         if (m_options.VideoMode != "SBS-ERP-VR180") return false;
+        const std::string forced = ErpPathOverride();
+        if (forced == "projection" || forced == "blit" || forced == "compositor") return false;
         const int64_t pixels = (int64_t)m_videoWidth * (int64_t)m_videoHeight;
         if (pixels > 0 && pixels <= kMaxGlBlitPixels) return true;
+        if (!CanFlipDecoderSurface()) {
+            Log::Write(Log::Level::Info,
+                       Fmt("8K ERP: runtime cannot flip the decoder surface — projection path (slow-mo interp off)"));
+            return false;
+        }
         const int64_t availKb = MemAvailableKb();
         if (availKb > 0 && availKb < kMinMemFor8KBlitKb) {
             Log::Write(Log::Level::Warning,
@@ -2377,6 +2443,7 @@ struct OpenXrProgram : IOpenXrProgram {
     Options m_options;
     std::shared_ptr<IPlatformPlugin> m_platformPlugin;
     std::shared_ptr<IGraphicsPlugin> m_graphicsPlugin;
+    std::string m_runtimeName;
     XrInstance m_instance{XR_NULL_HANDLE};
     XrSession m_session{XR_NULL_HANDLE};
     XrSpace m_appSpace{XR_NULL_HANDLE};

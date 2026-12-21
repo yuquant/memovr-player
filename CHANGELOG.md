@@ -5,6 +5,14 @@ Quest 包仅在显示名上带 `-quest3` 后缀。
 
 排序为从新到旧。发版流程见 [docs/release.md](docs/release.md)。
 
+## [1.33.5]
+
+修复 Pico 4（PICO OS 5 / XRT 3.0.1）播放 8K SBS-ERP VR180 视频时画面上下颠倒、左右正常的问题（Quest 3 不受影响），版本号 1.33.4 → 1.33.5。
+
+根因在 8K ERP 的 `compositor-direct` 路径：解码器直接把 Android Surface 交给 Equirect2 合成层采样，而这条路径上的解码缓冲是上下颠倒存放的（top-down），要靠 `XR_FB_composition_layer_image_layout` 的 `VERTICAL_FLIP` 位翻正。Quest 3 的 OpenXR 运行时实现了这个结构体；PICO 运行时虽然枚举到了该扩展（日志 `imageLayout=1`），但反汇编 `com.pico.xr.openxr_runtime` 全部原生库均找不到 `XR_TYPE_COMPOSITION_LAYER_IMAGE_LAYOUT_FB`（1000040000）常量，实际从不读取翻转结构体，flip 位是空操作。Quest 3 上 8K ERP 内存充足走的是 GL blit 路径（着色器里已翻正），所以没问题。
+
+修复：`OpenXrProgram` 记录 `xrGetInstanceProperties` 的 `runtimeName`，新增 `CanFlipDecoderSurface()` 对 Pico 运行时返回 false，无法翻转时禁用 compositor-direct；8K+ ERP 改走**投影路径**（ERP 半球网格直接把 8K 解码纹理画进眼缓冲，省掉一张 8K 交换链和约 3 倍填充率，Pico 4 的 GPU 才有余量），4K ERP 仍走原 GL blit，Quest 3 行为完全不变。切透视恢复播放走同一套判断；`OpenXR extras` 日志增加 `imageLayout` 字段；新增诊断开关 `debug.player.erp_path=projection|blit|compositor`（重启生效，供 A/B 对比）。已在 Pico 4 真机验证 8K ERP 方向正确、播放正常。
+
 ## [1.33.4]
 
 修复「用 HUD 切到下一个视频后，再次召唤 HUD 时上一个 / 下一个按钮双双变灰失效（视频仍正常播放）」，版本号 1.33.3 → 1.33.4。
