@@ -51,7 +51,7 @@ public class VrActivity extends NativeActivity {
      * Stab / side readers reopen this; the display name in {@link #videoPath} is not a path.
      */
     public static String contentUri = "";
-    /** 190-FISHEYE (.osv), 200-FISHEYE-TB (Q3U), SBS-ERP-VR180 (~2:1), 2D (other MP4/JPEG). */
+    /** 190-FISHEYE (.osv), INSV (Insta360 X6 .insv), 200-FISHEYE-TB (Q3U), SBS-ERP-VR180 (~2:1), 2D (other MP4/JPEG). */
     public static String videoMode = "190-FISHEYE";
     /** Still photo browse (SBS ERP or flat 2D by aspect) instead of a video decoder. */
     public static boolean photoMode = false;

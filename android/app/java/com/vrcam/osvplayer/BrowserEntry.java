@@ -35,6 +35,12 @@ public final class BrowserEntry {
         this.smb = smb;
     }
 
+    /** Insta360 X6 (VR180 mod) `.insv` clip. */
+    public static boolean isInsvName(String name) {
+        String s = name == null ? "" : name.toLowerCase(Locale.US);
+        return s.endsWith(".insv");
+    }
+
     /** JPEG / PNG still images (same photo browse + display path). */
     public static boolean isStillImageName(String name) {
         String s = name == null ? "" : name.toLowerCase(Locale.US);
@@ -60,6 +66,7 @@ public final class BrowserEntry {
     public String videoMode() {
         if (kind == Kind.JPG) return Mp4Probe.MODE_2D;
         if (kind == Kind.MP4) return Mp4Probe.MODE_2D;
+        if (isInsvName(name) || isInsvName(path)) return "INSV";
         return "190-FISHEYE";
     }
 

@@ -5,7 +5,7 @@ files your VR camera just shot into the headset and watch them — no export, no
 
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 [![Platform](https://img.shields.io/badge/platform-PICO%20%7C%20Quest-lightgrey.svg)](#requirements)
-[![Version](https://img.shields.io/badge/version-1.33.1-green.svg)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-1.34.0-green.svg)](CHANGELOG.md)
 
 - [中文](README.md) | English
 
@@ -15,8 +15,9 @@ files your VR camera just shot into the headset and watch them — no export, no
 
 ## Features
 
-- **Plays camera originals** — `.osv` (195° dual fisheye, dual HEVC Main 10) and QooCam 3 Ultra top/bottom
-  fisheye (200°) straight from the file; no proxy, no intermediate render.
+- **Plays camera originals** — `.osv` (195° dual fisheye, dual HEVC Main 10), QooCam 3 Ultra top/bottom
+  fisheye (200°), and Insta360 X6 VR180-mod `.insv` (dual HEVC Main 10 using the in-file factory lens
+  calibration, I-Log LUT and IMU) straight from the file; no proxy, no intermediate render.
 - **Real-time stabilization** — reads the camera's recorded gyro and cancels walking shake
   with a speed-adaptive bidirectional smoother; long clips can pre-compute the first seconds before playback.
 - **Three sources** — on-device storage, USB drives, and LAN SMB shares (read/write, so footage can be deleted
@@ -31,6 +32,7 @@ files your VR camera just shot into the headset and watch them — no export, no
 | Type | Handling |
 |------|----------|
 | `.osv` | DJI-style dual fisheye, played as 195° fisheye with real-time stabilization |
+| `.insv` | Insta360 X6 VR180-mod clips: dewarped with the factory UCM lens calibration in the file, official I-Log LUT applied automatically, real-time IMU stabilization (per-eye exposure timelines) |
 | QooCam 3 Ultra dual fisheye | Aspect ~1:2 → top/bottom fisheye (200°), real-time stabilization |
 | Other `.mp4` | Aspect ~2:1 → SBS ERP VR180; otherwise flat 2D |
 | `.jpg` / `.jpeg` / `.png` | Aspect ~2:1 → SBS ERP VR180; otherwise flat 2D |

@@ -740,7 +740,8 @@ struct OpenXrProgram : IOpenXrProgram {
     // Q3U decode and added no smoothness. Heavy fisheye modes cap at 90.
     float ChooseRefreshHz(const std::vector<float>& rates, float contentFps) const {
         const bool heavyFisheye = m_options.VideoMode == "200-FISHEYE-TB" ||
-                                  m_options.VideoMode == "190-FISHEYE";
+                                  m_options.VideoMode == "190-FISHEYE" ||
+                                  m_options.VideoMode == "INSV";
         const float cap = heavyFisheye ? 90.f : 120.f;
         if (contentFps < 10.f) {
             for (float r : rates) {
@@ -803,7 +804,8 @@ struct OpenXrProgram : IOpenXrProgram {
     bool NeedsRefreshLock(const std::vector<float>& rates, float contentFps) const {
 #if defined(VR_PLATFORM_QUEST)
         const bool heavyFisheye = m_options.VideoMode == "200-FISHEYE-TB" ||
-                                  m_options.VideoMode == "190-FISHEYE";
+                                  m_options.VideoMode == "190-FISHEYE" ||
+                                  m_options.VideoMode == "INSV";
         if (!heavyFisheye) return false;
         // Session READY/FOCUSED call RequestDisplayRefresh() before the decoder
         // reports fps (contentFps == 0). ChooseRefreshHz() would then fall back to
@@ -1047,6 +1049,7 @@ struct OpenXrProgram : IOpenXrProgram {
             // SBS video is an Equirect2 layer; the eye buffer still only holds HUD/rays.
             const bool immersiveSphere = m_options.VideoMode == "SBS-ERP-VR180" ||
                                          m_options.VideoMode == "190-FISHEYE" ||
+                                         m_options.VideoMode == "INSV" ||
                                          m_options.VideoMode == "200-FISHEYE-TB" ||
                                          m_options.VideoMode == "360";
 
@@ -2178,7 +2181,8 @@ struct OpenXrProgram : IOpenXrProgram {
         }
         // Authoritative coded size from MediaExtractor — correct probe misses on ~2:1 SBS.
         m_graphicsPlugin->ReclassifyVideoModeBySize(m_videoWidth, m_videoHeight);
-        if (m_options.VideoMode == "190-FISHEYE" || m_options.VideoMode == "200-FISHEYE-TB") {
+        if (m_options.VideoMode == "190-FISHEYE" || m_options.VideoMode == "200-FISHEYE-TB" ||
+            m_options.VideoMode == "INSV") {
             OsvStabStart(m_options.Vm, m_options.Activity, m_player->getDurationUs());
         }
         if (JNIEnv* env = GetJniEnv()) {

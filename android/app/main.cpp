@@ -9,6 +9,7 @@
 #include "platformplugin.h"
 #include "graphicsplugin.h"
 #include "openxr_program.h"
+#include "insv.h"
 #include <chrono>
 
 void ShowHelp() {
@@ -188,6 +189,16 @@ void android_main(struct android_app* app) {
         Log::Write(Log::Level::Error,
                    Fmt("video path=%s fd=%d mode=%s photo=%d", options->VideoFileName.c_str(),
                        options->VideoFd, options->VideoMode.c_str(), options->PhotoMode ? 1 : 0));
+
+        // Insta360 X6 `.insv` (VR180 mod): detect by the trailer magic and load
+        // the factory lens calibration / log flag before GL and the XR program
+        // are created (colour defaults and the lens uniforms need it up front).
+        if (!options->PhotoMode) {
+            InsvClear();
+            if (InsvLoad(options->VideoFileName.c_str(), options->VideoFd)) {
+                Log::Write(Log::Level::Info, "insv clip detected — using factory lens calibration");
+            }
+        }
 
         std::shared_ptr<PlatformData> data = std::make_shared<PlatformData>();
         data->applicationVM = app->activity->vm;

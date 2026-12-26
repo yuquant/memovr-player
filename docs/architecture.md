@@ -161,6 +161,21 @@ int hevcToEye[2] = {1, 0};  // 第一路 HEVC → 右眼索引 1；第二路 →
 
 `info.size == 0` 在 Surface 解码里很常见（帧在 GPU 上），不能当空帧丢掉。
 
+### 5.1 Insta360 X6 `.insv`（模式名 `INSV`）
+
+`.insv` 是同样的 MP4 双路 HEVC Main 10（流内 3840²，X6 双轨顺序 stream 0 = 右眼 = 标定入口 2、stream 1 = 左眼 = 入口 1），文件尾额外带 Insta360 私有 trailer（32 字节 magic `8db42d69…` 结尾的 78 字节 footer + 记录目录）：
+
+| 记录 ID | 内容 |
+|---------|------|
+| `0x0101` | identity protobuf：型号、固件、`gamma_mode`、帧率、`rolling_shutter_time`、`gyro_timestamp`、`window_crop_info`、IMU 量程、轨道顺序、镜头标定字符串 |
+| `0x0003` | IMU：每条 20 字节 `[u64 t_us][3×u16 acc][3×u16 gyr]`（偏移二进制） |
+| `0x0004` / `0x000c` | 每帧曝光戳：16 字节 `[u64 t_end_us][f64 exposure_s]`；`0x000c` 为 stream 0（右眼）用，`0x0004` 为 stream 1（左眼） |
+
+- `insv.{h,cpp}`：解析 trailer / identity / 标定字符串（27 token/镜头：UCM ξ、fx、fy、cx、cy、yaw/pitch/roll、radial、tail 等），并把原生传感器标定按 `InsvStreamGeometry::resolve` 映射到流像素（`stream=(native−origin)·scale`，`scanTracks` 通过 `InsvSetStreamSize` 告知流尺寸）。`main.cpp` 在创建 GL / XR 前 `InsvLoad`；`InsvIsActive()` 之后全局可读。
+- 渲染：`graphicsplugin_opengles.cpp` 的 `"INSV"` 复用 195° 鱼眼网格，片元 `insvProject()` 按 `uInsvEye` 取该眼镜头参数做 UCM 正向投影（含 `ξ·Z+1≤0` 折叠判定），`uInsvLut` 是 `insv_lut.h` 里的 33³ I-Log→Rec.709 3D LUT；`eyeIndex` 即 OES 通道（0 = 左眼 = stream 1 = `lens[0]`）。
+- 防抖：`osv_stab.cpp::runInsvStab` 直接读 trailer 的 IMU 和帧戳，按 `t_end − exposure/2 + (gyro_timestamp−0.63ms)` 求每帧姿态；左眼按 `δ⁻¹`（`δ=q_a⁻¹q_b`）从右眼稳定矩阵换算。`OsvStabMatrixEye(pos, eyeChannel, …)` 按容器 PTS 表定位帧（`InsvFrameIndexForUs`，允许相机丢帧造成的空洞）；`.osv` 走 `OsvStabMatrix` 等价于 `eyeChannel=1`。
+- `insv frame pts` 的 PTS 表由 `player.cpp::scanTracks` 用一次性 extractor + `selectTrack` 扫描（注意 `AMediaExtractor_advance` 返回 `bool`，不是 `media_status_t`）。
+
 ---
 
 ## 6. 立体同步（改解码时优先看这里）
@@ -245,7 +260,8 @@ EndVideoFrame()         // inStereoRender = false
 |------|------|
 | `debug.player.eye_scale` | 眼缓冲目标尺寸倍率，0.25–2.0，默认 1.0。`0.8333` = 旧的 Pico 1800×1980 |
 | `debug.player.dump_eye <前缀>` | 渲染约 240 帧后把**左右眼缓冲**各存一张 P6 PPM（视频画面，未叠 HUD）到 `<前缀>_e{0,1}_{w}x{h}.ppm`，每进程一次。Pico 的 `screencap`/`screenrecord` 拿不到 VR 层（白屏），这是唯一能看真实渲染像素的办法；用完记得 `setprop debug.player.dump_eye ''` 并把文件删掉（每张 15 MB，路径要可写，例如 `/data/data/com.vrcam.osvplayer/files/eye`，用 `run-as` 取回） |
-| `debug.player.stab` | `0` = 关掉 `.osv` 的陀螺仪稳定（`uStab` 恒 identity），用来区分「稳定矩阵算错」和「解码/投影问题」 |
+| `debug.player.stab` | `0` = 关掉 `.osv` / `.insv` 的陀螺仪稳定（`uStab` 恒 identity），用来区分「稳定矩阵算错」和「解码/投影问题」 |
+| `debug.player.insv_basis` | `.insv` 防抖的 IMU→相机安装矩阵覆盖，9 个逗号分隔浮点（行优先 `r00,…,r22`），默认用 X6 实测矩阵 |
 
 读 PPM 的脚本是作者本地的排障工具（`diag/eye_dump_ppm.py` 把 PPM 转 PNG、并把 sRGB 缓冲被 `glReadPixels`
 解成线性的值重新编码回来；`diag/eye_crop_compare.py` 按同一视角裁两张图并排比较分辨率），

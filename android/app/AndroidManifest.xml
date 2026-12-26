@@ -75,6 +75,11 @@
                 <data android:pathPattern=".*\\..*\\.osv" />
                 <data android:pathPattern=".*\\..*\\..*\\.osv" />
                 <data android:pathPattern=".*\\..*\\..*\\..*\\.osv" />
+                <data android:pathPattern=".*\\.insv" />
+                <data android:pathPattern=".*\\.INSV" />
+                <data android:pathPattern=".*\\..*\\.insv" />
+                <data android:pathPattern=".*\\..*\\..*\\.insv" />
+                <data android:pathPattern=".*\\..*\\..*\\..*\\.insv" />
             </intent-filter>
             <intent-filter>
                 <action android:name="android.intent.action.VIEW" />

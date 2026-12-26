@@ -5,6 +5,38 @@ Quest 包仅在显示名上带 `-quest3` 后缀。
 
 排序为从新到旧。发版流程见 [docs/release.md](docs/release.md)。
 
+## [1.34.0]
+
+新增对魔改 Insta360 X6 `.insv` 原片的支持（格式参考 VR180-Silver-Bullet 的解析与处理管线），新增视频模式 `INSV`，不影响现有 `.osv` / `.mp4` 路径。版本号 1.33.5 → 1.34.0。
+
+### 识别与文件读取
+
+- Java 层把 `.insv` 与 `.osv` 同样归入 `Kind.OSV` 浏览 / 播放（`BrowserEntry.isInsvName`，`videoMode()` 返回 `INSV`；本机列表、SMB、收藏、`Mp4Probe`、`ACTION_VIEW` 打开均识别），Manifest 增加 `.insv` 的 `pathPattern`。
+- Native 新增 `insv.{h,cpp}`：按文件尾部 32 字节 magic + 78 字节 footer 定位私有 trailer，解析记录目录与 identity protobuf（型号 / 固件 / `gamma_mode`、`frame_rate`、`rolling_shutter_time`、`gyro_timestamp`、`window_crop_info`、IMU 量程、`pano_record_multi_track_order` / `stream_type` 与镜头标定字符串）。`main.cpp` 启动时在创建 GL / XR 之前 `InsvLoad`，GL 渲染与防抖线程直接复用同一份只读 fd。
+
+### 去畸变（UCM）
+
+- 标定字符串每个镜头 27 个 token 解析为 UCM + 径向 5 项 + 切向 4 项 + 薄棱镜 4 项；按 `InsvStreamGeometry::resolve` 的口径把原生传感器标定映射到编码流尺寸（`stream=(native−origin)·scale`，支持 Stock / 7.4K Wide & Crop / 10K Wide & Crop / 7.6K Crop 等窗口，本机流尺寸由 `scanTracks` 里的 `InsvSetStreamSize` 告知）；X6 双轨顺序 stream 0 = 右眼 = 标定入口 2、stream 1 = 左眼 = 入口 1。
+- 片元着色器在 `uInsv!=0` 时对每个眼别用各自 5×vec4 参数做精确正向投影（含 UCM 折叠条件 `ξ·Z+1≤0`），复用 195° 鱼眼网格与现有立体眼别 / 交换眼别逻辑；网格、远裁剪、交换链判断里加入 `INSV`。
+
+### 调色
+
+- `insv_lut.h` 内嵌官方 I-Log→Rec.709 LUT（65³ 重采样为 33³ RGB8），以 `GL_TEXTURE_3D` 上传，着色器按缓冲是 sRGB 还是线性编码输出 Rec.709 OETF / 线性值，并参与现有的曝光 / 对比度 / 饱和度 grade。非 I-Log 片源直通 Rec.709。`INSV` 下忽略已保存的 D-Log 调色模式覆盖，仅保留 limited-range 展开。
+
+### 实时防抖
+
+- `osv_stab.cpp` 新增 `runInsvStab`：读取 0x0003 IMU 与 0x0004 / 0x000c 帧曝光戳，静止期零偏估计 + 两遍积分 + 平均重力对齐 + 慢倾角修正（与参考 `integrate_orientation_samples` 同口径），帧内容时间 = `t_end − exposure/2 + (gyro_timestamp−0.63ms)`；左右眼各用自己那一路帧戳时间轴，左眼按 `δ⁻¹`（`δ=q_a⁻¹q_b`）换算相对旋转；`OsvStabMatrixEye(pos, eyeChannel, …)` 按帧戳时间轴（`0x000c` 归一化到首帧，`InsvFrameIndexForUs`）定位帧，兼容相机端丢帧造成的空洞；没有可用 IMU / 帧戳时自动退回不防抖。
+- 帧时间表直接由 trailer 帧戳生成（首帧归零）。实测容器 PTS 网格与帧戳时间轴逐帧一致（两支 X6 测试片最大偏差 < 0.15 ms，丢帧空洞位置相同），因此不再用 `MediaExtractor` 逐样本扫描：`AMediaExtractor_advance` 会真实读取每个样本载荷，走 SMB 代理 fd 时等于先把整段视频下载完才开播。同时修正 `EstimateTrackFpsFromPts` 把 `AMediaExtractor_advance` 返回值（`bool`）误与 `AMEDIA_OK` 比较的问题。
+
+### 验证
+
+- Quest 3（`VID_20261224_221457_00_001.insv` / `...002.insv`）：50 fps 稳定播放无卡顿，日志确认 `insv meta`、几何 `scale=0.5000 origin=(32,32)`、`insv frame pts=1727/2020`、`insv stab frames=… imu=36201/43100`。
+- Pico Space Pro 模拟器：修复 `sampler3D` 缺少精度限定导致 Pico GL 驱动编译失败（`precision highp sampler3D`）；`debug.player.dump_eye` 导出左右眼画面确认去畸变、方向、立体视差（e0 为左眼）与 I-Log 色彩均正常，两支测试片一致。
+
+### 诊断
+
+- `debug.player.insv_basis "r00,…,r22"` 覆盖 IMU→相机安装矩阵；`debug.player.stab 0` 关闭防抖；`insv lens / insv calib`、`insv stab`、`insv frame pts` 日志可定位标定或时间轴问题。
+
 ## [1.33.5]
 
 修复 Pico 4（PICO OS 5 / XRT 3.0.1）播放 8K SBS-ERP VR180 视频时画面上下颠倒、左右正常的问题（Quest 3 不受影响），并修复 SMB 在 Wi-Fi 重连 / 连接失效后一直连不上的问题，版本号 1.33.4 → 1.33.5。

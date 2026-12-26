@@ -8,6 +8,8 @@
 #include "graphicsplugin.h"
 #include "options.h"
 #include "osv_stab.h"
+#include "insv.h"
+#include "insv_lut.h"
 
 #ifdef XR_USE_GRAPHICS_API_OPENGL_ES
 
@@ -607,18 +609,27 @@ static const char* s_fragmentShader = R"_(
     #extension GL_OES_EGL_image_external_essl3 : enable
     #extension GL_OES_EGL_image_external : enable
     precision highp float;
+    precision highp sampler3D;
     in vec2 vTexCoord;
     in vec3 vObjPos;
     uniform samplerExternalOES videoTex;
     uniform sampler2D uStillTex;
     uniform sampler2D uInterpPrev;
     uniform sampler2D uInterpCurr;
+    uniform sampler3D uInsvLut;
     uniform int uUseStill;
     uniform int uUseInterp;
     uniform float uInterpT;
     uniform mat4 uTexMatrix;
     uniform int uFisheye;
     uniform float uFisheyeHalfFov;
+    // Insta360 X6 .insv: factory per-lens UCM projection + I-Log LUT.
+    uniform int uInsv;          // 1 = calibrated UCM projection active
+    uniform int uInsvLog;       // 1 = I-Log source: uInsvLut maps to Rec.709
+    uniform int uInsvLinearBuf; // 1 = swapchain buffer is linear (not sRGB)
+    uniform int uInsvEye;       // 0 = left channel (stream 1, entry 1), 1 = right
+    uniform vec4 uInsvLens[10]; // 5 vec4 per eye: see packInsvLens()
+    uniform vec2 uInsvSize;     // stream W,H in pixels
     uniform int uColorMode;
     uniform int uLimited;
     uniform float uExposure;
@@ -650,6 +661,48 @@ static const char* s_fragmentShader = R"_(
         return vec2(0.5) + (0.5 * rOut / lenXY) * dir.xy;
     }
 
+    // Insta360 factory Unified Camera Model + radial/tangential/pinhole:
+    // projects a camera-frame ray (mesh frame: +x right, +y up, -z forward)
+    // into source stream UV (GL convention, y up: u right, v up).
+    // Returns false when the ray falls outside the recorded frame.
+    bool insvProject(vec3 dir, out vec2 uv) {
+        int base = uInsvEye * 5;
+        vec4 v0 = uInsvLens[base + 0];  // xi, fx, fy, cx
+        vec4 v1 = uInsvLens[base + 1];  // cy, k1, k2, k3
+        vec4 v2 = uInsvLens[base + 2];  // k4, k5, ta, tb
+        vec4 v3 = uInsvLens[base + 3];  // tc, te, s1, s2
+        vec4 v4 = uInsvLens[base + 4];  // s3, s4, -, -
+        // Camera optical frame: X right, Y down, Z forward (+Z = view axis).
+        float X = dir.x;
+        float Y = -dir.y;
+        float Z = -dir.z;
+        // UCM stops being injective past the fold xi*cos(theta) + 1 <= 0.
+        if (v0.x * Z + 1.0 <= 1e-4) { uv = vec2(0.0); return false; }
+        float den = v0.x + Z;           // xi*|d| + Z with |d| = 1
+        if (den <= 1e-4) { uv = vec2(0.0); return false; }
+        float x = X / den;
+        float y = Y / den;
+        float r2 = x * x + y * y;
+        float d = 1.0 + r2 * (v1.y + r2 * (v1.z + r2 * (v1.w + r2 * (v2.x + r2 * v2.y))));
+        float xy2 = 2.0 * x * y;
+        float xd = x * d + (r2 + 2.0 * x * x) * (v2.z + v3.x * r2) + xy2 * (v2.w + v3.y * r2)
+                 + v3.z * r2 + v3.w * r2 * r2;
+        float yd = y * d + (r2 + 2.0 * y * y) * (v2.w + v3.y * r2) + xy2 * (v2.z + v3.x * r2)
+                 + v4.x * r2 + v4.y * r2 * r2;
+        float sx = v0.w + v0.y * xd;
+        float sy = v1.x + v0.z * yd;
+        uv = vec2(sx / uInsvSize.x, 1.0 - sy / uInsvSize.y);
+        return uv.x >= 0.0 && uv.x <= 1.0 && uv.y >= 0.0 && uv.y <= 1.0;
+    }
+
+    // Direction → source UV for the current mode. Returns false when black.
+    bool projectDir(vec3 dir, float halfFov, out vec2 uv) {
+        if (uInsv != 0) return insvProject(dir, uv);
+        float r = 0.0;
+        uv = fisheyeUv(dir, halfFov, r);
+        return r <= 1.0;
+    }
+
     // Pocket 3 D-Log M (Thatcher Freeman). 40% IRE -> 0.18 linear.
     vec3 dlogmToLinear(vec3 x) {
         const float xShift = -2.428226947784424;
@@ -677,6 +730,11 @@ static const char* s_fragmentShader = R"_(
         return mix(4.5 * L, 1.099 * pow(L, vec3(0.45)) - 0.099, step(vec3(0.018), L));
     }
 
+    vec3 rec709Eotf(vec3 v) {
+        v = clamp(v, 0.0, 1.0);
+        return mix(v / 4.5, pow((v + 0.099) / 1.099, vec3(1.0 / 0.45)), step(vec3(0.081), v));
+    }
+
     vec3 gradeLinear(vec3 lin) {
         lin = max(lin, vec3(0.0)) * uExposure;
         float c = max(uContrast, 0.05);
@@ -691,6 +749,26 @@ static const char* s_fragmentShader = R"_(
             rgb = clamp((rgb - vec3(16.0 / 255.0)) * (255.0 / 219.0), 0.0, 1.0);
         }
         vec3 outRgb = rgb;
+        if (uInsv != 0) {
+            // Insta360 X6: I-Log 33^3 LUT → Rec.709 (display-encoded), or plain
+            // Rec.709 pass-through when the clip is not log. Input is treated
+            // as display-referred Rec.709; grade in linear, encode to buffer.
+            vec3 lin;
+            if (uInsvLog != 0) {
+                vec3 c = clamp(rgb, 0.0, 1.0);
+                const float N = 33.0;
+                vec3 disp = texture(uInsvLut, (c * (N - 1.0) + 0.5) / N).rgb;
+                lin = rec709Eotf(disp);
+            } else {
+                lin = rec709Eotf(rgb);
+            }
+            lin = gradeLinear(lin);
+            outRgb = (uInsvLinearBuf != 0) ? lin : rec709Oetf(lin);
+            if (abs(uGamma - 1.0) > 0.001) {
+                outRgb = pow(max(outRgb, vec3(0.0)), vec3(max(uGamma, 0.05)));
+            }
+            return outRgb;
+        }
         if (uColorMode == 0 || uColorMode == 5) {
             outRgb = rgb;
         } else if (uColorMode == 4) {
@@ -723,26 +801,27 @@ static const char* s_fragmentShader = R"_(
             vec3 base = normalize(vObjPos);
             vec3 dirP = (uStabOn != 0) ? applyStab(uStabPrev, base) : base;
             vec3 dirC = (uStabOn != 0) ? applyStab(uStab, base) : base;
-            float rP = 0.0;
-            float rC = 0.0;
-            vec2 uvP = fisheyeUv(dirP, halfFov, rP) * uUvScale + uUvOffset;
-            vec2 uvC = fisheyeUv(dirC, halfFov, rC) * uUvScale + uUvOffset;
+            vec2 uvP, uvC;
+            bool okP = projectDir(dirP, halfFov, uvP);
+            bool okC = projectDir(dirC, halfFov, uvC);
+            uvP = uvP * uUvScale + uUvOffset;
+            uvC = uvC * uUvScale + uUvOffset;
             float t = clamp(uInterpT, 0.0, 1.0);
             t = t * t * (3.0 - 2.0 * t);
-            vec3 prevC = (rP > 1.0) ? vec3(0.0) : texture(uInterpPrev, uvP).rgb;
-            vec3 currC = (rC > 1.0) ? vec3(0.0) : texture(uInterpCurr, uvC).rgb;
+            vec3 prevC = okP ? texture(uInterpPrev, uvP).rgb : vec3(0.0);
+            vec3 currC = okC ? texture(uInterpCurr, uvC).rgb : vec3(0.0);
             rgb = mix(prevC, currC, t);
         } else {
             vec2 uv = vTexCoord;
             if (uFisheye != 0) {
                 vec3 dir = normalize(vObjPos);
                 if (uStabOn != 0) dir = applyStab(uStab, dir);
-                float r = 0.0;
-                uv = fisheyeUv(dir, halfFov, r);
-                if (r > 1.0) {
+                vec2 fuv;
+                if (!projectDir(dir, halfFov, fuv)) {
                     outColor = vec4(0.0, 0.0, 0.0, 1.0);
                     return;
                 }
+                uv = fuv;
             }
             uv = uv * uUvScale + uUvOffset;
             if (uUseStill != 0) {
@@ -1176,8 +1255,29 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
         m_contrastLocation = glGetUniformLocation(m_program, "uContrast");
         m_gammaLocation = glGetUniformLocation(m_program, "uGamma");
         m_satLocation = glGetUniformLocation(m_program, "uSat");
+        m_insvLoc = glGetUniformLocation(m_program, "uInsv");
+        m_insvLogLoc = glGetUniformLocation(m_program, "uInsvLog");
+        m_insvLinearBufLoc = glGetUniformLocation(m_program, "uInsvLinearBuf");
+        m_insvEyeLoc = glGetUniformLocation(m_program, "uInsvEye");
+        m_insvLensLoc = glGetUniformLocation(m_program, "uInsvLens[0]");
+        if (m_insvLensLoc < 0) m_insvLensLoc = glGetUniformLocation(m_program, "uInsvLens");
+        m_insvSizeLoc = glGetUniformLocation(m_program, "uInsvSize");
+        m_insvLutLoc = glGetUniformLocation(m_program, "uInsvLut");
         m_modelViewProjectionUniformLocation = glGetUniformLocation(m_program, "ModelViewProjection");
         glUniform1i(m_useInterpLoc, 0);
+
+        // Insta360 X6 I-Log → Rec.709 33^3 LUT (insv_lut.h; R fastest = x).
+        glGenTextures(1, &m_insvLutTex);
+        glBindTexture(GL_TEXTURE_3D, m_insvLutTex);
+        glTexParameteri(GL_TEXTURE_3D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_3D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_3D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_3D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_3D, GL_TEXTURE_WRAP_R, GL_CLAMP_TO_EDGE);
+        glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+        glTexImage3D(GL_TEXTURE_3D, 0, GL_RGB8, kInsvLutSize, kInsvLutSize, kInsvLutSize, 0, GL_RGB,
+                     GL_UNSIGNED_BYTE, kInsvLut33);
+        glBindTexture(GL_TEXTURE_3D, 0);
 
         // Equirect unwrap program (compositor layer path for 190-FISHEYE).
         GLuint eqVert = glCreateShader(GL_VERTEX_SHADER);
@@ -1401,7 +1501,8 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
 
     bool IsFisheyeVideoMode() const {
         return m_options && (m_options->VideoMode == "190-FISHEYE"
-                             || m_options->VideoMode == "200-FISHEYE-TB");
+                             || m_options->VideoMode == "200-FISHEYE-TB"
+                             || m_options->VideoMode == "INSV");
     }
 
     /**
@@ -1633,6 +1734,21 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
     void ConfigureColorPipeline(int64_t colorSwapchainFormat, bool colorSpaceExtension) override {
         m_displayReferredBuffer =
             (colorSwapchainFormat == GL_SRGB8_ALPHA8 || colorSwapchainFormat == GL_SRGB8);
+        if (m_options && m_options->VideoMode == "INSV") {
+            // Insta360 X6 .insv: colour is decided per clip in-shader (I-Log LUT
+            // when gamma_mode is log, else pass-through), encoding to the buffer
+            // chosen here. Keep the knob defaults neutral.
+            m_colorMode = 0;
+            m_contrast = 1.f;
+            m_saturation = 1.f;
+            m_exposure = 1.f;
+            m_gamma = 1.f;
+            Log::Write(Log::Level::Info,
+                       Fmt("color pipeline: format=0x%llx sRGB=%d colorSpaceExt=%d mode=insv(ilog->lut/pass)",
+                           (long long)colorSwapchainFormat, m_displayReferredBuffer ? 1 : 0,
+                           colorSpaceExtension ? 1 : 0));
+            return;
+        }
         // Modes printing the camera's own Rec.709 signal (mode 0) stay as set at init:
         // pass-through is correct once the buffer is display-referred.
         if (UsesCameraRec709Grade()) {
@@ -1718,6 +1834,31 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
         return depthTexture;
     }
 
+    // Pack one .insv lens into 5 vec4 (20 floats) for shader uniform uInsvLens.
+    static void packInsvLens(const InsvInfo& info, int idx, float dst[20]) {
+        const InsvLensParams& l = info.lens[idx];
+        dst[0] = l.xi;
+        dst[1] = l.fx;
+        dst[2] = l.fy;
+        dst[3] = l.cx;
+        dst[4] = l.cy;
+        dst[5] = l.radial[0];
+        dst[6] = l.radial[1];
+        dst[7] = l.radial[2];
+        dst[8] = l.radial[3];
+        dst[9] = l.radial[4];
+        dst[10] = l.tang[0];
+        dst[11] = l.tang[1];
+        dst[12] = l.tang[2];
+        dst[13] = l.tang[3];
+        dst[14] = l.prism[0];
+        dst[15] = l.prism[1];
+        dst[16] = l.prism[2];
+        dst[17] = l.prism[3];
+        dst[18] = 0.f;
+        dst[19] = 0.f;
+    }
+
     void RenderView(const XrCompositionLayerProjectionView& layerView, const XrSwapchainImageBaseHeader* swapchainImage,
                     int64_t swapchainFormat, const std::vector<Cube>& cubes) override {
     }
@@ -1742,6 +1883,7 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
         // Flat 2D uses the same CW winding as 3D-SBS; Quest view matrix treats that as
         // a back face, so keep cull off for 2D or the panel is invisible.
         if (m_options->VideoMode == "190-FISHEYE" || m_options->VideoMode == "200-FISHEYE-TB"
+            || m_options->VideoMode == "INSV"
             || m_options->VideoMode == "SBS-ERP-VR180" || m_options->VideoMode == "2D") {
             glDisable(GL_CULL_FACE);
         } else {
@@ -1775,6 +1917,7 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
 
         //modify screen position
         if (m_options->VideoMode != "190-FISHEYE" && m_options->VideoMode != "200-FISHEYE-TB"
+            && m_options->VideoMode != "INSV"
             && m_options->VideoMode != "360" && m_options->VideoMode != "SBS-ERP-VR180") {
             m_pose.position.z = m_disdance;
         }
@@ -1824,7 +1967,8 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
             }
 
             // Slow-mo temporal blend for OSV (kOsvFisheyeFovDeg) and QooCam TB (200°).
-            const bool fisheye = m_options->VideoMode == "190-FISHEYE" || tbFish;
+            const bool fisheye = m_options->VideoMode == "190-FISHEYE" || tbFish
+                                 || m_options->VideoMode == "INSV";
             const bool wantProjInterp = fisheye && SlowMoInterpActive() && m_oesCopyProgram;
             if (m_interpWasOn && !wantProjInterp) ResetInterpHistory();
             m_interpWasOn = wantProjInterp;
@@ -1858,6 +2002,24 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
             glUniform1i(m_fisheyeLocation, fisheye ? 1 : 0);
             // Source lens FOV, full angle across the circle (options.h)
             glUniform1f(m_fisheyeHalfFovLocation, tbFish ? kQ3uFisheyeHalfFovRad : kOsvFisheyeHalfFovRad);
+            {
+                // Insta360 X6 .insv: factory UCM per-lens projection + I-Log LUT.
+                const bool insvActive = InsvIsActive();
+                const InsvInfo* insvInfo = insvActive ? &InsvActive() : nullptr;
+                const bool insvUcm = insvInfo && insvInfo->lensValid && insvInfo->streamW > 0 &&
+                                     insvInfo->streamH > 0;
+                glUniform1i(m_insvLoc, insvUcm ? 1 : 0);
+                glUniform1i(m_insvLogLoc, (insvUcm && insvInfo->ilog) ? 1 : 0);
+                glUniform1i(m_insvLinearBufLoc, m_displayReferredBuffer ? 0 : 1);
+                if (insvUcm) {
+                    float lensData[40]{};
+                    packInsvLens(*insvInfo, 0, lensData);
+                    packInsvLens(*insvInfo, 1, lensData + 20);
+                    glUniform1i(m_insvEyeLoc, eyeIndex);
+                    if (m_insvLensLoc >= 0) glUniform4fv(m_insvLensLoc, 10, lensData);
+                    glUniform2f(m_insvSizeLoc, (float)insvInfo->streamW, (float)insvInfo->streamH);
+                }
+            }
             if (m_stabOnLoc >= 0) {
                 float stabCurr[16];
                 float stabPrev[16];
@@ -1879,9 +2041,9 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
                             if (pu >= 0) prevUs = pu;
                         }
                     }
-                    stabOn = OsvStabMatrix(currUs, stabCurr);
+                    stabOn = OsvStabMatrixEye(currUs, eyeIndex, stabCurr);
                     if (useProjInterp && m_histCount[histEye] >= 2 && prevUs != currUs) {
-                        stabPrevOn = OsvStabMatrix(prevUs, stabPrev);
+                        stabPrevOn = OsvStabMatrixEye(prevUs, eyeIndex, stabPrev);
                     }
                     if (stabOn && !stabPrevOn) {
                         std::memcpy(stabPrev, stabCurr, sizeof(stabCurr));
@@ -1921,6 +2083,10 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
             glActiveTexture(GL_TEXTURE3);
             glBindTexture(GL_TEXTURE_2D, interpCurrTex);
             glUniform1i(m_interpCurrLoc, 3);
+            glActiveTexture(GL_TEXTURE4);
+            glBindTexture(GL_TEXTURE_3D, m_insvLutTex);
+            glUniform1i(m_insvLutLoc, 4);
+            glActiveTexture(GL_TEXTURE3);
             glUniform1i(m_useInterpLoc, useProjInterp ? 1 : 0);
             glUniform1f(m_interpTLoc, useProjInterp ? interpT : 1.f);
             if (sbsErp) {
@@ -1949,6 +2115,7 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
                 glDrawElements(GL_TRIANGLES, 6, GL_UNSIGNED_INT, 0);
             } else if (m_options->VideoMode == "360" || m_options->VideoMode == "190-FISHEYE"
                        || m_options->VideoMode == "200-FISHEYE-TB"
+                       || m_options->VideoMode == "INSV"
                        || m_options->VideoMode == "SBS-ERP-VR180") {
                 glDrawElements(GL_TRIANGLES, m_indices.size(), GL_UNSIGNED_INT, 0);
             }
@@ -3872,6 +4039,8 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
         if (!m_options || width < 16 || height < 16) return;
         // Dual-fisheye .osv is identified by djmd / path — do not override from aspect.
         if (m_options->VideoMode == "190-FISHEYE") return;
+        // Insta360 .insv is identified by its trailer / filename — square dual-fisheye.
+        if (m_options->VideoMode == "INSV") return;
 
         std::string want;
         // Match Mp4Probe: exact 2× or slight crop/pad around TB dual-fisheye.
@@ -3918,7 +4087,8 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
         glEnableVertexAttribArray(m_apos);
         glEnableVertexAttribArray(m_atex);
 
-        if (m_options->VideoMode == "190-FISHEYE" || m_options->VideoMode == "200-FISHEYE-TB") {
+        if (m_options->VideoMode == "190-FISHEYE" || m_options->VideoMode == "200-FISHEYE-TB"
+            || m_options->VideoMode == "INSV") {
             m_pose = Translation({0.f, 0.f, 0.0f});
             m_scale = XrVector3f{1.0f, 1.0f, 1.0f};
             m_disdance = 0.0f;
@@ -4502,6 +4672,18 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
 
     void SetColorKnobs(int mode, float exposure, float contrast, float gamma, float saturation,
                        bool limitedExpand) override {
+        if (m_options && m_options->VideoMode == "INSV") {
+            // .insv colour is the clip's own (I-Log LUT / Rec.709). Ignore saved
+            // D-Log grade prefs (this file may have been opened as .osv before).
+            if (limitedExpand != m_limitedExpand) m_gradeSerial++;
+            m_limitedExpand = limitedExpand;
+            m_colorMode = 0;
+            m_exposure = 1.f;
+            m_contrast = 1.f;
+            m_gamma = 1.f;
+            m_saturation = 1.f;
+            return;
+        }
         mode = std::max(0, std::min(mode, 5));
         exposure = std::max(0.2f, std::min(3.0f, exposure));
         contrast = std::max(0.05f, std::min(3.0f, contrast));
@@ -5283,6 +5465,7 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
                 // 右摇杆上下：调节曝光
                 m_exposure = std::max(0.2f, std::min(3.0f, m_exposure + sy * 0.006f));
             } else if (m_options->VideoMode == "190-FISHEYE" || m_options->VideoMode == "200-FISHEYE-TB"
+                       || m_options->VideoMode == "INSV"
                        || m_options->VideoMode == "360" || m_options->VideoMode == "SBS-ERP-VR180") {
                 // 左摇杆上下 (特殊模式)：调节伽马
                 m_gamma = std::max(0.4f, std::min(2.2f, m_gamma + sy * -0.004f));
@@ -5568,6 +5751,14 @@ struct OpenGLESGraphicsPlugin : public IGraphicsPlugin {
     jmethodID m_shiftPhotoMid{nullptr};
     jmethodID m_setSwapEyesMid{nullptr};
     GLint m_colorModeLocation{0};
+    GLint m_insvLoc{-1};
+    GLint m_insvLogLoc{-1};
+    GLint m_insvLinearBufLoc{-1};
+    GLint m_insvEyeLoc{-1};
+    GLint m_insvLensLoc{-1};
+    GLint m_insvSizeLoc{-1};
+    GLint m_insvLutLoc{-1};
+    GLuint m_insvLutTex{0};
     GLint m_limitedLocation{0};
     GLint m_exposureLocation{0};
     GLint m_contrastLocation{0};

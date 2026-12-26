@@ -4,7 +4,7 @@
 
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 [![Platform](https://img.shields.io/badge/platform-PICO%20%7C%20Quest-lightgrey.svg)](#设备与系统要求)
-[![Version](https://img.shields.io/badge/version-1.33.1-green.svg)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-1.34.0-green.svg)](CHANGELOG.md)
 
 - 中文 | [English](README.en.md)
 
@@ -15,7 +15,8 @@
 
 ## 特性
 
-- **原片直读**：`.osv`（195° 双鱼眼、双路 HEVC Main 10）与 QooCam 3 Ultra 上下双鱼眼（200°）直接播放，
+- **原片直读**：`.osv`（195° 双鱼眼、双路 HEVC Main 10）、QooCam 3 Ultra 上下双鱼眼（200°），以及魔改
+  Insta360 X6 的 `.insv`（VR180 双路 HEVC Main 10，读取机身工厂标定、I-Log LUT 与 IMU）直接播放，
   不需要导出或代理文件。
 - **实时防抖**：读取相机记录的陀螺姿态，用速度自适应的双向平滑抵消行走抖动
 - **三种片源**：本机存储、USB 外接盘、局域网 SMB 共享（可开读写，直接删素材；按需流式读取，边下边播）。
@@ -28,6 +29,7 @@
 | 类型 | 处理方式 |
 |------|----------|
 | `.osv` | DJI osmo 360双鱼眼原片，按 195° 鱼眼播放，支持实时防抖 |
+| `.insv` | 魔改 Insta360 X6 VR180 原片：按文件内工厂镜头标定（UCM）去畸变，I-Log 自动套用官方 LUT，实时 IMU 防抖（左右眼各自曝光时间轴） |
 | QooCam 3 Ultra 上下双鱼眼 | 宽高比约 1:2 → 上下鱼眼（200°），支持实时防抖 |
 | 其他 `.mp4` | 宽高比约 2:1 → 左右并排 SBS ERP VR180；其余按平面 2D |
 | `.jpg` / `.jpeg` / `.png` | 宽高比约 2:1 → 左右并排 SBS ERP VR180；其余按平面 2D |

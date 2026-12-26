@@ -493,7 +493,8 @@ public final class SmbRepository {
             long atime = fileTimeMillis(f.getLastAccessTime());
             if (isDir) {
                 out.add(new BrowserEntry(BrowserEntry.Kind.DIR, name, full, 0, mtime, ctime, atime, true));
-            } else if (name.toLowerCase(Locale.US).endsWith(".osv")) {
+            } else if (name.toLowerCase(Locale.US).endsWith(".osv")
+                    || name.toLowerCase(Locale.US).endsWith(".insv")) {
                 out.add(new BrowserEntry(BrowserEntry.Kind.OSV, name, full,
                         f.getEndOfFile(), mtime, ctime, atime, true));
             } else if (name.toLowerCase(Locale.US).endsWith(".mp4")) {

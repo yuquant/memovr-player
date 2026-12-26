@@ -71,7 +71,7 @@ public final class VideoPrefs {
 
         public boolean isVideo() {
             String s = path == null ? "" : path.toLowerCase(Locale.US);
-            return s.endsWith(".osv") || s.endsWith(".mp4");
+            return s.endsWith(".osv") || s.endsWith(".mp4") || s.endsWith(".insv");
         }
     }
 

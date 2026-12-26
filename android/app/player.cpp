@@ -2,6 +2,7 @@
 #include "pch.h"
 #include "common.h"
 #include "osv_stab.h"
+#include "insv.h"
 #include <jni.h>
 #include <android/api-level.h>
 #include <sys/stat.h>
@@ -260,6 +261,61 @@ bool CPlayer::openExtractor(int fd, int64_t offset, int64_t length, int32_t& vid
     return scanTracks(videoWidth, videoHeight);
 }
 
+// Container track formats from AMediaExtractor often omit "frame-rate" (the
+// MP4 extractor only fills it for some files), which used to leave
+// mFrameRate == 0: the codec never got operating-rate, and the presentation
+// pacing fell back to a learned rate that aliases 60 fps down to 29.97.
+// Measure it from the sample timestamps instead (no decoding, no data reads).
+static float EstimateTrackFpsFromPts(AMediaExtractor* ex, int32_t track) {
+    if (!ex || track < 0) return 0.f;
+    if (AMediaExtractor_seekTo(ex, 0, AMEDIAEXTRACTOR_SEEK_CLOSEST_SYNC) != AMEDIA_OK) return 0.f;
+    std::vector<int64_t> deltas;
+    int64_t prev = -1;
+    for (int i = 0; i < 4000 && (int)deltas.size() < 120; i++) {
+        const int32_t ti = AMediaExtractor_getSampleTrackIndex(ex);
+        if (ti < 0) break;
+        if (ti == track) {
+            const int64_t t = AMediaExtractor_getSampleTime(ex);
+            if (t >= 0) {
+                if (prev >= 0) {
+                    int64_t d = t - prev;
+                    if (d < 0) d = -d;
+                    if (d > 0) deltas.push_back(d);
+                }
+                prev = t;
+            }
+        }
+        if (!AMediaExtractor_advance(ex)) break;
+    }
+    AMediaExtractor_seekTo(ex, 0, AMEDIAEXTRACTOR_SEEK_CLOSEST_SYNC);
+    if (deltas.size() < 8) return 0.f;
+    std::sort(deltas.begin(), deltas.end());
+    // Lower-quartile cluster = the 1-frame interval; 2-frame gaps land above it.
+    const int64_t base = deltas[deltas.size() / 4];
+    if (base < 8000 || base > 200000) return 0.f;
+    int64_t sum = 0;
+    int cnt = 0;
+    for (int64_t d : deltas) {
+        if (d * 4 >= base * 3 && d * 4 <= base * 5) {
+            sum += d;
+            cnt++;
+        }
+    }
+    if (cnt < 4) return 0.f;
+    const double dt = (double)sum / (double)cnt;
+    if (dt < 8000.0 || dt > 200000.0) return 0.f;
+    return (float)(1000000.0 / dt);
+}
+
+static float SnapToStandardFps(float fps) {
+    static const float kRates[] = {23.976f, 24.f, 25.f, 29.97f, 30.f, 48.f, 50.f,
+                                   59.94f, 60.f, 72.f, 90.f, 119.88f, 120.f};
+    for (float r : kRates) {
+        if (std::fabs(fps - r) / r < 0.02f) return r;
+    }
+    return fps;
+}
+
 bool CPlayer::scanTracks(int32_t& videoWidth, int32_t& videoHeight) {
     mHevcCount = 0;
     mAudioTrack = -1;
@@ -286,12 +342,22 @@ bool CPlayer::scanTracks(int32_t& videoWidth, int32_t& videoHeight) {
         AMediaFormat_getInt32(format, AMEDIAFORMAT_KEY_HEIGHT, &h);
         AMediaFormat_getInt64(format, AMEDIAFORMAT_KEY_DURATION, &dur);
         float fps = 0.f;
-        if (AMediaFormat_getFloat(format, AMEDIAFORMAT_KEY_FRAME_RATE, &fps) != AMEDIA_OK || fps < 1.f) {
+        if (!AMediaFormat_getFloat(format, AMEDIAFORMAT_KEY_FRAME_RATE, &fps) || fps < 1.f) {
+            fps = 0.f;
             int32_t ifps = 0;
-            if (AMediaFormat_getInt32(format, AMEDIAFORMAT_KEY_FRAME_RATE, &ifps) == AMEDIA_OK) fps = (float)ifps;
+            if (AMediaFormat_getInt32(format, AMEDIAFORMAT_KEY_FRAME_RATE, &ifps) && ifps >= 1) {
+                fps = (float)ifps;
+            } else {
+                int64_t lfps = 0;
+                if (AMediaFormat_getInt64(format, AMEDIAFORMAT_KEY_FRAME_RATE, &lfps) && lfps >= 1) {
+                    fps = (float)lfps;
+                }
+            }
         }
+        const char* fmtStr = AMediaFormat_toString(format);
         Log::Write(Log::Level::Error,
-                   Fmt("track %zu mime=%s %dx%d", i, mime ? mime : "null", w, h));
+                   Fmt("track %zu mime=%s %dx%d fps=%.3f format=%s", i, mime ? mime : "null", w, h, fps,
+                       fmtStr ? fmtStr : "null"));
         if (mime && strncmp(mime, "video/", 6) == 0) {
             // Skip still-image "video" attachments (cover art) — they deadlock stereo pairing.
             const bool still = strstr(mime, "image") != nullptr
@@ -332,7 +398,14 @@ bool CPlayer::scanTracks(int32_t& videoWidth, int32_t& videoHeight) {
         videoWidth = videos[best].w;
         videoHeight = videos[best].h;
         if (videos[best].dur > 0) mDurationUs = videos[best].dur;
-        if (videos[best].fps >= 1.f && videos[best].fps <= 120.f) mFrameRate.store(videos[best].fps);
+        float bestFps = videos[best].fps;
+        if (bestFps < 1.f) {
+            bestFps = EstimateTrackFpsFromPts(mProbeExtractor, videos[best].index);
+            if (bestFps >= 1.f) {
+                Log::Write(Log::Level::Info, Fmt("track %d fps from PTS scan: %.3f", videos[best].index, bestFps));
+            }
+        }
+        if (bestFps >= 1.f && bestFps <= 120.f) mFrameRate.store(SnapToStandardFps(bestFps));
         mHevcCount = 1;
         int mate = -1;
         for (int i = 0; i < (int)videos.size(); i++) {
@@ -353,6 +426,15 @@ bool CPlayer::scanTracks(int32_t& videoWidth, int32_t& videoHeight) {
     Log::Write(Log::Level::Error, Fmt("hevcCount=%d tracks=%d,%d audio=%d size=%dx%d durationUs=%lld fps=%.3f",
                                       mHevcCount, mHevcTrack[0], mHevcTrack[1], mAudioTrack,
                                       videoWidth, videoHeight, (long long)mDurationUs.load(), mFrameRate.load()));
+    // Trailer frame stamps already give the per-frame timeline (0-based,
+    // includes drop gaps) in InsvLoad; never walk samples here — MediaExtractor
+    // advance() actually reads each sample, which over the SMB proxy FD would
+    // download the entire clip before playback starts.
+    if (mHevcCount > 0 && InsvIsActive()) {
+        InsvSetStreamSize((uint32_t)std::max(0, videoWidth), (uint32_t)std::max(0, videoHeight));
+        Log::Write(Log::Level::Info, Fmt("insv stream=%dx%d frame pts=%zu", videoWidth, videoHeight,
+                                          InsvFramePts().size()));
+    }
     return mHevcCount > 0;
 }
 
@@ -844,8 +926,7 @@ void CPlayer::runStereo(ANativeWindow* leftWin, ANativeWindow* rightWin) {
     };
 
     int64_t lastLearnPts = -1;
-    int durSamples = 0;
-    int64_t durSum = 0;
+    std::vector<int64_t> learnDeltas;
     int stallRecoverCount = 0;
     int64_t lastStallPos = 0;
     // Not static: a previous clip must not leave this thread believing it is still held.
@@ -897,6 +978,7 @@ void CPlayer::runStereo(ANativeWindow* leftWin, ANativeWindow* rightWin) {
         mClockOn = false;
         notePositionUs(targetUs);
         lastLearnPts = -1;
+        learnDeltas.clear();
         lastShowWallUs = 0;
         lastShowPts = -1;
         fedSample = false;
@@ -1063,19 +1145,38 @@ void CPlayer::runStereo(ANativeWindow* leftWin, ANativeWindow* rightWin) {
             const int64_t pts = mPositionUs.load();
             if (lastLearnPts >= 0) {
                 const int64_t d = pts - lastLearnPts;
-                if (d >= 8000 && d <= 50000 &&
-                    (durSamples == 0 || llabs(d - durSum / durSamples) * 5 < d + 5000)) {
-                    durSum += d;
-                    if (++durSamples >= 16) {
-                        const float fps = 1000000.f / ((float)durSum / (float)durSamples);
-                        if (fps >= 10.f && fps <= 120.f) {
-                            mFrameRate.store(fps);
-                            Log::Write(Log::Level::Info, Fmt("measured video fps %.3f", fps));
-                        }
-                    }
-                }
+                if (d >= 8000 && d <= 100000) learnDeltas.push_back(d);
             }
             lastLearnPts = pts;
+            if (learnDeltas.size() >= 40) {
+                // The 8K decoder releases frames in bursts (two frames close
+                // together, then a longer gap), so single PTS gaps alternate
+                // between 1x and 2x the frame period. Anchoring on the first
+                // gap used to lock a 59.94 fps clip to 29.97, after which
+                // decidePresent() paced it to ~32 fps and the decoder's output
+                // queue backed up (Done 32/s). Use the short-interval cluster.
+                std::vector<int64_t> sorted = learnDeltas;
+                std::sort(sorted.begin(), sorted.end());
+                const int64_t base = sorted[sorted.size() / 4];
+                int64_t sum = 0;
+                int cnt = 0;
+                for (int64_t d : sorted) {
+                    if (d * 4 >= base * 3 && d * 4 <= base * 5) {
+                        sum += d;
+                        cnt++;
+                    }
+                }
+                if (cnt >= 16) {
+                    const float raw = (float)(1000000.0 / ((double)sum / (double)cnt));
+                    const float fps = SnapToStandardFps(raw);
+                    if (fps >= 10.f && fps <= 120.f) {
+                        mFrameRate.store(fps);
+                        Log::Write(Log::Level::Info, Fmt("measured video fps %.3f (raw %.3f)", fps, raw));
+                    }
+                }
+                learnDeltas.clear();
+                lastLearnPts = -1;
+            }
         }
         if (presented && previewPending) {
             previewPending = false;

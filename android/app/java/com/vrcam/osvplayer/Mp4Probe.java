@@ -709,7 +709,8 @@ public final class Mp4Probe {
         return MODE_TB_FISHEYE_200.equals(mode)
                 || MODE_SBS_ERP_VR180.equals(mode)
                 || MODE_OSV_FISHEYE.equals(mode)
-                || MODE_2D.equals(mode);
+                || MODE_2D.equals(mode)
+                || "INSV".equals(mode);
     }
 
     public static boolean isMp4Name(String nameOrPath) {

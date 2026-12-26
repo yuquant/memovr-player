@@ -1,6 +1,7 @@
 #include "pch.h"
 #include "common.h"
 #include "osv_stab.h"
+#include "insv.h"
 #include "logger.h"
 
 #include <algorithm>
@@ -8,12 +9,17 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
+
+#if defined(__ANDROID__)
+#include <sys/system_properties.h>
+#endif
 
 #if !defined(__ANDROID__)
 
@@ -23,6 +29,7 @@ void OsvStabNoteTiming(int64_t, int64_t) {}
 void OsvStabAnchor(int64_t) {}
 bool OsvStabOpeningReady() { return true; }
 bool OsvStabMatrix(int64_t, float[16]) { return false; }
+bool OsvStabMatrixEye(int64_t, int, float[16]) { return false; }
 
 #else
 
@@ -451,6 +458,7 @@ struct StabState {
     std::atomic<int> frameCount{0};
     std::mutex matMu;
     std::vector<MatSlot> mats;
+    std::vector<MatSlot> matsB;  // lens B (stream 1) timeline for .insv
     std::thread thread;
 
     std::vector<RawSlot> raw;
@@ -1365,6 +1373,249 @@ bool loadKandao(StabState& st, JniIo& io, int64_t kfixAt, int64_t kfixLen, int64
     return st.fullDone;
 }
 
+// --- Insta360 X6 .insv (factory UCM + trailer IMU) ---------------------------
+
+// Measured IMU→camera mounting for the VR180-modded X6 (see reference
+// insv_imu::INSV_X6_IMU_TO_CAM; orthonormalised below).
+constexpr float kInsvImuToCam[9] = {
+    -0.0035f, -0.0044f, 1.0000f,
+     1.0000f,  0.0083f, 0.0036f,
+    -0.0084f,  1.0000f, 0.0044f,
+};
+
+void insvBasis(float c[9]) {
+    float m[9];
+    std::memcpy(m, kInsvImuToCam, sizeof(m));
+#if defined(__ANDROID__)
+    // Diagnostic override: `setprop debug.player.insv_basis "r00,r01,…,r22"`.
+    char value[PROP_VALUE_MAX] = {};
+    if (__system_property_get("debug.player.insv_basis", value) > 0) {
+        float p[9];
+        int n = std::sscanf(value, "%f,%f,%f,%f,%f,%f,%f,%f,%f", &p[0], &p[1], &p[2], &p[3], &p[4],
+                            &p[5], &p[6], &p[7], &p[8]);
+        if (n == 9) std::memcpy(m, p, sizeof(m));
+    }
+#endif
+    auto norm3 = [](float v[3]) {
+        float n = std::sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
+        if (n < 1e-12f) n = 1.f;
+        v[0] /= n;
+        v[1] /= n;
+        v[2] /= n;
+    };
+    float x[3] = {m[0], m[1], m[2]};
+    norm3(x);
+    const float dy = m[3] * x[0] + m[4] * x[1] + m[5] * x[2];
+    float y[3] = {m[3] - dy * x[0], m[4] - dy * x[1], m[5] - dy * x[2]};
+    norm3(y);
+    const float z[3] = {x[1] * y[2] - x[2] * y[1], x[2] * y[0] - x[0] * y[2], x[0] * y[1] - x[1] * y[0]};
+    c[0] = x[0];
+    c[1] = x[1];
+    c[2] = x[2];
+    c[3] = y[0];
+    c[4] = y[1];
+    c[5] = y[2];
+    c[6] = z[0];
+    c[7] = z[1];
+    c[8] = z[2];
+}
+
+/**
+ * Trapezoid integration of the bias-corrected gyro, batch gravity alignment
+ * and slow inclination trim — the reference pipeline's
+ * integrate_orientation_samples() (Insta360 Studio's orientation stream).
+ */
+std::vector<Quat> integrateInsvImu(const std::vector<InsvImuSample>& imu) {
+    const double DEG = 3.14159265358979323846 / 180.0;
+    const int n = (int)imu.size();
+    std::vector<double> ts(n);
+    for (int k = 0; k < n; k++) ts[k] = (double)imu[k].tUs * 1e-6;
+
+    // Rest-period bias: mean rate over samples with near-zero rotation and |a|≈1g.
+    double bsum[3] = {0, 0, 0};
+    int nb = 0;
+    for (const auto& s : imu) {
+        const double wm = std::sqrt((double)s.gyrDps[0] * s.gyrDps[0] + (double)s.gyrDps[1] * s.gyrDps[1] +
+                                    (double)s.gyrDps[2] * s.gyrDps[2]);
+        const double am = std::sqrt((double)s.accG[0] * s.accG[0] + (double)s.accG[1] * s.accG[1] +
+                                    (double)s.accG[2] * s.accG[2]);
+        if (wm < 3.0 && am > 0.85 && am < 1.15) {
+            bsum[0] += s.gyrDps[0] * DEG;
+            bsum[1] += s.gyrDps[1] * DEG;
+            bsum[2] += s.gyrDps[2] * DEG;
+            nb++;
+        }
+    }
+    double bias[3] = {0, 0, 0};
+    if (nb >= 200) {
+        bias[0] = bsum[0] / nb;
+        bias[1] = bsum[1] / nb;
+        bias[2] = bsum[2] / nb;
+    }
+
+    auto stepAt = [&](int k) -> DQuat {
+        double dt = ts[k + 1] - ts[k];
+        if (dt < 0) dt = 0;
+        if (dt > 0.05) dt = 0.05;
+        double w0[3], w1[3];
+        for (int a = 0; a < 3; a++) {
+            w0[a] = imu[k].gyrDps[a] * DEG - bias[a];
+            w1[a] = imu[k + 1].gyrDps[a] * DEG - bias[a];
+        }
+        return dqFromRotvec((w0[0] + w1[0]) * 0.5 * dt, (w0[1] + w1[1]) * 0.5 * dt,
+                            (w0[2] + w1[2]) * 0.5 * dt);
+    };
+
+    DQuat q{};
+    double gsum[3] = {0, 0, 0};
+    for (int k = 0; k < n; k++) {
+        double ox, oy, oz;
+        dqRotate(q, imu[k].accG[0], imu[k].accG[1], imu[k].accG[2], ox, oy, oz);
+        gsum[0] += ox;
+        gsum[1] += oy;
+        gsum[2] += oz;
+        if (k + 1 < n) q = dqNorm(dqMul(q, stepAt(k)));
+    }
+    q = tiltTowardUp(gsum[0], gsum[1], gsum[2], 1.0);
+
+    const double tau = 100.0;
+    const double lpTau = 2.0;
+    std::vector<Quat> stream(n);
+    double lp[3] = {0, 0, 1};
+    for (int k = 0; k < n; k++) {
+        stream[k] = qNorm(Quat{(float)q.w, (float)q.x, (float)q.y, (float)q.z});
+        if (k + 1 >= n) break;
+        double dt = ts[k + 1] - ts[k];
+        if (dt < 0) dt = 0;
+        if (dt > 0.05) dt = 0.05;
+        q = dqNorm(dqMul(q, stepAt(k)));
+        double ox, oy, oz;
+        dqRotate(q, imu[k + 1].accG[0], imu[k + 1].accG[1], imu[k + 1].accG[2], ox, oy, oz);
+        double kf = dt / lpTau;
+        if (kf > 1) kf = 1;
+        lp[0] += (ox - lp[0]) * kf;
+        lp[1] += (oy - lp[1]) * kf;
+        lp[2] += (oz - lp[2]) * kf;
+        double g = dt / tau;
+        if (g > 1) g = 1;
+        q = dqNorm(dqMul(tiltTowardUp(lp[0], lp[1], lp[2], g), q));
+    }
+    return stream;
+}
+
+void runInsvStab(const std::shared_ptr<StabState>& st) {
+    if (!InsvIsActive()) {
+        st->openingReady.store(true);
+        return;
+    }
+    const InsvInfo info = InsvActive();
+    std::vector<InsvImuSample> imu;
+    if (!InsvReadImu(imu) || imu.size() < 16) {
+        Log::Write(Log::Level::Info, "insv stab: no usable imu");
+        st->openingReady.store(true);
+        return;
+    }
+    float basis[9];
+    insvBasis(basis);
+    std::memcpy(st->basis, basis, sizeof(basis));
+
+    std::vector<InsvFrameStamp> stampsA, stampsB;
+    if (info.stampsASize >= 16) InsvReadStamps(info.stampsAOffset, info.stampsASize, stampsA);
+    if (info.stampsBSize >= 16) InsvReadStamps(info.stampsBOffset, info.stampsBSize, stampsB);
+    if (stampsA.empty()) stampsA = stampsB;
+    if (stampsA.empty()) {
+        Log::Write(Log::Level::Info, "insv stab: no frame stamps");
+        st->openingReady.store(true);
+        return;
+    }
+    const std::vector<int64_t> pts = InsvFramePts();
+    const int nFrames = pts.size() >= 2 ? (int)pts.size() : (int)stampsA.size();
+    if (nFrames <= 0) {
+        st->openingReady.store(true);
+        return;
+    }
+
+    // Frame cadence from the stamp table's median interval (drops inflate
+    // individual gaps but leave the median at the nominal period).
+    float fps = info.fps > 0.f ? info.fps : 50.f;
+    {
+        std::vector<int64_t> diffs;
+        for (size_t i = 1; i < stampsA.size() && diffs.size() < 1024; i++) {
+            const int64_t dt = (int64_t)stampsA[i].tUs - (int64_t)stampsA[i - 1].tUs;
+            if (dt > 1000 && dt < 100000) diffs.push_back(dt);
+        }
+        if (diffs.size() >= 8) {
+            std::sort(diffs.begin(), diffs.end());
+            fps = (float)(1e6 / (double)diffs[diffs.size() / 2]);
+        }
+    }
+    if (!(fps >= 1.f && fps <= 240.f)) fps = 50.f;
+
+    const std::vector<Quat> quats = integrateInsvImu(imu);
+    std::vector<double> ts(imu.size());
+    for (size_t i = 0; i < imu.size(); i++) ts[i] = (double)imu[i].tUs * 1e-6;
+
+    // Content time = end of exposure − exposure/2 + gyro_timestamp − Studio's
+    // 0.63 ms sampling lag (same clock as the IMU samples).
+    const double syncS = ((double)info.gyroOffsetMs - 0.63) * 1e-3;
+    const double frameDur = 1.0 / (double)fps;
+    auto contentTime = [&](const std::vector<InsvFrameStamp>& s, int i) -> double {
+        if ((size_t)i < s.size()) {
+            const InsvFrameStamp& f = s[i];
+            return (double)f.tUs * 1e-6 - f.exposureS * 0.5 + syncS;
+        }
+        const InsvFrameStamp& f = s.back();
+        return (double)f.tUs * 1e-6 - f.exposureS * 0.5 + syncS +
+               (double)(i - (int)s.size() + 1) * frameDur;
+    };
+
+    st->fps = fps;
+    st->readoutS = (info.readoutMs > 1.f && info.readoutMs < 60.f) ? info.readoutMs * 1e-3f : 0.01536f;
+    st->raw.assign(nFrames, {});
+    {
+        std::lock_guard<std::mutex> g(st->matMu);
+        st->mats.assign(nFrames, {});
+        st->matsB.assign(nFrames, {});
+        st->frameCount.store(nFrames);
+    }
+    const bool haveB = !stampsB.empty();
+    std::vector<Quat> qB;
+    if (haveB) qB.reserve(nFrames);
+    for (int i = 0; i < nFrames; i++) {
+        st->raw[i].q = quatAtTime(ts, quats, contentTime(stampsA, i));
+        st->raw[i].has = true;
+        if (haveB) qB.push_back(quatAtTime(ts, quats, contentTime(stampsB, i)));
+    }
+    st->recomputeAll();
+
+    // Lens B eye (stream 1, calibration entry 1) exposes on its own timeline:
+    // rot_b = (C δ⁻¹ Cᵀ) · rot_a with δ = q_a⁻¹ q_b.
+    if (haveB && st->fullDone) {
+        std::lock_guard<std::mutex> g(st->matMu);
+        for (int i = 0; i < nFrames && i < (int)qB.size(); i++) {
+            if (!st->mats[i].has) continue;
+            const Quat qa = st->raw[i].q;
+            const Quat qb = qB[i];
+            const DQuat deltaInv = dqMul(DQuat{qb.w, -qb.x, -qb.y, -qb.z}, DQuat{qa.w, qa.x, qa.y, qa.z});
+            float rd[9], rdc[9], ra[9], o[9];
+            quatToMatXyzw((float)deltaInv.x, (float)deltaInv.y, (float)deltaInv.z, (float)deltaInv.w, rd);
+            applyBasis(rd, basis, rdc);
+            for (int r = 0; r < 3; r++)
+                for (int c = 0; c < 3; c++) ra[r * 3 + c] = st->mats[i].m[c * 4 + r];
+            mul3(rdc, ra, o);
+            toCol4(o, st->matsB[i].m);
+            st->matsB[i].has = true;
+        }
+    }
+    st->loaded = nFrames;
+    st->openingReady.store(true);
+    Log::Write(Log::Level::Info,
+               Fmt("insv stab frames=%d imu=%d fps=%.2f readoutMs=%.2f gyroMs=%.2f stamps=%d/%d syncMs=%.2f log=%d",
+                   nFrames, (int)imu.size(), fps, st->readoutS * 1000.f, info.gyroOffsetMs,
+                   (int)stampsA.size(), haveB ? (int)stampsB.size() : 0, syncS * 1e3, info.ilog ? 1 : 0));
+    while (!st->stop.load()) std::this_thread::sleep_for(std::chrono::milliseconds(50));
+}
+
 void runStab(const std::shared_ptr<StabState>& st) {
     struct OpenGuard {
         StabState* s;
@@ -1372,6 +1623,11 @@ void runStab(const std::shared_ptr<StabState>& st) {
             if (s) s->openingReady.store(true);
         }
     } guard{st.get()};
+
+    if (InsvIsActive()) {
+        runInsvStab(st);
+        return;
+    }
 
     JniIo io;
     io.vm = st->vm;
@@ -1799,7 +2055,7 @@ bool OsvStabOpeningReady() {
     return st->openingReady.load();
 }
 
-bool OsvStabMatrix(int64_t positionUs, float colMajor16[16]) {
+bool OsvStabMatrixEye(int64_t positionUs, int eyeChannel, float colMajor16[16]) {
     std::shared_ptr<StabState> st;
     {
         std::lock_guard<std::mutex> g(gLife);
@@ -1810,15 +2066,30 @@ bool OsvStabMatrix(int64_t positionUs, float colMajor16[16]) {
     if (n <= 0) return false;
     int64_t pos = positionUs;
     if (pos < 0) pos = 0;
-    int64_t d = st->durationUs.load();
-    double f = d > 0 ? (double)pos / (double)d * n : (double)pos / 1e6 * 30.0;
-    int fi = (int)std::llround(f);
-    if (fi < 0) fi = 0;
-    if (fi >= n) fi = n - 1;
+    int fi = -1;
+    if (InsvIsActive()) {
+        // .insv clips drop frames in-camera: index by the container PTS table
+        // (collected by the player) rather than assuming constant frame rate.
+        const int k = InsvFrameIndexForUs(pos);
+        if (k >= 0) fi = std::min(k, n - 1);
+    }
+    if (fi < 0) {
+        int64_t d = st->durationUs.load();
+        double f = d > 0 ? (double)pos / (double)d * n : (double)pos / 1e6 * 30.0;
+        fi = (int)std::llround(f);
+        if (fi < 0) fi = 0;
+        if (fi >= n) fi = n - 1;
+    }
     std::lock_guard<std::mutex> g(st->matMu);
-    if (fi >= (int)st->mats.size() || !st->mats[fi].has) return false;
-    std::memcpy(colMajor16, st->mats[fi].m, sizeof(float) * 16);
+    const std::vector<MatSlot>& mv =
+        (eyeChannel == 0 && (int)st->matsB.size() >= n) ? st->matsB : st->mats;
+    if (fi >= (int)mv.size() || !mv[fi].has) return false;
+    std::memcpy(colMajor16, mv[fi].m, sizeof(float) * 16);
     return true;
+}
+
+bool OsvStabMatrix(int64_t positionUs, float colMajor16[16]) {
+    return OsvStabMatrixEye(positionUs, 1, colMajor16);
 }
 
 #endif  // __ANDROID__

@@ -27,3 +27,11 @@ bool OsvStabOpeningReady();
  * False → leave the picture unstabilized (identity).
  */
 bool OsvStabMatrix(int64_t positionUs, float colMajor16[16]);
+
+/**
+ * Per-channel variant for sources whose two eyes expose on separate
+ * timelines (Insta360 X6 `.insv`). `eyeChannel` is the OES channel index the
+ * matrix will be drawn with: 0 = stream 1 / lens B (left), 1 = stream 0 /
+ * lens A (right). Falls back to the single timeline for .osv/.mp4.
+ */
+bool OsvStabMatrixEye(int64_t positionUs, int eyeChannel, float colMajor16[16]);

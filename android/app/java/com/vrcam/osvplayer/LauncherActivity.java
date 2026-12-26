@@ -1074,7 +1074,7 @@ public class LauncherActivity extends Activity {
                     for (File kid : kids) {
                         if (!kid.isFile()) continue;
                         String lower = kid.getName().toLowerCase(Locale.US);
-                        if (!lower.endsWith(".osv") && !lower.endsWith(".mp4")) continue;
+                        if (!lower.endsWith(".osv") && !lower.endsWith(".mp4") && !lower.endsWith(".insv")) continue;
                         scanned++;
                         String pathKey = ShortsStore.prefsKey(false, kid.getAbsolutePath(), kid.length());
                         String uid = ShortsStore.cachedUid(LauncherActivity.this, pathKey);
@@ -2491,7 +2491,8 @@ public class LauncherActivity extends Activity {
                 if (name.equals("Android") || name.equals("cache")) continue;
                 out.add(new BrowserEntry(BrowserEntry.Kind.DIR, name, child.getAbsolutePath(),
                         0, meta.mtime, meta.ctime, meta.atime, false));
-            } else if (name.toLowerCase(Locale.US).endsWith(".osv")) {
+            } else if (name.toLowerCase(Locale.US).endsWith(".osv")
+                    || name.toLowerCase(Locale.US).endsWith(".insv")) {
                 out.add(new BrowserEntry(BrowserEntry.Kind.OSV, name, child.getAbsolutePath(),
                         meta.size, meta.mtime, meta.ctime, meta.atime, false));
             } else if (name.toLowerCase(Locale.US).endsWith(".mp4")) {
@@ -3747,7 +3748,7 @@ public class LauncherActivity extends Activity {
                 // stalls and only returns the older half of the window.
                 final int fd = SmbStreamingSession.start(this, entry, mSmbCache);
                 String mode = entry.kind == BrowserEntry.Kind.OSV
-                        ? "190-FISHEYE"
+                        ? entry.videoMode()
                         : Mp4Probe.detectModeFromPlayFd(fd);
                 if (entry.kind == BrowserEntry.Kind.MP4
                         && (mode == null || Mp4Probe.MODE_2D.equals(mode))) {
@@ -3790,7 +3791,7 @@ public class LauncherActivity extends Activity {
     /** MP4: TB fisheye / ≈2:1 SBS ERP / else flat 2D. */
     private static String resolveMp4OrOsvMode(BrowserEntry entry) {
         if (entry == null) return "190-FISHEYE";
-        if (entry.kind == BrowserEntry.Kind.OSV) return "190-FISHEYE";
+        if (entry.kind == BrowserEntry.Kind.OSV) return entry.videoMode();
         if (entry.kind != BrowserEntry.Kind.MP4) return entry.videoMode();
         if (entry.smb) return Mp4Probe.detectModeSmb(entry.path);
         return Mp4Probe.detectMode(entry.path);
@@ -3820,6 +3821,8 @@ public class LauncherActivity extends Activity {
             } else if (!Mp4Probe.isProbedMp4Mode(VrActivity.videoMode)) {
                 VrActivity.videoMode = Mp4Probe.MODE_2D;
             }
+        } else if (s.endsWith(".insv")) {
+            VrActivity.videoMode = "INSV";
         } else {
             VrActivity.videoMode = "190-FISHEYE";
         }
@@ -3908,6 +3911,10 @@ public class LauncherActivity extends Activity {
         VrActivity.photoMode = BrowserEntry.isStillImageName(s);
         if (VrActivity.photoMode) {
             VrActivity.videoMode = Mp4Probe.detectJpegModeFd(pfd);
+            return;
+        }
+        if (s.endsWith(".insv")) {
+            VrActivity.videoMode = "INSV";
             return;
         }
         if (s.endsWith(".osv")) {
